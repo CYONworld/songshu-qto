@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gcsp-core",
+    "crates/gcsp-export",
+    "crates/gcsp-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"

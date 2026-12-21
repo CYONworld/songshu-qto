@@ -1,0 +1,8 @@
+[package]
+name = "gcsp-export"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gcsp-core = { path = "../gcsp-core" }
+rust_xlsxwriter = "0.105"
