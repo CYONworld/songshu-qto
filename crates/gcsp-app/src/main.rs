@@ -38,7 +38,6 @@ enum AppMsg {
     PickExportXlsx,
     XlsxExported(Result<PathBuf, String>),
 
-    // 树状全景表操作
     SelectRow(usize),
     ToggleGroupCollapse(usize),
     ExpandAllGroups(bool),
@@ -532,7 +531,6 @@ impl Component for GcspApp {
             }
             AppMsg::XlsxExported(Err(e)) => self.status_text = e,
 
-            // 树状表格操作
             AppMsg::SelectRow(idx) => {
                 if idx < self.doc.rows.len() {
                     self.selected_row_idx = Some(idx);
@@ -784,7 +782,6 @@ impl Component for GcspApp {
         let fg_mut = Brush::Solid(pal.text_mut);
         let fg_acc = Brush::Solid(pal.text_acc);
         let white = Color::argb(255, 255, 255, 255);
-        let rad = CornerRadius::uniform(6.0);
         let evals = evaluate_tree(&self.doc);
 
         // 1. 顶部现代通栏
@@ -798,36 +795,31 @@ impl Component for GcspApp {
                 .column_spacing(12.0)
                 .children((
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).grid_column(0).children((
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("新建工程", pal.text_pri)).on_click(context.message(AppMsg::NewProject)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("打开", pal.text_pri)).on_click(context.message(AppMsg::PickOpenProject)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("保存", pal.text_pri)).on_click(context.message(AppMsg::SaveProject)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.accent)).content(btn_txt("导出 Excel (.xlsx)", white)).on_click(context.message(AppMsg::PickExportXlsx)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("新建工程", pal.text_pri)).on_click(context.message(AppMsg::NewProject)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("打开", pal.text_pri)).on_click(context.message(AppMsg::PickOpenProject)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("保存", pal.text_pri)).on_click(context.message(AppMsg::SaveProject)),
+                        Button::new().background(Brush::Solid(pal.accent)).content(btn_txt("导出 Excel (.xlsx)", white)).on_click(context.message(AppMsg::PickExportXlsx)),
                     )),
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).grid_column(1).children((
                         Button::new()
-                            .corner_radius(rad)
                             .background(Brush::Solid(if self.tab == WorkspaceTab::TreeTable { pal.accent } else { pal.btn_bg }))
                             .content(btn_txt("树状全景算量表", if self.tab == WorkspaceTab::TreeTable { white } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::SwitchTab(WorkspaceTab::TreeTable))),
                         Button::new()
-                            .corner_radius(rad)
                             .background(Brush::Solid(if self.tab == WorkspaceTab::Cad { pal.accent } else { pal.btn_bg }))
                             .content(btn_txt("CAD 图纸取量", if self.tab == WorkspaceTab::Cad { white } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::SwitchTab(WorkspaceTab::Cad))),
                         Button::new()
-                            .corner_radius(rad)
                             .background(Brush::Solid(pal.btn_bg))
                             .content(btn_txt("导入 DWG/DXF", pal.text_pri))
                             .on_click(context.message(AppMsg::PickImportCad)),
                     )),
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).grid_column(2).children((
                         Button::new()
-                            .corner_radius(rad)
                             .background(Brush::Solid(if self.settings.show_wizard { pal.accent_soft } else { pal.btn_bg }))
                             .content(btn_txt(if self.settings.show_wizard { "隐藏公式向导" } else { "公式向导" }, if self.settings.show_wizard { white } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::ToggleWizardPanel)),
                         Button::new()
-                            .corner_radius(rad)
                             .background(Brush::Solid(if self.show_settings { pal.accent } else { pal.btn_bg }))
                             .content(btn_txt("⚙ 设置", if self.show_settings { white } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::ToggleSettingsPanel)),
@@ -836,7 +828,7 @@ impl Component for GcspApp {
         )
         .grid_row(0);
 
-        // 1.5 设置面板（关闭最小化托盘 + 主题 + 小数位精度）
+        // 1.5 设置面板
         let settings_bar = if self.show_settings {
             round_card(
                 pal.grp1_bg,
@@ -845,7 +837,6 @@ impl Component for GcspApp {
                 10.0,
                 StackPanel::new().orientation(Orientation::Horizontal).spacing(14.0).children((
                     Button::new()
-                        .corner_radius(rad)
                         .background(Brush::Solid(if self.settings.minimize_to_tray { pal.accent } else { pal.btn_bg }))
                         .content(btn_txt(
                             if self.settings.minimize_to_tray { "☑ 关闭应用时最小化到系统托盘" } else { "☐ 关闭应用时最小化到系统托盘" },
@@ -853,17 +844,14 @@ impl Component for GcspApp {
                         ))
                         .on_click(context.message(AppMsg::ToggleMinimizeToTray)),
                     Button::new()
-                        .corner_radius(rad)
                         .background(Brush::Solid(pal.btn_bg))
                         .content(btn_txt(if self.settings.is_dark { "外观：护眼深色（点此切浅色）" } else { "外观：柔和浅色（点此切深色）" }, pal.text_pri))
                         .on_click(context.message(AppMsg::ToggleDarkTheme)),
                     Button::new()
-                        .corner_radius(rad)
                         .background(Brush::Solid(if self.doc.total_decimals == 3 { pal.accent_soft } else { pal.btn_bg }))
                         .content(btn_txt("小计保留 3 位小数", if self.doc.total_decimals == 3 { white } else { pal.text_pri }))
                         .on_click(context.message(AppMsg::SetDecimals(4, 3))),
                     Button::new()
-                        .corner_radius(rad)
                         .background(Brush::Solid(if self.doc.total_decimals == 2 { pal.accent_soft } else { pal.btn_bg }))
                         .content(btn_txt("小计保留 2 位小数", if self.doc.total_decimals == 2 { white } else { pal.text_pri }))
                         .on_click(context.message(AppMsg::SetDecimals(4, 2))),
@@ -874,12 +862,11 @@ impl Component for GcspApp {
         }
         .grid_row(1);
 
-        // 2. 左侧：工程树状目录（点击可定位/聚焦分支，默认全景展示所有数据）
+        // 2. 左侧树状目录
         let mut tree_nav_btns: Vec<View> = vec![
             Button::new()
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                .corner_radius(CornerRadius::uniform(7.0))
                 .background(Brush::Solid(if self.focus_group_idx.is_none() { pal.row_sel } else { pal.surface_bg }))
                 .border_brush(Brush::Solid(if self.focus_group_idx.is_none() { pal.accent_soft } else { pal.border }))
                 .border_thickness(Thickness::uniform(1.0))
@@ -904,7 +891,6 @@ impl Component for GcspApp {
                 Button::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                    .corner_radius(CornerRadius::uniform(7.0))
                     .background(Brush::Solid(if is_sel { pal.row_sel } else { pal.surface_bg }))
                     .border_brush(Brush::Solid(if is_sel { pal.accent_soft } else { pal.border }))
                     .border_thickness(Thickness::uniform(1.0))
@@ -926,10 +912,10 @@ impl Component for GcspApp {
             .column_spacing(6.0)
             .row_spacing(6.0)
             .children((
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(pal.accent)).content(btn_txt("+ 算量行", white)).on_click(context.message(AppMsg::AddItemRow)).grid_row(0).grid_column(0),
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+ 分组节点", pal.text_pri)).on_click(context.message(AppMsg::AddGroupRow)).grid_row(0).grid_column(1),
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("← 升级", pal.text_pri)).on_click(context.message(AppMsg::PromoteLevel)).grid_row(1).grid_column(0),
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("→ 降级", pal.text_pri)).on_click(context.message(AppMsg::DemoteLevel)).grid_row(1).grid_column(1),
+                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(pal.accent)).content(btn_txt("+ 算量行", white)).on_click(context.message(AppMsg::AddItemRow)).grid_row(0).grid_column(0),
+                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+ 分组节点", pal.text_pri)).on_click(context.message(AppMsg::AddGroupRow)).grid_row(0).grid_column(1),
+                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(pal.btn_bg)).content(btn_txt("← 升级", pal.text_pri)).on_click(context.message(AppMsg::PromoteLevel)).grid_row(1).grid_column(0),
+                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(pal.btn_bg)).content(btn_txt("→ 降级", pal.text_pri)).on_click(context.message(AppMsg::DemoteLevel)).grid_row(1).grid_column(1),
             ));
 
         let sidebar = round_stretch(
@@ -951,14 +937,14 @@ impl Component for GcspApp {
                     )),
                     ScrollViewer::new().grid_row(2).content(StackPanel::new().spacing(5.0).children(tree_nav_btns)),
                     Grid::new().columns([GridLength::Star(1.0), GridLength::Star(1.0)]).column_spacing(6.0).grid_row(3).children((
-                        Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("全部展开", pal.text_pri)).on_click(context.message(AppMsg::ExpandAllGroups(true))).grid_column(0),
-                        Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("全部收起", pal.text_pri)).on_click(context.message(AppMsg::ExpandAllGroups(false))).grid_column(1),
+                        Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(pal.btn_bg)).content(btn_txt("全部展开", pal.text_pri)).on_click(context.message(AppMsg::ExpandAllGroups(true))).grid_column(0),
+                        Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(pal.btn_bg)).content(btn_txt("全部收起", pal.text_pri)).on_click(context.message(AppMsg::ExpandAllGroups(false))).grid_column(1),
                     )),
                 )),
         )
         .grid_column(0);
 
-        // 3. 中央：树状全景对量一张大表
+        // 3. 中央：树状全景大表
         let center_workspace: Grid = match self.tab {
             WorkspaceTab::TreeTable => {
                 let focus_range = if self.focus_only {
@@ -982,9 +968,9 @@ impl Component for GcspApp {
                         .column_spacing(8.0)
                         .children((
                             TextBlock::new().text(scope_label).foreground(fg_acc.clone()).vertical_alignment(VerticalAlignment::Center).grid_column(0),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt(if self.focus_only { "显示全部全景" } else { "仅看选中分支" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleFocusOnly)).grid_column(1),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.accent)).content(btn_txt("+ 新增算量行", white)).on_click(context.message(AppMsg::AddItemRow)).grid_column(2),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("？算式说明", pal.text_pri)).on_click(context.message(AppMsg::ToggleHelpTip)).grid_column(3),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if self.focus_only { "显示全部全景" } else { "仅看选中分支" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleFocusOnly)).grid_column(1),
+                            Button::new().background(Brush::Solid(pal.accent)).content(btn_txt("+ 新增算量行", white)).on_click(context.message(AppMsg::AddItemRow)).grid_column(2),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("？算式说明", pal.text_pri)).on_click(context.message(AppMsg::ToggleHelpTip)).grid_column(3),
                         )),
                 )
                 .grid_row(0);
@@ -1059,7 +1045,6 @@ impl Component for GcspApp {
                             .column_spacing(6.0)
                             .children((
                                 Button::new()
-                                    .corner_radius(CornerRadius::uniform(5.0))
                                     .background(Brush::Solid(pal.surface_bg))
                                     .content(btn_txt(arrow, pal.text_acc))
                                     .on_click(context.message(AppMsg::ToggleGroupCollapse(idx)))
@@ -1067,7 +1052,6 @@ impl Component for GcspApp {
                                 Button::new()
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                                    .corner_radius(CornerRadius::uniform(7.0))
                                     .background(Brush::Solid(bg))
                                     .border_brush(Brush::Solid(bd))
                                     .border_thickness(Thickness::uniform(1.0))
@@ -1098,7 +1082,6 @@ impl Component for GcspApp {
                             Button::new()
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                                .corner_radius(CornerRadius::uniform(7.0))
                                 .background(Brush::Solid(bg))
                                 .border_brush(Brush::Solid(bd))
                                 .border_thickness(Thickness::uniform(1.0))
@@ -1149,12 +1132,12 @@ impl Component for GcspApp {
                     ));
 
                 let unit_quick = StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
-                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("m²", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("m²"))),
-                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("m³", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("m³"))),
-                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("m", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("m"))),
-                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("kg", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("kg"))),
-                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("t", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("t"))),
-                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("个", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("个"))),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("m²", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("m²"))),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("m³", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("m³"))),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("m", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("m"))),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("kg", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("kg"))),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("t", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("t"))),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("个", pal.text_pri)).on_click(context.message(AppMsg::SetEditUnitQuick("个"))),
                 ));
 
                 let edit_row2 = Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]).column_spacing(6.0).children((
@@ -1167,13 +1150,13 @@ impl Component for GcspApp {
                     TextBlock::new().text("备注:").foreground(fg_mut.clone()).vertical_alignment(VerticalAlignment::Center).grid_column(0),
                     TextBox::new().placeholder_text("图集依据 / 审计备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).grid_column(1),
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).grid_column(2).children((
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.accent)).content(btn_txt("+ 算量行", white)).on_click(context.message(AppMsg::AddItemRow)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("复制", pal.text_pri)).on_click(context.message(AppMsg::DuplicateSelectedRow)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("←升级", pal.text_pri)).on_click(context.message(AppMsg::PromoteLevel)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("→降级", pal.text_pri)).on_click(context.message(AppMsg::DemoteLevel)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::MoveRowUp)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::MoveRowDown)),
-                        Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除", pal.text_pri)).on_click(context.message(AppMsg::DeleteSelectedRow)),
+                        Button::new().background(Brush::Solid(pal.accent)).content(btn_txt("+ 算量行", white)).on_click(context.message(AppMsg::AddItemRow)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("复制", pal.text_pri)).on_click(context.message(AppMsg::DuplicateSelectedRow)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("←升级", pal.text_pri)).on_click(context.message(AppMsg::PromoteLevel)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("→降级", pal.text_pri)).on_click(context.message(AppMsg::DemoteLevel)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::MoveRowUp)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::MoveRowDown)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除", pal.text_pri)).on_click(context.message(AppMsg::DeleteSelectedRow)),
                     )),
                 ));
 
@@ -1204,15 +1187,15 @@ impl Component for GcspApp {
                         Thickness::new(10.0, 8.0, 10.0, 8.0),
                         10.0,
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("放大+", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(1.35))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("缩小-", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(0.74))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("全图", pal.text_pri)).on_click(context.message(AppMsg::CadResetView)),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("←", pal.text_pri)).on_click(context.message(AppMsg::CadPan(-0.18, 0.0))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("→", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.18, 0.0))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, 0.18))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, -0.18))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(if self.cad_mm_to_m { pal.accent } else { pal.btn_bg })).content(btn_txt("mm→m", if self.cad_mm_to_m { white } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadUnitMmToM(true))),
-                            Button::new().corner_radius(rad).background(Brush::Solid(if !self.cad_mm_to_m { pal.accent } else { pal.btn_bg })).content(btn_txt("原值 m", if !self.cad_mm_to_m { white } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadUnitMmToM(false))),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("放大+", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(1.35))),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("缩小-", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(0.74))),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("全图", pal.text_pri)).on_click(context.message(AppMsg::CadResetView)),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("←", pal.text_pri)).on_click(context.message(AppMsg::CadPan(-0.18, 0.0))),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("→", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.18, 0.0))),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, 0.18))),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, -0.18))),
+                            Button::new().background(Brush::Solid(if self.cad_mm_to_m { pal.accent } else { pal.btn_bg })).content(btn_txt("mm→m", if self.cad_mm_to_m { white } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadUnitMmToM(true))),
+                            Button::new().background(Brush::Solid(if !self.cad_mm_to_m { pal.accent } else { pal.btn_bg })).content(btn_txt("原值 m", if !self.cad_mm_to_m { white } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadUnitMmToM(false))),
                         )),
                     ).grid_row(0);
 
@@ -1240,9 +1223,9 @@ impl Component for GcspApp {
                         let vis_txt = if stat.visible { "显" } else { "隐" };
                         let mut layer_children: Vec<View> = vec![
                             Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]).column_spacing(6.0).children((
-                                Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt(vis_txt, pal.text_pri)).on_click(context.message(AppMsg::ToggleCadLayer(lname.clone()))).grid_column(0),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(vis_txt, pal.text_pri)).on_click(context.message(AppMsg::ToggleCadLayer(lname.clone()))).grid_column(0),
                                 TextBlock::new().text(format!("[{lname}] ({}图元) 总长 {len_m:.2}m", stat.entity_count)).foreground(fg_pri.clone()).grid_column(1),
-                                Button::new().corner_radius(rad).background(Brush::Solid(pal.accent)).content(btn_txt("+入大表(长)", white)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).grid_column(2),
+                                Button::new().background(Brush::Solid(pal.accent)).content(btn_txt("+入大表(长)", white)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).grid_column(2),
                             )).into(),
                         ];
                         for (ri, reg) in stat.closed_regions.iter().take(10).enumerate() {
@@ -1251,8 +1234,8 @@ impl Component for GcspApp {
                             layer_children.push(
                                 StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
                                     TextBlock::new().text(format!("  闭合#{}: {area_m2:.2}m² (周{peri_m:.2}m)", ri + 1)).foreground(fg_acc.clone()),
-                                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+面积", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, false))),
-                                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+装修3件套", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, true))),
+                                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+面积", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, false))),
+                                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+装修3件套", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, true))),
                                 )).into(),
                             );
                         }
@@ -1260,7 +1243,7 @@ impl Component for GcspApp {
                             layer_children.push(
                                 StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
                                     TextBlock::new().text(format!("  图块 [{bname}] × {bcnt} 个")).foreground(fg_mut.clone()),
-                                    Button::new().corner_radius(rad).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+入大表(个)", pal.text_pri)).on_click(context.message(AppMsg::ImportCadBlockCount(lname.clone(), bname.clone()))),
+                                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+入大表(个)", pal.text_pri)).on_click(context.message(AppMsg::ImportCadBlockCount(lname.clone(), bname.clone()))),
                                 )).into(),
                             );
                         }
@@ -1290,7 +1273,7 @@ impl Component for GcspApp {
                             TextBlock::new()
                                 .text("点击下方按钮导入 .dxf 或 AutoCAD/天正 .dwg 图纸。\n提取的线段长度、闭合面积和图块数量会直接插入到你当前树状算量表的对应节点下。")
                                 .foreground(fg_mut.clone()),
-                            Button::new().corner_radius(rad).background(Brush::Solid(pal.accent)).content(btn_txt("选择并导入 DWG / DXF 图纸", white)).on_click(context.message(AppMsg::PickImportCad)),
+                            Button::new().background(Brush::Solid(pal.accent)).content(btn_txt("选择并导入 DWG / DXF 图纸", white)).on_click(context.message(AppMsg::PickImportCad)),
                         )),
                     )
                 }
@@ -1306,12 +1289,12 @@ impl Component for GcspApp {
                 .column_spacing(6.0)
                 .row_spacing(6.0)
                 .children((
-                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(if self.wizard_kind == kinds[0] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[0].title(), if self.wizard_kind == kinds[0] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[0]))).grid_row(0).grid_column(0),
-                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(if self.wizard_kind == kinds[1] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[1].title(), if self.wizard_kind == kinds[1] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[1]))).grid_row(0).grid_column(1),
-                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(if self.wizard_kind == kinds[2] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[2].title(), if self.wizard_kind == kinds[2] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[2]))).grid_row(1).grid_column(0),
-                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(if self.wizard_kind == kinds[3] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[3].title(), if self.wizard_kind == kinds[3] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[3]))).grid_row(1).grid_column(1),
-                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(if self.wizard_kind == kinds[4] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[4].title(), if self.wizard_kind == kinds[4] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[4]))).grid_row(2).grid_column(0),
-                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).corner_radius(rad).background(Brush::Solid(if self.wizard_kind == kinds[5] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[5].title(), if self.wizard_kind == kinds[5] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[5]))).grid_row(2).grid_column(1),
+                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == kinds[0] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[0].title(), if self.wizard_kind == kinds[0] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[0]))).grid_row(0).grid_column(0),
+                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == kinds[1] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[1].title(), if self.wizard_kind == kinds[1] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[1]))).grid_row(0).grid_column(1),
+                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == kinds[2] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[2].title(), if self.wizard_kind == kinds[2] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[2]))).grid_row(1).grid_column(0),
+                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == kinds[3] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[3].title(), if self.wizard_kind == kinds[3] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[3]))).grid_row(1).grid_column(1),
+                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == kinds[4] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[4].title(), if self.wizard_kind == kinds[4] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[4]))).grid_row(2).grid_column(0),
+                    Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == kinds[5] { pal.accent } else { pal.btn_bg })).content(btn_txt(kinds[5].title(), if self.wizard_kind == kinds[5] { white } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(kinds[5]))).grid_row(2).grid_column(1),
                 ));
 
             let fields = self.wizard_kind.fields();
@@ -1349,7 +1332,6 @@ impl Component for GcspApp {
                         ),
                         Button::new()
                             .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .corner_radius(rad)
                             .background(Brush::Solid(pal.accent))
                             .padding(Thickness::new(10.0, 9.0, 10.0, 9.0))
                             .content(btn_txt("计算并加入树状大表", white))
