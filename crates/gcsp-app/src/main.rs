@@ -139,7 +139,7 @@ fn framed_card(bg: Color, border: Color, pad: Thickness, inner: impl Into<View>)
             .background(Brush::Solid(bg))
             .border_brush(Brush::Solid(border))
             .border_thickness(Thickness::uniform(1.0)),
-        StackPanel::new().padding(pad).children((inner.into(),)),
+        StackPanel::new().margin(pad).children((inner.into(),)),
     ))
 }
 
