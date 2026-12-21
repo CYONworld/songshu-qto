@@ -132,15 +132,26 @@ impl ThemePalette {
     }
 }
 
-fn framed_card(bg: Color, border: Color, pad: Thickness, inner: impl Into<View>) -> View {
-    StackPanel::new()
-        .background(Brush::Solid(border))
-        .padding(Thickness::uniform(1.0))
-        .children((StackPanel::new()
+/// 固定高度卡片：底层 Border 画背景+1px边框，上层 StackPanel 做内边距
+fn framed_card(bg: Color, border: Color, pad: Thickness, inner: impl Into<View>) -> Grid {
+    Grid::new().children((
+        Border::new()
             .background(Brush::Solid(bg))
-            .padding(pad)
-            .children((inner.into(),)),))
-        .into()
+            .border_brush(Brush::Solid(border))
+            .border_thickness(Thickness::uniform(1.0)),
+        StackPanel::new().padding(pad).children((inner.into(),)),
+    ))
+}
+
+/// 自适应高度卡片：底层 Border 画背景+1px边框，上层 Grid 用 margin 保证 Star(1.0)/ScrollViewer 撑满高度
+fn framed_stretch(bg: Color, border: Color, pad: Thickness, inner: Grid) -> Grid {
+    Grid::new().children((
+        Border::new()
+            .background(Brush::Solid(bg))
+            .border_brush(Brush::Solid(border))
+            .border_thickness(Thickness::uniform(1.0)),
+        inner.margin(pad),
+    ))
 }
 
 fn btn_txt(label: &str, color: Color) -> TextBlock {
@@ -743,7 +754,8 @@ impl Component for GcspApp {
                         .on_click(context.message(AppMsg::ToggleDarkTheme))
                         .grid_column(2),
                 )),
-        );
+        )
+        .grid_row(0);
 
         let sheet_cards: Vec<View> = self
             .doc
@@ -775,13 +787,14 @@ impl Component for GcspApp {
                                 .grid_column(1),
                         )),
                 )
+                .into()
             })
             .collect();
 
-        let sidebar = framed_card(
+        let sidebar = framed_stretch(
             pal.sidebar_bg,
             pal.border,
-            Thickness::new(10.0, 10.0, 10.0, 10.0),
+            Thickness::uniform(10.0),
             Grid::new()
                 .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
                 .row_spacing(8.0)
@@ -805,9 +818,10 @@ impl Component for GcspApp {
                         Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除当前表", pal.text_primary)).on_click(context.message(AppMsg::DeleteCurrentSheet)),
                     )),
                 )),
-        );
+        )
+        .grid_column(0);
 
-        let main_workspace: View = match self.tab {
+        let main_workspace_grid: Grid = match self.tab {
             WorkspaceTab::Sheets => {
                 let active_sheet = self.active_sheet();
                 let evals = evaluate_sheet(active_sheet, self.doc.expr_decimals, self.doc.total_decimals);
@@ -838,7 +852,8 @@ impl Component for GcspApp {
                                     ),
                                 ),
                         )),
-                );
+                )
+                .grid_row(0);
 
                 let list_header = framed_card(
                     pal.section_bg,
@@ -860,7 +875,8 @@ impl Component for GcspApp {
                             TextBlock::new().text("数量/系数").foreground(fg_acc.clone()).grid_column(6),
                             TextBlock::new().text("工程量小计").foreground(fg_acc.clone()).grid_column(7),
                         )),
-                );
+                )
+                .grid_row(1);
 
                 let row_views: Vec<View> = if active_sheet.rows.is_empty() {
                     vec![framed_card(
@@ -870,7 +886,7 @@ impl Component for GcspApp {
                         TextBlock::new()
                             .text("当前表暂无算量行：可点击上方“+ 模板”直接插入，或在下方输入名称与计算式后点“添加新行”")
                             .foreground(fg_mut.clone()),
-                    )]
+                    ).into()]
                 } else {
                     active_sheet.rows.iter().zip(evals.iter()).enumerate().map(|(idx, (row, ev))| {
                         let is_sel = self.selected_row_idx == Some(idx);
@@ -910,16 +926,17 @@ impl Component for GcspApp {
                                 ))
                                 .into()
                         };
-                        framed_card(bg, bd, Thickness::new(8.0, 5.0, 8.0, 5.0), inner)
+                        framed_card(bg, bd, Thickness::new(8.0, 5.0, 8.0, 5.0), inner).into()
                     }).collect()
                 };
 
-                let table_scroll = framed_card(
+                let table_scroll = framed_stretch(
                     pal.sidebar_bg,
                     pal.border,
-                    Thickness::new(4.0, 4.0, 4.0, 4.0),
-                    ScrollViewer::new().content(StackPanel::new().spacing(3.0).children(row_views)),
-                );
+                    Thickness::uniform(4.0),
+                    Grid::new().children((ScrollViewer::new().content(StackPanel::new().spacing(3.0).children(row_views)),)),
+                )
+                .grid_row(2);
 
                 let spec_btns = StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("土建", pal.text_primary)).on_click(context.message(AppMsg::SetEditSpecialty(Specialty::Civil))),
@@ -974,18 +991,13 @@ impl Component for GcspApp {
                         edit_row1, edit_row2, edit_row3,
                         TextBlock::new().text(self.preview_draft()).foreground(fg_acc.clone()),
                     )),
-                );
+                )
+                .grid_row(3);
 
                 Grid::new()
                     .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
                     .row_spacing(6.0)
-                    .children((
-                        sheet_meta_bar.grid_row(0),
-                        list_header.grid_row(1),
-                        table_scroll.grid_row(2),
-                        edit_card.grid_row(3),
-                    ))
-                    .into()
+                    .children((sheet_meta_bar, list_header, table_scroll, edit_card))
             }
 
             WorkspaceTab::Cad => {
@@ -1012,7 +1024,8 @@ impl Component for GcspApp {
                                 .content(btn_txt("单位: m", if !self.cad_mm_to_m { white } else { pal.text_primary }))
                                 .on_click(context.message(AppMsg::SetCadUnitMmToM(false))),
                         )),
-                    );
+                    )
+                    .grid_row(0);
 
                     let preview_view: View = if let Some(ref png) = self.cad_preview_path {
                         let uri = format!("file:///{}", png.to_string_lossy().replace('\\', "/"));
@@ -1024,12 +1037,13 @@ impl Component for GcspApp {
                         TextBlock::new().text("正在渲染图纸预览...").foreground(fg_mut.clone()).into()
                     };
 
-                    let canvas_box = framed_card(
+                    let canvas_box = framed_stretch(
                         Color::argb(255, 24, 28, 36),
                         pal.border,
                         Thickness::uniform(4.0),
-                        preview_view,
-                    );
+                        Grid::new().children((preview_view,)),
+                    )
+                    .grid_column(0);
 
                     let mut extract_items: Vec<View> = Vec::new();
                     for (lname, stat) in &cad.layers {
@@ -1069,25 +1083,28 @@ impl Component for GcspApp {
                             pal.border,
                             Thickness::new(8.0, 6.0, 8.0, 6.0),
                             StackPanel::new().spacing(4.0).children(layer_children),
-                        ));
+                        ).into());
                     }
 
-                    let extract_panel = framed_card(
+                    let extract_panel = framed_stretch(
                         pal.sidebar_bg,
                         pal.border,
-                        Thickness::new(8.0, 8.0, 8.0, 8.0),
-                        ScrollViewer::new().content(StackPanel::new().spacing(6.0).children(extract_items)),
-                    );
+                        Thickness::uniform(8.0),
+                        Grid::new().children((ScrollViewer::new().content(StackPanel::new().spacing(6.0).children(extract_items)),)),
+                    )
+                    .grid_column(1);
 
                     Grid::new()
                         .rows([GridLength::Auto, GridLength::Star(1.0)])
                         .row_spacing(6.0)
                         .children((
-                            cad_toolbar.grid_row(0),
-                            Grid::new().columns([GridLength::Star(1.3), GridLength::Star(1.0)]).column_spacing(8.0).grid_row(1)
-                                .children((canvas_box.grid_column(0), extract_panel.grid_column(1))),
+                            cad_toolbar,
+                            Grid::new()
+                                .columns([GridLength::Star(1.3), GridLength::Star(1.0)])
+                                .column_spacing(8.0)
+                                .grid_row(1)
+                                .children((canvas_box, extract_panel)),
                         ))
-                        .into()
                 } else {
                     framed_card(
                         pal.card_bg,
@@ -1106,7 +1123,8 @@ impl Component for GcspApp {
                     )
                 }
             }
-        };
+        }
+        .grid_column(1);
 
         let active_evals = evaluate_sheet(self.active_sheet(), self.doc.expr_decimals, self.doc.total_decimals);
         let mut unit_totals: BTreeMap<String, f64> = BTreeMap::new();
@@ -1131,25 +1149,27 @@ impl Component for GcspApp {
             TextBlock::new()
                 .text(format!("当前表: 【{}】  |  表内汇总 -> {}  |  {}", self.active_sheet().sheet_name, summary_str, self.status_text))
                 .foreground(fg_mut),
-        );
+        )
+        .grid_row(2);
 
         let root_grid = Grid::new()
             .rows([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto])
             .row_spacing(8.0)
+            .margin(Thickness::new(10.0, 8.0, 10.0, 8.0))
             .children((
-                top_bar.grid_row(0),
+                top_bar,
                 Grid::new()
                     .columns([GridLength::Pixel(260.0), GridLength::Star(1.0)])
                     .column_spacing(8.0)
                     .grid_row(1)
-                    .children((sidebar.grid_column(0), main_workspace.grid_column(1))),
-                status_bar.grid_row(2),
+                    .children((sidebar, main_workspace_grid)),
+                status_bar,
             ));
 
-        let outer = StackPanel::new()
-            .background(Brush::Solid(pal.window_bg))
-            .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
-            .children((root_grid,));
+        let outer = Grid::new().children((
+            Border::new().background(Brush::Solid(pal.window_bg)),
+            root_grid,
+        ));
 
         context.window_frame("工程算盘 v0.2 - 现代工程量计算书 & CAD取量", outer)
     }
