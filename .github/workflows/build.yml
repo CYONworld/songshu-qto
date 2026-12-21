@@ -24,10 +24,18 @@ jobs:
       - name: Install Inno Setup
         run: choco install innosetup -y
 
-      - name: Build setup exe
+      - name: Stage runtime files and build setup exe
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path ".\dist" | Out-Null
+          Remove-Item ".\stage" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path ".\stage", ".\dist" | Out-Null
+          $excludeDirs = @("build", "deps", "examples", "incremental", ".fingerprint")
+          Get-ChildItem ".\target\release" | Where-Object {
+            if ($_.PSIsContainer) { $excludeDirs -notcontains $_.Name }
+            else { $_.Extension -notin @(".pdb", ".d", ".lib", ".exp") }
+          } | Copy-Item -Destination ".\stage" -Recurse -Force
+          Write-Host "Staged files:"
+          Get-ChildItem ".\stage" -Name
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" ".\installer\gcsp.iss"
 
       - name: Upload installer artifact
