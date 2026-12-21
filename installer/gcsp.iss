@@ -1,4 +1,4 @@
-﻿[Setup]
+[Setup]
 AppName=工程算盘
 AppVersion=0.1.0
 AppPublisher=工程算盘自用版
@@ -21,12 +21,7 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"
 
 [Files]
-Source: "..\target\release\gcsp-app.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\target\release\*.pri"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\target\release\*.winmd"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\target\release\*.manifest"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\target\release\Microsoft.WindowsAppRuntime\*"; DestDir: "{app}\Microsoft.WindowsAppRuntime"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\工程算盘"; Filename: "{app}\gcsp-app.exe"
