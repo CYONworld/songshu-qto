@@ -265,7 +265,7 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
             }
             let code = level_counters[..=lvl]
                 .iter()
-                .map(|c| c.max(1).to_string())
+                .map(|c| c.max(&1).to_string())
                 .collect::<Vec<_>>()
                 .join(".");
 
