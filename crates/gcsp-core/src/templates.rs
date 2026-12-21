@@ -1,98 +1,122 @@
-use crate::Specialty;
+use crate::{CalcRow, Specialty};
 
-#[derive(Debug, Clone)]
-pub struct FormulaTemplate {
-    pub title: &'static str,
-    pub specialty: Specialty,
-    pub default_name: &'static str,
-    pub formula: &'static str,
-    pub count_expr: &'static str,
-    pub unit: &'static str,
-    pub note: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WizardKind {
+    PitEarthwork,
+    PadFoundation,
+    BrickWall,
+    PipeInsulation,
+    RoomDecoration3,
+    RebarWeight,
 }
 
-pub fn builtin_templates() -> Vec<FormulaTemplate> {
-    vec![
-        FormulaTemplate {
-            title: "土建: 放坡基坑土方",
-            specialty: Specialty::Civil,
-            default_name: "基坑挖土方",
-            formula: "PRISMOID(10.0+2*0.3[下口长], 8.0+2*0.3[下口宽], 10.0+2*0.3+2*0.5*2.0[上口长], 8.0+2*0.3+2*0.5*2.0[上口宽], 2.0[挖深])",
-            count_expr: "1",
-            unit: "m³",
-            note: "四面放坡 K=0.5, 工作面 c=0.3m",
-        },
-        FormulaTemplate {
-            title: "土建: 四棱台独立基础",
-            specialty: Specialty::Civil,
-            default_name: "独立基础混凝土",
-            formula: "2.4*2.4*0.3[下阶长方体] + PRISMOID(2.4, 2.4, 0.8, 0.8, 0.25)[上阶棱台]",
-            count_expr: "1",
-            unit: "m³",
-            note: "C30 现浇砼",
-        },
-        FormulaTemplate {
-            title: "土建: 外墙砖砌体(扣门窗)",
-            specialty: Specialty::Civil,
-            default_name: "一层外墙砌筑",
-            formula: "(12.6+8.4)*2*3.0[毛墙面积] - 1.5*2.1[扣除大门] - 1.8*1.5*4[扣除窗户]",
-            count_expr: "0.24[240墙厚]",
-            unit: "m³",
-            note: "实心砖/加气块",
-        },
-        FormulaTemplate {
-            title: "水电: 管道绝热保温",
-            specialty: Specialty::Mep,
-            default_name: "给水管橡塑保温",
-            formula: "PIPE_INSU(0.108[DN100外径m], 0.030[保温厚30mm], 45.5[水平管]+3.6*2[立管])",
-            count_expr: "1",
-            unit: "m³",
-            note: "按1.033绝热规范系数",
-        },
-        FormulaTemplate {
-            title: "水电: 矩形风管面积",
-            specialty: Specialty::Mep,
-            default_name: "镀锌钢板风管",
-            formula: "(0.8+0.4)*2[周长] * 28.5[风管长度]",
-            count_expr: "1",
-            unit: "m²",
-            note: "800x400 风管",
-        },
-        FormulaTemplate {
-            title: "水电: 电气配管配线",
-            specialty: Specialty::Mep,
-            default_name: "照明穿线 BV-2.5",
-            formula: "(36.4[平面管长] + (3.2-1.3)*5[开关立管] + 0.5*2[配电箱预留])",
-            count_expr: "3[3根线]",
-            unit: "m",
-            note: "平面量长+竖向立管+预留",
-        },
-        FormulaTemplate {
-            title: "装修: 地面地砖铺贴",
-            specialty: Specialty::Decoration,
-            default_name: "客厅地砖铺贴",
-            formula: "5.4*4.2[主客厅] + 1.2*2.4[门厅过道]",
-            count_expr: "1.02[含2%损耗]",
-            unit: "m²",
-            note: "800x800 玻化砖",
-        },
-        FormulaTemplate {
-            title: "装修: 墙面乳胶漆",
-            specialty: Specialty::Decoration,
-            default_name: "室内墙面乳胶漆",
-            formula: "(5.4+4.2)*2*2.8[周长x净高] - 0.9*2.1[门] - 2.4*1.8[窗]",
-            count_expr: "1",
-            unit: "m²",
-            note: "一底两面",
-        },
-        FormulaTemplate {
-            title: "钢筋: 纵筋长度与理论重",
-            specialty: Specialty::Rebar,
-            default_name: "KL1 上部通长筋",
-            formula: "(6.0[净跨] + 2*35*0.020[两端22G101锚固]) * REBAR_W(20)",
-            count_expr: "4[4根]",
-            unit: "kg",
-            note: "HRB400 Φ20, 理论重0.00617*d^2",
-        },
-    ]
+impl WizardKind {
+    pub fn all() -> [WizardKind; 6] {
+        [
+            WizardKind::PitEarthwork,
+            WizardKind::PadFoundation,
+            WizardKind::BrickWall,
+            WizardKind::PipeInsulation,
+            WizardKind::RoomDecoration3,
+            WizardKind::RebarWeight,
+        ]
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            WizardKind::PitEarthwork => "土建·放坡基坑",
+            WizardKind::PadFoundation => "土建·四棱台独基",
+            WizardKind::BrickWall => "土建·墙体扣门窗",
+            WizardKind::PipeInsulation => "水电·管道保温",
+            WizardKind::RoomDecoration3 => "装修·房间三件套",
+            WizardKind::RebarWeight => "钢筋·下料重量",
+        }
+    }
+
+    pub fn fields(&self) -> [(&'static str, &'static str); 5] {
+        match self {
+            WizardKind::PitEarthwork => [
+                ("垫层长 a(m)", "10.0"), ("垫层宽 b(m)", "8.0"), ("工作面 c(m)", "0.3"),
+                ("挖深 H(m)", "2.0"), ("放坡系数 K", "0.5"),
+            ],
+            WizardKind::PadFoundation => [
+                ("底板长 A(m)", "2.4"), ("底板宽 B(m)", "2.4"), ("底阶高 h1(m)", "0.3"),
+                ("顶面宽 a(m)", "0.8"), ("棱台高 h2(m)", "0.25"),
+            ],
+            WizardKind::BrickWall => [
+                ("墙中心总长 L(m)", "42.0"), ("墙高 H(m)", "3.0"), ("墙厚 d(m)", "0.24"),
+                ("扣门总面积(m²)", "3.15"), ("扣窗总面积(m²)", "10.8"),
+            ],
+            WizardKind::PipeInsulation => [
+                ("管道外径 D(m)", "0.108"), ("保温厚度 δ(m)", "0.030"), ("水平管长(m)", "45.5"),
+                ("立管数量(根)", "2"), ("单根立管高(m)", "3.6"),
+            ],
+            WizardKind::RoomDecoration3 => [
+                ("房间净长 L(m)", "5.4"), ("房间净宽 W(m)", "4.2"), ("房间净高 H(m)", "2.8"),
+                ("扣门面积(m²)", "1.89"), ("扣窗面积(m²)", "4.32"),
+            ],
+            WizardKind::RebarWeight => [
+                ("构件名称", "KL1纵筋"), ("单根净长 L(m)", "6.0"), ("两端锚固加长(m)", "1.4"),
+                ("钢筋直径 d(mm)", "20"), ("根数 n(根)", "4"),
+            ],
+        }
+    }
+
+    pub fn build_rows(&self, level: u8, v: &[String; 5]) -> Vec<CalcRow> {
+        let g = |i: usize| -> String {
+            let s = v[i].trim();
+            if s.is_empty() { "0".into() } else { s.to_string() }
+        };
+        match self {
+            WizardKind::PitEarthwork => {
+                let (a, b, c, h, k) = (g(0), g(1), g(2), g(3), g(4));
+                vec![CalcRow::item(
+                    level, Specialty::Civil, "", "放坡基坑挖土方",
+                    format!("PRISMOID({a}+2*{c}[下长], {b}+2*{c}[下宽], {a}+2*{c}+2*{k}*{h}[上长], {b}+2*{c}+2*{k}*{h}[上宽], {h}[挖深])"),
+                    "1", "m³", format!("工作面c={c}, 放坡K={k}"),
+                )]
+            }
+            WizardKind::PadFoundation => {
+                let (a, b, h1, top, h2) = (g(0), g(1), g(2), g(3), g(4));
+                vec![CalcRow::item(
+                    level, Specialty::Civil, "", "独立基础混凝土",
+                    format!("{a}*{b}*{h1}[下阶长方体] + PRISMOID({a},{b},{top},{top},{h2})[上阶四棱台]"),
+                    "1", "m³", "参数化独立基础",
+                )]
+            }
+            WizardKind::BrickWall => {
+                let (l, h, d, door, win) = (g(0), g(1), g(2), g(3), g(4));
+                vec![CalcRow::item(
+                    level, Specialty::Civil, "", "砌体墙工程量",
+                    format!("{l}*{h}[毛墙面积] - {door}[扣门] - {win}[扣窗]"),
+                    format!("{d}[墙厚]"), "m³", "扣除门窗洞口",
+                )]
+            }
+            WizardKind::PipeInsulation => {
+                let (d, delta, hlen, risers, rh) = (g(0), g(1), g(2), g(3), g(4));
+                vec![CalcRow::item(
+                    level, Specialty::Mep, "", "管道绝热保温体积",
+                    format!("PIPE_INSU({d}[管外径], {delta}[保温厚], {hlen}[水平管]+{risers}*{rh}[立管])"),
+                    "1", "m³", "含1.033绝热系数",
+                )]
+            }
+            WizardKind::RoomDecoration3 => {
+                let (l, w, h, door, win) = (g(0), g(1), g(2), g(3), g(4));
+                vec![
+                    CalcRow::item(level, Specialty::Decoration, "", "房间地面工程量", format!("{l}*{w}[长x宽]"), "1", "m²", "房间三件套-地面"),
+                    CalcRow::item(level, Specialty::Decoration, "", "房间踢脚线面积", format!("({l}+{w})*2[房间周长] - 0.9[扣门宽]"), "0.15[150高踢脚]", "m²", "房间三件套-踢脚"),
+                    CalcRow::item(level, Specialty::Decoration, "", "房间墙面抹灰/乳胶漆", format!("({l}+{w})*2*{h}[周长x净高] - {door}[扣门] - {win}[扣窗]"), "1", "m²", "房间三件套-墙面"),
+                ]
+            }
+            WizardKind::RebarWeight => {
+                let name = if v[0].trim().is_empty() { "钢筋".to_string() } else { v[0].trim().to_string() };
+                let (l, anc, d, n) = (g(1), g(2), g(3), g(4));
+                vec![CalcRow::item(
+                    level, Specialty::Rebar, "", name,
+                    format!("({l}[净长] + {anc}[锚固弯钩]) * REBAR_W({d})"),
+                    format!("{n}[根数]"), "kg", format!("理论重 0.00617*{d}^2"),
+                )]
+            }
+        }
+    }
 }
