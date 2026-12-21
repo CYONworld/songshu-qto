@@ -308,7 +308,10 @@ impl GcspApp {
         if let Some(idx) = self.selected_row_idx {
             if let Some(row) = self.doc.rows.get(idx) {
                 if row.kind == RowKind::Group {
-                    return format!("当前选中【分组节点 (第{}级)】：修改名称可直接改分组标题，点「+ 新增算量行」会在其下增加子项", row.level + 1);
+                    return format!(
+                        "当前选中【分组节点 (第{}级)】：修改名称可直接改分组标题，点「+ 新增算量行」会在其下增加子项",
+                        row.level + 1
+                    );
                 }
             }
         }
@@ -324,7 +327,10 @@ impl GcspApp {
             if let Some(ev) = evals.get(idx) {
                 return match (&ev.expr_value, &ev.subtotal) {
                     (Ok(expr_v), Ok(sub_v)) => {
-                        format!("纯算式: {cleaned}   |   单件 = {expr_v:.4}   小计 = {sub_v:.3} {}", self.draft.unit)
+                        format!(
+                            "纯算式: {cleaned}   |   单件 = {expr_v:.4}   小计 = {sub_v:.3} {}",
+                            self.draft.unit
+                        )
                     }
                     (Err(e), _) => format!("公式提示: {e}"),
                     (_, Err(e)) => format!("计算提示: {e}"),
@@ -890,8 +896,8 @@ impl Component for GcspApp {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .horizontal_content_alignment(HorizontalAlignment::Stretch)
                     .background(Brush::Solid(if is_sel { pal.row_sel } else { pal.surface_bg }))
-                    .border_brush(Brush::Solid(if is_sel { pal.accent_soft } else { pal.border }))
-                    .border_thickness(Thickness::uniform(1.0))
+                    .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                    .on_click(context.message(AppMsg::FocusTreeBranch(Some(idx))))
                     .content(
                         Grid::new().columns([GridLength::Star(1.0), GridLength::Auto]).column_spacing(4.0).children((
                             TextBlock::new().text(format!("{indent}{arrow} {} {}", ev.tree_code, row.name)).foreground(fg_pri.clone()).font_size(12.5).grid_column(0),
@@ -1028,7 +1034,6 @@ impl Component for GcspApp {
                         } else {
                             match row.level { 0 => pal.grp0_bg, 1 => pal.grp1_bg, _ => pal.grp2_bg }
                         };
-                        let bd = if is_sel { pal.accent_soft } else { pal.border };
                         let arrow = if row.collapsed { "▶" } else { "▼" };
                         let sum_text = if ev.group_totals.is_empty() {
                             "—".into()
@@ -1049,10 +1054,10 @@ impl Component for GcspApp {
                                     .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .horizontal_content_alignment(HorizontalAlignment::Stretch)
                                     .background(Brush::Solid(bg))
-                                    .border_brush(Brush::Solid(bd))
-                                    .border_thickness(Thickness::uniform(1.0))
                                     .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
                                     .on_click(context.message(AppMsg::SelectRow(idx)))
+                                    .grid_column(1)
+                                    .content(
                                         Grid::new()
                                             .columns([GridLength::Pixel(56.0), GridLength::Pixel(66.0), GridLength::Star(1.0), GridLength::Auto])
                                             .children((
@@ -1066,7 +1071,6 @@ impl Component for GcspApp {
                         row_views.push(row_bar.into());
                     } else {
                         let bg = if is_sel { pal.row_sel } else if idx % 2 == 0 { pal.row_even } else { pal.row_odd };
-                        let bd = if is_sel { pal.accent_soft } else { pal.border };
                         let sub_str = match &ev.subtotal {
                             Ok(v) => format!("{v:.3} {}", row.unit),
                             Err(_) => "公式有误".into(),
@@ -1077,12 +1081,12 @@ impl Component for GcspApp {
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
                                 .background(Brush::Solid(bg))
-                                .border_brush(Brush::Solid(bd))
-                                .border_thickness(Thickness::uniform(1.0))
                                 .padding(Thickness::new(12.0, 8.0, 12.0, 8.0))
                                 .on_click(context.message(AppMsg::SelectRow(idx)))
                                 .content(
                                     Grid::new()
+                                        .columns([
+                                            GridLength::Pixel(64.0), GridLength::Pixel(70.0), GridLength::Pixel(68.0),
                                             GridLength::Pixel(210.0), GridLength::Star(1.0), GridLength::Pixel(90.0), GridLength::Pixel(165.0),
                                         ])
                                         .children((
