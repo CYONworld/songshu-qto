@@ -9,7 +9,7 @@ use windows_reactor::*;
 
 #[derive(Clone)]
 enum AppMsg {
-    FilterSpecialty(Option<Rc<str>>),
+    FilterSpecialty(Option<String>),
     NewProject,
     PickOpenProject,
     ProjectOpened(Result<(PathBuf, ProjectDoc), String>),
@@ -20,12 +20,12 @@ enum AppMsg {
     XlsxExported(Result<PathBuf, String>),
 
     SelectRow(Option<usize>),
-    EditName(Rc<str>),
-    EditVarName(Rc<str>),
-    EditFormula(Rc<str>),
-    EditCount(Rc<str>),
-    EditUnit(Rc<str>),
-    EditNote(Rc<str>),
+    EditName(String),
+    EditVarName(String),
+    EditFormula(String),
+    EditCount(String),
+    EditUnit(String),
+    EditNote(String),
     SetEditSpecialty(Specialty),
     SetEditUnitQuick(&'static str),
 
@@ -37,6 +37,28 @@ enum AppMsg {
     MoveRowDown,
     DeleteSelectedRow,
     ApplyTemplate(usize),
+}
+
+fn msg_filter_specialty(s: Option<Rc<str>>) -> AppMsg {
+    AppMsg::FilterSpecialty(s.map(|v| v.to_string()))
+}
+fn msg_edit_name(s: Rc<str>) -> AppMsg {
+    AppMsg::EditName(s.to_string())
+}
+fn msg_edit_var_name(s: Rc<str>) -> AppMsg {
+    AppMsg::EditVarName(s.to_string())
+}
+fn msg_edit_formula(s: Rc<str>) -> AppMsg {
+    AppMsg::EditFormula(s.to_string())
+}
+fn msg_edit_count(s: Rc<str>) -> AppMsg {
+    AppMsg::EditCount(s.to_string())
+}
+fn msg_edit_unit(s: Rc<str>) -> AppMsg {
+    AppMsg::EditUnit(s.to_string())
+}
+fn msg_edit_note(s: Rc<str>) -> AppMsg {
+    AppMsg::EditNote(s.to_string())
 }
 
 struct DraftRow {
@@ -277,12 +299,12 @@ impl Component for GcspApp {
                     self.load_row_into_draft(doc_idx);
                 }
             }
-            AppMsg::EditName(s) => self.draft.name = s.to_string(),
-            AppMsg::EditVarName(s) => self.draft.var_name = s.to_string(),
-            AppMsg::EditFormula(s) => self.draft.formula = s.to_string(),
-            AppMsg::EditCount(s) => self.draft.count_expr = s.to_string(),
-            AppMsg::EditUnit(s) => self.draft.unit = s.to_string(),
-            AppMsg::EditNote(s) => self.draft.note = s.to_string(),
+            AppMsg::EditName(s) => self.draft.name = s,
+            AppMsg::EditVarName(s) => self.draft.var_name = s,
+            AppMsg::EditFormula(s) => self.draft.formula = s,
+            AppMsg::EditCount(s) => self.draft.count_expr = s,
+            AppMsg::EditUnit(s) => self.draft.unit = s,
+            AppMsg::EditNote(s) => self.draft.note = s,
             AppMsg::SetEditSpecialty(sp) => self.draft.specialty = sp,
             AppMsg::SetEditUnitQuick(u) => self.draft.unit = u.to_string(),
             AppMsg::AddNewRow => {
@@ -395,7 +417,7 @@ impl Component for GcspApp {
                 keyed("deco", SelectorBarItem::new().text("装修")),
                 keyed("rebar", SelectorBarItem::new().text("钢筋")),
             ])
-            .on_selected_text_changed(context.callback(AppMsg::FilterSpecialty));
+            .on_selected_text_changed(context.callback(msg_filter_specialty));
 
         let tpl_buttons: Vec<View> = builtin_templates()
             .iter()
@@ -428,7 +450,7 @@ impl Component for GcspApp {
                 GridLength::Pixel(95.0),
                 GridLength::Pixel(140.0),
             ])
-            .padding(Thickness::new(12.0, 6.0, 12.0, 6.0))
+            .margin(Thickness::new(12.0, 6.0, 12.0, 6.0))
             .children((
                 TextBlock::new().text("序号").grid_column(0),
                 TextBlock::new().text("专业").grid_column(1),
@@ -448,7 +470,7 @@ impl Component for GcspApp {
                 let slot_key = format!("slot-{vis_slot}");
                 if row.kind == RowKind::Section {
                     let banner = Grid::new()
-                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                        .margin(Thickness::new(8.0, 6.0, 8.0, 6.0))
                         .children((TextBlock::new()
                             .text(format!("▎ {}  [{}]", row.name, row.specialty.label())),));
                     return DataItem::new(slot_key, banner);
@@ -470,7 +492,7 @@ impl Component for GcspApp {
                         GridLength::Pixel(95.0),
                         GridLength::Pixel(140.0),
                     ])
-                    .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
+                    .margin(Thickness::new(4.0, 4.0, 4.0, 4.0))
                     .children((
                         TextBlock::new().text(seq_str).grid_column(0),
                         TextBlock::new().text(row.specialty.label()).grid_column(1),
@@ -511,23 +533,23 @@ impl Component for GcspApp {
                 TextBox::new()
                     .placeholder_text("构件/项目名称（如：一层外墙砌筑）")
                     .text(self.draft.name.as_str())
-                    .on_text_changed(context.callback(AppMsg::EditName))
+                    .on_text_changed(context.callback(msg_edit_name))
                     .grid_column(0),
                 TextBox::new()
                     .placeholder_text("变量名(可选)")
                     .text(self.draft.var_name.as_str())
-                    .on_text_changed(context.callback(AppMsg::EditVarName))
+                    .on_text_changed(context.callback(msg_edit_var_name))
                     .grid_column(1),
                 spec_btns.grid_column(2),
                 TextBox::new()
                     .placeholder_text("数量/系数")
                     .text(self.draft.count_expr.as_str())
-                    .on_text_changed(context.callback(AppMsg::EditCount))
+                    .on_text_changed(context.callback(msg_edit_count))
                     .grid_column(3),
                 TextBox::new()
                     .placeholder_text("单位")
                     .text(self.draft.unit.as_str())
-                    .on_text_changed(context.callback(AppMsg::EditUnit))
+                    .on_text_changed(context.callback(msg_edit_unit))
                     .grid_column(4),
             ));
 
@@ -550,7 +572,7 @@ impl Component for GcspApp {
                 TextBox::new()
                     .placeholder_text("计算式：如 2*(5.4+3.6)[外墙] - 1.5*2.1[扣门] + SIND(30)*2")
                     .text(self.draft.formula.as_str())
-                    .on_text_changed(context.callback(AppMsg::EditFormula))
+                    .on_text_changed(context.callback(msg_edit_formula))
                     .grid_column(0),
                 unit_quick.grid_column(1),
             ));
@@ -562,7 +584,7 @@ impl Component for GcspApp {
                 TextBox::new()
                     .placeholder_text("备注 / 图集依据 / 审计说明")
                     .text(self.draft.note.as_str())
-                    .on_text_changed(context.callback(AppMsg::EditNote))
+                    .on_text_changed(context.callback(msg_edit_note))
                     .grid_column(0),
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -621,7 +643,7 @@ impl Component for GcspApp {
                 GridLength::Auto,
             ])
             .row_spacing(8.0)
-            .padding(Thickness::new(14.0, 10.0, 14.0, 10.0))
+            .margin(Thickness::new(14.0, 10.0, 14.0, 10.0))
             .children((
                 file_bar.grid_row(0),
                 spec_selector.grid_row(1),
