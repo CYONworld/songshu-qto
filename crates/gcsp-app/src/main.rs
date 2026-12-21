@@ -473,7 +473,7 @@ impl Component for GcspApp {
                         .margin(Thickness::new(8.0, 6.0, 8.0, 6.0))
                         .children((TextBlock::new()
                             .text(format!("▎ {}  [{}]", row.name, row.specialty.label())),));
-                    return DataItem::new(slot_key, banner);
+                    return DataItem::new(slot_key, &row.name).content(banner);
                 }
 
                 let sub_str = match &ev.subtotal {
@@ -502,7 +502,7 @@ impl Component for GcspApp {
                         TextBlock::new().text(row.count_expr.as_str()).grid_column(5),
                         TextBlock::new().text(sub_str).grid_column(6),
                     ));
-                DataItem::new(slot_key, row_grid)
+                DataItem::new(slot_key, &row.name).content(row_grid)
             })
             .collect();
 
