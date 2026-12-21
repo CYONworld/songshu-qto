@@ -868,8 +868,6 @@ impl Component for GcspApp {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
                 .background(Brush::Solid(if self.focus_group_idx.is_none() { pal.row_sel } else { pal.surface_bg }))
-                .border_brush(Brush::Solid(if self.focus_group_idx.is_none() { pal.accent_soft } else { pal.border }))
-                .border_thickness(Thickness::uniform(1.0))
                 .padding(Thickness::new(10.0, 7.0, 10.0, 7.0))
                 .content(TextBlock::new().text("⊞ 全部工程全景（一张表看全部）").foreground(fg_acc.clone()).font_size(13.0))
                 .on_click(context.message(AppMsg::FocusTreeBranch(None)))
@@ -894,8 +892,6 @@ impl Component for GcspApp {
                     .background(Brush::Solid(if is_sel { pal.row_sel } else { pal.surface_bg }))
                     .border_brush(Brush::Solid(if is_sel { pal.accent_soft } else { pal.border }))
                     .border_thickness(Thickness::uniform(1.0))
-                    .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
-                    .on_click(context.message(AppMsg::FocusTreeBranch(Some(idx))))
                     .content(
                         Grid::new().columns([GridLength::Star(1.0), GridLength::Auto]).column_spacing(4.0).children((
                             TextBlock::new().text(format!("{indent}{arrow} {} {}", ev.tree_code, row.name)).foreground(fg_pri.clone()).font_size(12.5).grid_column(0),
@@ -1057,8 +1053,6 @@ impl Component for GcspApp {
                                     .border_thickness(Thickness::uniform(1.0))
                                     .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
                                     .on_click(context.message(AppMsg::SelectRow(idx)))
-                                    .grid_column(1)
-                                    .content(
                                         Grid::new()
                                             .columns([GridLength::Pixel(56.0), GridLength::Pixel(66.0), GridLength::Star(1.0), GridLength::Auto])
                                             .children((
@@ -1089,8 +1083,6 @@ impl Component for GcspApp {
                                 .on_click(context.message(AppMsg::SelectRow(idx)))
                                 .content(
                                     Grid::new()
-                                        .columns([
-                                            GridLength::Pixel(64.0), GridLength::Pixel(70.0), GridLength::Pixel(68.0),
                                             GridLength::Pixel(210.0), GridLength::Star(1.0), GridLength::Pixel(90.0), GridLength::Pixel(165.0),
                                         ])
                                         .children((
