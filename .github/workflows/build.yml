@@ -1,0 +1,37 @@
+name: Build 工程算盘 Installer
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (with self-contained WinUI runtime)
+        run: cargo build --release -p gcsp-app
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y
+
+      - name: Build setup exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ".\dist" | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" ".\installer\gcsp.iss"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcsp-windows-installer
+          path: dist/*.exe
