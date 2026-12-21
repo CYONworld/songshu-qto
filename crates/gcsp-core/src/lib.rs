@@ -278,7 +278,7 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
                 subtotal: Ok(0.0),
                 group_totals: BTreeMap::new(),
             });
-            continue;
+            .map(|c| c.max(&1).to_string())
         }
 
         seq += 1;
