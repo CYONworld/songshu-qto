@@ -8,6 +8,7 @@ windows-reactor = "=0.101.0"
 serde_json = "1"
 rfd = "0.15"
 gcsp-core = { path = "../gcsp-core" }
+gcsp-cad = { path = "../gcsp-cad" }
 gcsp-export = { path = "../gcsp-export" }
 
 [build-dependencies]
