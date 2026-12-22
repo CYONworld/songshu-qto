@@ -1,11 +1,15 @@
+#ifndef AppVer
+  #define AppVer "0.6.0"
+#endif
+
 [Setup]
 AppName=工程算盘
-AppVersion=0.1.0
+AppVersion={#AppVer}
 AppPublisher=工程算盘自用版
 DefaultDirName={autopf}\工程算盘
 DefaultGroupName=工程算盘
 OutputDir=..\dist
-OutputBaseFilename=工程算盘_Setup_v0.1.0
+OutputBaseFilename=GCSP_Setup_v{#AppVer}
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
