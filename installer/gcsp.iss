@@ -1,15 +1,16 @@
 ﻿#ifndef AppVer
-  #define AppVer "0.7.0"
+  #define AppVer "0.9.0"
 #endif
 
 [Setup]
-AppName=工程算盘
+AppName=松鼠算量
 AppVersion={#AppVer}
-AppPublisher=工程算盘自用版
-DefaultDirName={autopf}\工程算盘
-DefaultGroupName=工程算盘
+AppPublisher=松鼠算量
+DefaultDirName={autopf}\松鼠算量
+DefaultGroupName=松鼠算量
 OutputDir=..\dist
-OutputBaseFilename=GCSP_Setup_v{#AppVer}
+OutputBaseFilename={#AppVer}-x64
+MinVersion=10.0.17763
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -17,6 +18,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 WizardStyle=modern
 ChangesAssociations=yes
+#ifdef HasIcon
+SetupIconFile=..\assets\app.ico
+UninstallDisplayIcon={app}\gcsp-app.exe
+#endif
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
@@ -28,13 +33,13 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Source: "..\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\工程算盘"; Filename: "{app}\gcsp-app.exe"
-Name: "{autodesktop}\工程算盘"; Filename: "{app}\gcsp-app.exe"; Tasks: desktopicon
+Name: "{group}\松鼠算量"; Filename: "{app}\gcsp-app.exe"
+Name: "{autodesktop}\松鼠算量"; Filename: "{app}\gcsp-app.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\.gcsp"; ValueType: string; ValueName: ""; ValueData: "GcspProjectFile"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\GcspProjectFile"; ValueType: string; ValueName: ""; ValueData: "工程算盘工程文件"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\GcspProjectFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\gcsp-app.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.gcsp"; ValueType: string; ValueName: ""; ValueData: "SquirrelQtyFile"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\SquirrelQtyFile"; ValueType: string; ValueName: ""; ValueData: "松鼠算量工程文件"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SquirrelQtyFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\gcsp-app.exe"" ""%1"""
 
 [Run]
-Filename: "{app}\gcsp-app.exe"; Description: "立即运行 工程算盘"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\gcsp-app.exe"; Description: "立即运行 松鼠算量"; Flags: nowait postinstall skipifsilent

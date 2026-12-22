@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -26,75 +27,70 @@ const MENU_EXIT: usize = 1002;
 static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
 static TRAY_INSTALLED: AtomicBool = AtomicBool::new(false);
-
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
-// 0=无, 1=左栏宽↔, 2=右栏宽↔, 3=左栏上下↕, 4=计算式拓展窗高度↕
 static DRAG_MODE: AtomicU8 = AtomicU8::new(0);
 static PREV_LBTN: AtomicBool = AtomicBool::new(false);
+
 static SHOW_WIZARD_FLAG: AtomicBool = AtomicBool::new(true);
 static SHOW_SETTINGS_FLAG: AtomicBool = AtomicBool::new(false);
 static SHOW_DETAIL_FLAG: AtomicBool = AtomicBool::new(true);
 
-static LEFT_W_X10: AtomicI32 = AtomicI32::new(2350);
+static LEFT_W_X10: AtomicI32 = AtomicI32::new(2250);
 static RIGHT_W_X10: AtomicI32 = AtomicI32::new(2800);
 static TREE_PCT_X10: AtomicI32 = AtomicI32::new(580);
-static DETAIL_H_X10: AtomicI32 = AtomicI32::new(1500);
+static DETAIL_H_X10: AtomicI32 = AtomicI32::new(1280);
 
-fn default_left_w() -> f64 { 235.0 }
-fn default_right_w() -> f64 { 280.0 }
-fn default_tree_pct() -> f64 { 58.0 }
-fn default_detail_h() -> f64 { 150.0 }
-fn default_true() -> bool { true }
+fn def_left() -> f64 { 225.0 }
+fn def_right() -> f64 { 280.0 }
+fn def_pct() -> f64 { 58.0 }
+fn def_det() -> f64 { 128.0 }
+fn def_true() -> bool { true }
+fn def_row_h() -> f64 { 34.0 }
+fn def_cols() -> [f64; 6] { [78.0, 188.0, 320.0, 62.0, 104.0, 82.0] }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub minimize_to_tray: bool,
     pub is_dark: bool,
     pub show_wizard: bool,
-    #[serde(default = "default_left_w")]
+    #[serde(default = "def_left")]
     pub left_width: f64,
-    #[serde(default = "default_right_w")]
+    #[serde(default = "def_right")]
     pub right_width: f64,
-    #[serde(default = "default_tree_pct")]
+    #[serde(default = "def_pct")]
     pub left_tree_pct: f64,
-    #[serde(default = "default_detail_h")]
+    #[serde(default = "def_det")]
     pub detail_height: f64,
-    #[serde(default = "default_true")]
+    #[serde(default = "def_true")]
     pub show_detail_pane: bool,
+    #[serde(default = "def_row_h")]
+    pub row_height: f64,
+    #[serde(default = "def_cols")]
+    pub col_widths: [f64; 6], // 编号/名称/公式/单位/工程量/引用代码 (备注列自适应)
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            minimize_to_tray: true,
-            is_dark: false,
-            show_wizard: true,
-            left_width: default_left_w(),
-            right_width: default_right_w(),
-            left_tree_pct: default_tree_pct(),
-            detail_height: default_detail_h(),
-            show_detail_pane: true,
+            minimize_to_tray: true, is_dark: false, show_wizard: true,
+            left_width: def_left(), right_width: def_right(), left_tree_pct: def_pct(),
+            detail_height: def_det(), show_detail_pane: true, row_height: def_row_h(),
+            col_widths: def_cols(),
         }
     }
 }
 
 fn settings_path() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gcsp")
-        .join("settings.json")
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("squirrel_qty").join("settings.json")
 }
 
 pub fn load_settings() -> AppSettings {
-    let mut cfg = std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
-        .unwrap_or_default();
+    let mut cfg = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str::<AppSettings>(&s).ok()).unwrap_or_default();
     cfg.left_width = cfg.left_width.clamp(160.0, 480.0);
     cfg.right_width = cfg.right_width.clamp(200.0, 480.0);
     cfg.left_tree_pct = cfg.left_tree_pct.clamp(22.0, 82.0);
     cfg.detail_height = cfg.detail_height.clamp(86.0, 380.0);
+    cfg.row_height = cfg.row_height.clamp(28.0, 56.0);
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
     sync_layout_snapshot(&cfg, false);
     cfg
@@ -122,24 +118,18 @@ pub fn sync_layout_snapshot(cfg: &AppSettings, show_settings: bool) {
 #[derive(Debug, Clone, Copy)]
 pub struct DragTickResult {
     pub active_mode: u8,
-    pub changed: Option<(f64, f64, f64, f64, bool)>, // (lw, rw, pct, detail_h, finished)
+    pub changed: Option<(f64, f64, f64, f64, bool)>,
 }
 
-/// 跨 XAML Island 100% 可靠的边缘拖拽采样器（仅在本窗口处于前台时生效）
 pub fn sample_edge_drag() -> DragTickResult {
     let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
-    if hwnd.is_null() {
-        return DragTickResult { active_mode: 0, changed: None };
-    }
+    if hwnd.is_null() { return DragTickResult { active_mode: 0, changed: None }; }
     unsafe {
         if IsWindowVisible(hwnd) == 0 || GetForegroundWindow() != hwnd {
             PREV_LBTN.store(false, Ordering::Relaxed);
-            if DRAG_MODE.swap(0, Ordering::Relaxed) != 0 {
-                return DragTickResult { active_mode: 0, changed: None };
-            }
+            DRAG_MODE.store(0, Ordering::Relaxed);
             return DragTickResult { active_mode: 0, changed: None };
         }
-
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         ScreenToClient(hwnd, &mut pt);
@@ -148,11 +138,8 @@ pub fn sample_edge_drag() -> DragTickResult {
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
 
-        let lx = pt.x as f64 / scale;
-        let ly = pt.y as f64 / scale;
-        let cw = (rc.right - rc.left) as f64 / scale;
-        let ch = (rc.bottom - rc.top) as f64 / scale;
-
+        let (lx, ly) = (pt.x as f64 / scale, pt.y as f64 / scale);
+        let (cw, ch) = ((rc.right - rc.left) as f64 / scale, (rc.bottom - rc.top) as f64 / scale);
         let lbtn = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
         let prev = PREV_LBTN.swap(lbtn, Ordering::Relaxed);
         let just_down = lbtn && !prev;
@@ -164,42 +151,21 @@ pub fn sample_edge_drag() -> DragTickResult {
         let rw = RIGHT_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let pct = TREE_PCT_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let dh = DETAIL_H_X10.load(Ordering::Relaxed) as f64 / 10.0;
-        let show_wiz = SHOW_WIZARD_FLAG.load(Ordering::Relaxed);
-        let show_det = SHOW_DETAIL_FLAG.load(Ordering::Relaxed);
+        let (show_wiz, show_det) = (SHOW_WIZARD_FLAG.load(Ordering::Relaxed), SHOW_DETAIL_FLAG.load(Ordering::Relaxed));
 
         let mut mode = DRAG_MODE.load(Ordering::Relaxed);
         let mut hit = 0u8;
 
         if ly >= top_end && ly <= bot_start {
-            // 1. 左栏与中表分隔条 ↔
-            let left_edge_x = pad + lw + 4.0;
-            if (lx - left_edge_x).abs() <= 10.0 {
-                hit = 1;
-            }
-            // 2. 中表与右栏分隔条 ↔
-            if hit == 0 && show_wiz {
-                let right_edge_x = cw - pad - rw - 4.0;
-                if (lx - right_edge_x).abs() <= 10.0 {
-                    hit = 2;
-                }
-            }
-            // 3. 左栏上下（目录树 / 常用常量）分隔条 ↕
+            if (lx - (pad + lw + 4.0)).abs() <= 10.0 { hit = 1; }
+            if hit == 0 && show_wiz && (lx - (cw - pad - rw - 4.0)).abs() <= 10.0 { hit = 2; }
             if hit == 0 && lx >= pad && lx <= pad + lw {
                 let mid_h = (bot_start - top_end).max(100.0);
-                let split_y = top_end + mid_h * (pct / 100.0);
-                if (ly - split_y).abs() <= 10.0 {
-                    hit = 3;
-                }
+                if (ly - (top_end + mid_h * (pct / 100.0))).abs() <= 10.0 { hit = 3; }
             }
-            // 4. 中间表格与「计算式拓展窗口」分隔条 ↕
-            let center_left = pad + lw + 10.0;
-            let center_right = if show_wiz { cw - pad - rw - 10.0 } else { cw - pad };
-            if hit == 0 && show_det && lx >= center_left && lx <= center_right {
-                let det_top_edge = bot_start - dh - 4.0;
-                if (ly - det_top_edge).abs() <= 10.0 {
-                    hit = 4;
-                }
-            }
+            let cl = pad + lw + 10.0;
+            let cr = if show_wiz { cw - pad - rw - 10.0 } else { cw - pad };
+            if hit == 0 && show_det && lx >= cl && lx <= cr && (ly - (bot_start - dh - 4.0)).abs() <= 10.0 { hit = 4; }
         }
 
         if mode == 0 && just_down && hit != 0 {
@@ -210,49 +176,34 @@ pub fn sample_edge_drag() -> DragTickResult {
         if mode != 0 {
             let cur = if mode == 3 || mode == 4 { IDC_SIZENS } else { IDC_SIZEWE };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
-
-            let mut new_lw = lw;
-            let mut new_rw = rw;
-            let mut new_pct = pct;
-            let mut new_dh = dh;
-
+            let (mut nlw, mut nrw, mut npct, mut ndh) = (lw, rw, pct, dh);
             match mode {
-                1 => new_lw = (lx - pad - 4.0).clamp(160.0, 480.0),
-                2 => new_rw = (cw - pad - 4.0 - lx).clamp(200.0, 480.0),
+                1 => nlw = (lx - pad - 4.0).clamp(160.0, 480.0),
+                2 => nrw = (cw - pad - 4.0 - lx).clamp(200.0, 480.0),
                 3 => {
                     let mid_h = (bot_start - top_end).max(100.0);
-                    new_pct = ((ly - top_end) / mid_h * 100.0).clamp(22.0, 82.0);
+                    npct = ((ly - top_end) / mid_h * 100.0).clamp(22.0, 82.0);
                 }
                 4 => {
                     let max_dh = ((bot_start - top_end) * 0.65).clamp(160.0, 420.0);
-                    new_dh = (bot_start - ly - 4.0).clamp(86.0, max_dh);
+                    ndh = (bot_start - ly - 4.0).clamp(86.0, max_dh);
                 }
                 _ => {}
             }
-
-            LEFT_W_X10.store((new_lw * 10.0) as i32, Ordering::Relaxed);
-            RIGHT_W_X10.store((new_rw * 10.0) as i32, Ordering::Relaxed);
-            TREE_PCT_X10.store((new_pct * 10.0) as i32, Ordering::Relaxed);
-            DETAIL_H_X10.store((new_dh * 10.0) as i32, Ordering::Relaxed);
-
+            LEFT_W_X10.store((nlw * 10.0) as i32, Ordering::Relaxed);
+            RIGHT_W_X10.store((nrw * 10.0) as i32, Ordering::Relaxed);
+            TREE_PCT_X10.store((npct * 10.0) as i32, Ordering::Relaxed);
+            DETAIL_H_X10.store((ndh * 10.0) as i32, Ordering::Relaxed);
             if !lbtn {
                 DRAG_MODE.store(0, Ordering::Relaxed);
-                return DragTickResult {
-                    active_mode: 0,
-                    changed: Some((new_lw, new_rw, new_pct, new_dh, true)),
-                };
+                return DragTickResult { active_mode: 0, changed: Some((nlw, nrw, npct, ndh, true)) };
             }
-            return DragTickResult {
-                active_mode: mode,
-                changed: Some((new_lw, new_rw, new_pct, new_dh, false)),
-            };
+            return DragTickResult { active_mode: mode, changed: Some((nlw, nrw, npct, ndh, false)) };
         }
-
         if hit != 0 {
             let cur = if hit == 3 || hit == 4 { IDC_SIZENS } else { IDC_SIZEWE };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
         }
-
         DragTickResult { active_mode: hit, changed: None }
     }
 }
@@ -266,8 +217,10 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_CALLBACK;
-    nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-    let tip = to_wide("工程算盘 - 左键恢复窗口，右键菜单");
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let custom_ico = unsafe { LoadIconW(hinst, 1 as *const u16) };
+    nid.hIcon = if !custom_ico.is_null() { custom_ico } else { unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } };
+    let tip = to_wide("松鼠算量 - 左键恢复窗口，右键菜单");
     let copy_len = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
@@ -300,8 +253,8 @@ unsafe extern "system" fn tray_subclass_proc(
             unsafe {
                 let menu = CreatePopupMenu();
                 if !menu.is_null() {
-                    let s_show = to_wide("显示工程算盘主窗口");
-                    let s_exit = to_wide("彻底退出工程算盘");
+                    let s_show = to_wide("显示松鼠算量主窗口");
+                    let s_exit = to_wide("彻底退出松鼠算量");
                     AppendMenuW(menu, MF_STRING, MENU_SHOW, s_show.as_ptr());
                     AppendMenuW(menu, MF_STRING, MENU_EXIT, s_exit.as_ptr());
                     let mut pt = POINT { x: 0, y: 0 };
@@ -330,7 +283,7 @@ unsafe extern "system" fn enum_thread_wnd(hwnd: HWND, lparam: LPARAM) -> i32 {
             let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             if len > 0 {
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
-                if title.contains("工程算盘") {
+                if title.contains("松鼠算量") {
                     let out_ptr = lparam as *mut HWND;
                     if !out_ptr.is_null() { *out_ptr = hwnd; }
                     return 0;
