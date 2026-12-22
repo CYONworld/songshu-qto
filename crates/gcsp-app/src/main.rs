@@ -5,7 +5,7 @@ mod tray;
 use gcsp_cad::{load_cad_file, render_cad_preview_png, CadDocument};
 use gcsp_core::templates::{create_project_from_preset, project_preset_names, WizardKind};
 use gcsp_core::{
-    builtin_constants, evaluate_tree, formula, CalcRow, EvalRowOutput, ProjectDoc, RowKind,
+    builtin_constants, evaluate_tree, CalcRow, EvalRowOutput, ProjectDoc, RowKind,
     Specialty,
 };
 use std::collections::BTreeMap;
@@ -762,7 +762,7 @@ impl Component for GcspApp {
                     TextBlock::new().text("新工程名称:").foreground(fg_acc.clone()).vertical_alignment(VerticalAlignment::Center).grid_column(0),
                     TextBox::new().placeholder_text("输入自定义工程名称").text(self.new_proj_name.as_str()).on_text_changed(context.callback(msg_new_proj_name)).grid_column(1),
                     TextBlock::new().text("工程样式:").foreground(fg_acc.clone()).vertical_alignment(VerticalAlignment::Center).grid_column(2),
-                    ComboBox::new().items(preset_items).selected_index(Some(self.new_proj_preset)).horizontal_alignment(HorizontalAlignment::Stretch).on_selection_changed(context.callback(AppMsg::SelectNewProjPreset)).grid_column(3),
+                    ComboBox::new().items_source(project_preset_names()).selected_index(Some(self.new_proj_preset)).horizontal_alignment(HorizontalAlignment::Stretch).on_selection_changed(context.callback(AppMsg::SelectNewProjPreset)).grid_column(3),
                     Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("确认创建", pal.text_acc)).on_click(context.message(AppMsg::ConfirmCreateProject)).grid_column(4),
                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("取消", pal.text_pri)).on_click(context.message(AppMsg::ToggleNewProjBar)).grid_column(5),
                 )),
@@ -970,7 +970,7 @@ impl Component for GcspApp {
                                 lined_cell(0, ev.tree_code.as_str(), pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
                                 TextBox::new().placeholder_text("名称").text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).margin(Thickness::uniform(2.0)).grid_column(1),
                                 TextBox::new().placeholder_text("计算公式").text(self.draft.formula.as_str()).on_text_changed(context.callback(msg_edit_formula)).margin(Thickness::uniform(2.0)).grid_column(2),
-                                ComboBox::new().items(unit_items.clone()).selected_index(cur_unit_idx).horizontal_alignment(HorizontalAlignment::Stretch).on_selection_changed(context.callback(AppMsg::SelectUnitDropdown)).margin(Thickness::uniform(2.0)).grid_column(3),
+                                ComboBox::new().items_source(UNIT_OPTIONS).selected_index(cur_unit_idx).horizontal_alignment(HorizontalAlignment::Stretch).on_selection_changed(context.callback(AppMsg::SelectUnitDropdown)).margin(Thickness::uniform(2.0)).grid_column(3),
                                 lined_cell(4, &qty_s, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
                                 TextBox::new().placeholder_text("代码").text(self.draft.var_name.as_str()).on_text_changed(context.callback(msg_edit_var_name)).margin(Thickness::uniform(2.0)).grid_column(5),
                                 TextBox::new().placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).margin(Thickness::uniform(2.0)).grid_column(6),
