@@ -19,6 +19,21 @@ pub struct ClosedRegionItem {
     pub layer: String,
     pub area_raw: f64,
     pub perimeter_raw: f64,
+    /// 闭合环中心（图纸坐标），画布编号徽章与点击拾取用；旧工程文件无此字段时为 (0,0)，恢复时回填
+    #[serde(default)]
+    pub center: (f64, f64),
+    /// 闭合环范围 (min_x, min_y, max_x, max_y)，定位缩放用
+    #[serde(default)]
+    pub bounds: (f64, f64, f64, f64),
+}
+
+impl ClosedRegionItem {
+    pub fn new(layer: String, area_raw: f64, perimeter_raw: f64, center: (f64, f64), bounds: (f64, f64, f64, f64)) -> Self {
+        Self { layer, area_raw, perimeter_raw, center, bounds }
+    }
+    pub fn has_geometry(&self) -> bool {
+        (self.bounds.2 - self.bounds.0).abs() > 1e-9 || (self.bounds.3 - self.bounds.1).abs() > 1e-9
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -57,7 +72,11 @@ pub struct CadDocument {
     pub source_sha256: String,
     pub primitives: Vec<CadPrimitive>,
     pub layers: BTreeMap<String, LayerStat>,
+    /// 全图范围（含远处离群图元/图框），保留原始信息
     pub bounds: (f64, f64, f64, f64),
+    /// 主体图纸范围（稳健裁剪离群图元后），画布默认显示范围；旧工程文件为 None，恢复时现算
+    #[serde(default)]
+    pub view_bounds: Option<(f64, f64, f64, f64)>,
     pub raw_entity_count: usize,
     pub diagnostics: ImportDiagnostics,
     pub note: String,
@@ -68,7 +87,47 @@ impl CadDocument {
         serde_json::to_string(self).map_err(|e| format!("序列化图纸失败: {e}"))
     }
     pub fn from_json(s: &str) -> Result<Self, String> {
-        serde_json::from_str(s).map_err(|e| format!("恢复图纸失败: {e}"))
+        let mut doc: Self = serde_json::from_str(s).map_err(|e| format!("恢复图纸失败: {e}"))?;
+        doc.backfill_geometry();
+        Ok(doc)
+    }
+
+    /// 旧版 .gcsp 里闭合环没有中心/范围、也没有 view_bounds：从图元现算回填，
+    /// 这样老工程打开后编号徽章、点击拾取、定位缩放同样可用。
+    pub fn backfill_geometry(&mut self) {
+        if self.view_bounds.is_none() {
+            self.view_bounds = Some(robust_view_bounds(&self.primitives, self.bounds));
+        }
+        // 按图层收集闭合图元几何（顺序与导入时一致）
+        let mut geom_by_layer: BTreeMap<String, Vec<((f64, f64), (f64, f64, f64, f64))>> = BTreeMap::new();
+        for prim in &self.primitives {
+            match prim {
+                CadPrimitive::Polyline { layer, pts, closed: true, .. } if pts.len() >= 3 => {
+                    geom_by_layer.entry(layer.clone()).or_default().push((polygon_centroid(pts), points_bounds(pts)));
+                }
+                CadPrimitive::Circle { layer, cx, cy, r, .. } => {
+                    geom_by_layer.entry(layer.clone()).or_default()
+                        .push(((*cx, *cy), (cx - r, cy - r, cx + r, cy + r)));
+                }
+                _ => {}
+            }
+        }
+        for (lname, stat) in self.layers.iter_mut() {
+            if stat.closed_regions.iter().all(|r| r.has_geometry()) { continue; }
+            if let Some(geoms) = geom_by_layer.get(lname) {
+                for (reg, (center, bounds)) in stat.closed_regions.iter_mut().zip(geoms.iter()) {
+                    if !reg.has_geometry() { reg.center = *center; reg.bounds = *bounds; }
+                }
+            }
+        }
+    }
+
+    /// 画布默认显示范围：主体范围（裁掉离群图元），无则退回全图范围
+    pub fn effective_view_bounds(&self) -> (f64, f64, f64, f64) {
+        match self.view_bounds {
+            Some(b) if (b.2 - b.0).abs() > 1e-9 && (b.3 - b.1).abs() > 1e-9 => b,
+            _ => robust_view_bounds(&self.primitives, self.bounds),
+        }
     }
 }
 
@@ -504,7 +563,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                     stat.total_length_raw += peri;
                     if closed && area > 1e-6 {
                         diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem { layer: layer_name.clone(), area_raw: area, perimeter_raw: peri });
+                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&pts), points_bounds(&pts)));
                     }
                     primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx });
                 }
@@ -519,7 +578,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                     stat.total_length_raw += peri;
                     if closed && area > 1e-6 {
                         diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem { layer: layer_name.clone(), area_raw: area, perimeter_raw: peri });
+                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&pts), points_bounds(&pts)));
                     }
                     primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx });
                 }
@@ -530,7 +589,9 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                 let peri = 2.0 * std::f64::consts::PI * c.radius;
                 let area = std::f64::consts::PI * c.radius * c.radius;
                 stat.total_length_raw += peri;
-                stat.closed_regions.push(ClosedRegionItem { layer: layer_name.clone(), area_raw: area, perimeter_raw: peri });
+                stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri,
+                    (c.center.x, c.center.y),
+                    (c.center.x - c.radius, c.center.y - c.radius, c.center.x + c.radius, c.center.y + c.radius)));
                 primitives.push(CadPrimitive::Circle { layer: layer_name, cx: c.center.x, cy: c.center.y, r: c.radius, color_idx });
             }
             EntityType::Arc(a) => {
@@ -568,9 +629,12 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         format!("{note}（提示：未识别出标准几何线，若含天正代理实体，请在天正执行 LCZH 转 T3 后导入）")
     } else { note };
 
+    let full_bounds = (min_x, min_y, max_x, max_y);
+    let view_bounds = robust_view_bounds(&primitives, full_bounds);
     Ok(CadDocument {
         display_name, source_sha256: sha, primitives, layers,
-        bounds: (min_x, min_y, max_x, max_y), raw_entity_count: raw_count, diagnostics: diag, note: final_note,
+        bounds: full_bounds, view_bounds: Some(view_bounds),
+        raw_entity_count: raw_count, diagnostics: diag, note: final_note,
     })
 }
 
@@ -591,8 +655,8 @@ pub fn build_demo_drawing() -> CadDocument {
     layers.insert("ROOM".into(), LayerStat {
         layer_name: "ROOM".into(), entity_count: 2, text_count: 0, total_length_raw: 34800.0,
         closed_regions: vec![
-            ClosedRegionItem { layer: "ROOM".into(), area_raw: 5400.0 * 4200.0, perimeter_raw: 19200.0 },
-            ClosedRegionItem { layer: "ROOM".into(), area_raw: 3600.0 * 4200.0, perimeter_raw: 15600.0 },
+            ClosedRegionItem::new("ROOM".into(), 5400.0 * 4200.0, 19200.0, (2700.0, 2100.0), (0.0, 0.0, 5400.0, 4200.0)),
+            ClosedRegionItem::new("ROOM".into(), 3600.0 * 4200.0, 15600.0, (7200.0, 2100.0), (5400.0, 0.0, 9000.0, 4200.0)),
         ],
         block_counts: BTreeMap::new(), visible: true, semantic: LayerSemantic::Quantifiable,
     });
@@ -603,8 +667,8 @@ pub fn build_demo_drawing() -> CadDocument {
     layers.insert("COLUMN".into(), LayerStat {
         layer_name: "COLUMN".into(), entity_count: 2, text_count: 0, total_length_raw: 3141.6,
         closed_regions: vec![
-            ClosedRegionItem { layer: "COLUMN".into(), area_raw: 196349.5, perimeter_raw: 1570.8 },
-            ClosedRegionItem { layer: "COLUMN".into(), area_raw: 196349.5, perimeter_raw: 1570.8 },
+            ClosedRegionItem::new("COLUMN".into(), 196349.5, 1570.8, (1200.0, 1200.0), (950.0, 950.0, 1450.0, 1450.0)),
+            ClosedRegionItem::new("COLUMN".into(), 196349.5, 1570.8, (7800.0, 3000.0), (7550.0, 2750.0, 8050.0, 3250.0)),
         ],
         block_counts: BTreeMap::new(), visible: true, semantic: LayerSemantic::Quantifiable,
     });
@@ -623,6 +687,7 @@ pub fn build_demo_drawing() -> CadDocument {
         source_sha256: "demo-sample-v1".into(),
         primitives, layers,
         bounds: (0.0, 0.0, 9000.0, 4200.0),
+        view_bounds: Some((0.0, 0.0, 9000.0, 4200.0)),
         raw_entity_count: 15,
         diagnostics: ImportDiagnostics { geometry_count: 9, closed_count: 4, block_count: 2, text_count: 4, ignored_layer_count: 1, unsupported_count: 0 },
         note: "内置示例图纸（单位 mm）".into(),
@@ -643,6 +708,203 @@ fn calc_poly_metrics(pts: &[(f64, f64)], closed: bool) -> (f64, f64) {
     (peri, area)
 }
 
+
+// ---------- v1.2.0 图纸交互：稳健范围 / 闭合环编号 / 定位 / 拾取 ----------
+
+pub fn points_bounds(pts: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in pts {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x); min_y = min_y.min(y); max_x = max_x.max(x); max_y = max_y.max(y);
+        }
+    }
+    if min_x.is_finite() { (min_x, min_y, max_x, max_y) } else { (0.0, 0.0, 0.0, 0.0) }
+}
+
+/// 多边形质心（鞋带公式），退化时用顶点平均
+pub fn polygon_centroid(pts: &[(f64, f64)]) -> (f64, f64) {
+    if pts.is_empty() { return (0.0, 0.0); }
+    let (mut a2, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for i in 0..pts.len() {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
+        let cross = x1 * y2 - x2 * y1;
+        a2 += cross;
+        cx += (x1 + x2) * cross;
+        cy += (y1 + y2) * cross;
+    }
+    if a2.abs() < 1e-9 {
+        let n = pts.len() as f64;
+        return (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    }
+    (cx / (3.0 * a2), cy / (3.0 * a2))
+}
+
+fn primitive_sample_points(prim: &CadPrimitive, out: &mut Vec<(f64, f64)>) {
+    match prim {
+        CadPrimitive::Line { x1, y1, x2, y2, .. } => {
+            out.push((*x1, *y1)); out.push((*x2, *y2)); out.push(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
+        }
+        CadPrimitive::Polyline { pts, .. } => {
+            // 长多段线抽样，避免单条线主导分位数
+            let step = (pts.len() / 16).max(1);
+            for p in pts.iter().step_by(step) { out.push(*p); }
+            if let Some(last) = pts.last() { out.push(*last); }
+        }
+        CadPrimitive::Circle { cx, cy, r, .. } | CadPrimitive::Arc { cx, cy, r, .. } => {
+            out.push((*cx, *cy)); out.push((cx - r, cy - r)); out.push((cx + r, cy + r));
+        }
+    }
+}
+
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() { return 0.0; }
+    let idx = (q * (sorted.len() - 1) as f64).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// 稳健主体范围：用图元采样点的分位数 + IQR 围栏裁掉远离主体的离群图元
+/// （图框、远处标注、坐标异常点等），避免主体图纸在画布上缩成一小团。
+/// 全图范围仍保留在 CadDocument.bounds，界面可切「全范围」查看。
+pub fn robust_view_bounds(primitives: &[CadPrimitive], full: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for prim in primitives { primitive_sample_points(prim, &mut pts); }
+    pts.retain(|(x, y)| x.is_finite() && y.is_finite() && x.abs() < 1e9 && y.abs() < 1e9);
+    if pts.len() < 20 { return full; }
+    let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    let mut ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let fence = |v: &[f64]| -> (f64, f64) {
+        let (q1, q3) = (quantile(v, 0.25), quantile(v, 0.75));
+        let iqr = (q3 - q1).max(1e-9);
+        // 2 倍 IQR 围栏：比经典 1.5 倍宽，主体边缘不被切，远处离群点仍被裁掉。
+        // 不用高分位数兜底——离群点本身就会污染 99% 分位数。
+        (q1 - 2.0 * iqr, q3 + 2.0 * iqr)
+    };
+    let (fx0, fx1) = fence(&xs);
+    let (fy0, fy1) = fence(&ys);
+    // 在围栏内的采样点求实际范围
+    let inside: Vec<(f64, f64)> = pts.into_iter()
+        .filter(|(x, y)| *x >= fx0 && *x <= fx1 && *y >= fy0 && *y <= fy1).collect();
+    if inside.len() < 10 { return full; }
+    let b = points_bounds(&inside);
+    // 裁剪结果若与全图几乎一样或退化，直接用全图
+    if (b.2 - b.0) < 1e-6 || (b.3 - b.1) < 1e-6 { return full; }
+    b
+}
+
+/// 闭合环全局编号引用：编号跨图层统一递增（#1 #2 …），
+/// 画布徽章、右侧量测列表、计算书来源标签共用同一编号，一一对应。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedRegionRef {
+    pub number: usize,
+    pub layer: String,
+    pub region_index: usize,
+    pub center: (f64, f64),
+    pub bounds: (f64, f64, f64, f64),
+    pub area_raw: f64,
+    pub perimeter_raw: f64,
+}
+
+pub fn closed_region_refs(doc: &CadDocument) -> Vec<ClosedRegionRef> {
+    let mut out = Vec::new();
+    let mut n = 0usize;
+    for (lname, stat) in &doc.layers {
+        for (ri, reg) in stat.closed_regions.iter().enumerate() {
+            n += 1;
+            out.push(ClosedRegionRef {
+                number: n, layer: lname.clone(), region_index: ri,
+                center: reg.center, bounds: reg.bounds,
+                area_raw: reg.area_raw, perimeter_raw: reg.perimeter_raw,
+            });
+        }
+    }
+    out
+}
+
+pub fn region_global_number(doc: &CadDocument, layer: &str, region_index: usize) -> Option<usize> {
+    closed_region_refs(doc).into_iter()
+        .find(|r| r.layer == layer && r.region_index == region_index)
+        .map(|r| r.number)
+}
+
+/// 某图层全部图元的范围（定位缩放用）
+pub fn layer_bounds(doc: &CadDocument, layer: &str) -> Option<(f64, f64, f64, f64)> {
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for prim in &doc.primitives {
+        let l = match prim {
+            CadPrimitive::Line { layer, .. } | CadPrimitive::Polyline { layer, .. }
+            | CadPrimitive::Circle { layer, .. } | CadPrimitive::Arc { layer, .. } => layer.as_str(),
+        };
+        if l == layer { primitive_sample_points(prim, &mut pts); }
+    }
+    if pts.is_empty() { None } else { Some(points_bounds(&pts)) }
+}
+
+/// 范围外扩（定位时留边距）：按跨度比例外扩并保证最小跨度，避免小环放大过头
+pub fn pad_bounds(b: (f64, f64, f64, f64), frac: f64, min_span: f64) -> (f64, f64, f64, f64) {
+    let (cx, cy) = ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5);
+    let sx = ((b.2 - b.0) * (1.0 + 2.0 * frac)).max(min_span);
+    let sy = ((b.3 - b.1) * (1.0 + 2.0 * frac)).max(min_span);
+    (cx - sx * 0.5, cy - sy * 0.5, cx + sx * 0.5, cy + sy * 0.5)
+}
+
+/// 点击拾取：找距点击点最近的闭合环（点在环范围内距离为 0），
+/// max_dist 为图纸坐标容差；同距时优先面积小的（内环优先于外环）。
+pub fn nearest_closed_region(doc: &CadDocument, wx: f64, wy: f64, max_dist: f64) -> Option<ClosedRegionRef> {
+    let mut best: Option<(f64, ClosedRegionRef)> = None;
+    for r in closed_region_refs(doc) {
+        if !doc.layers.get(&r.layer).map(|l| l.visible).unwrap_or(true) { continue; }
+        let dx = (r.bounds.0 - wx).max(wx - r.bounds.2).max(0.0);
+        let dy = (r.bounds.1 - wy).max(wy - r.bounds.3).max(0.0);
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > max_dist { continue; }
+        let better = match &best {
+            None => true,
+            Some((bd, br)) => dist < bd - 1e-9 || ((dist - bd).abs() <= 1e-9 && r.area_raw < br.area_raw),
+        };
+        if better { best = Some((dist, r)); }
+    }
+    best.map(|(_, r)| r)
+}
+
+/// 渲染选项：focus_bounds 有值时画布缩放定位到该范围（闭合环/图层/全图）
+#[derive(Debug, Clone, Default)]
+pub struct CadRenderOptions {
+    pub zoom: f64,
+    pub pan_x_frac: f64,
+    pub pan_y_frac: f64,
+    pub highlight_layer: Option<String>,
+    pub focus_bounds: Option<(f64, f64, f64, f64)>,
+    /// 选中的闭合环 (图层, 环序号)：画红色徽章 + 范围框
+    pub selected_region: Option<(String, usize)>,
+    pub show_region_badges: bool,
+}
+
+/// 画布变换：返回 (scale, 世界中心)；渲染与点击反算共用，保证坐标一致
+pub fn view_transform(
+    doc: &CadDocument, width: u32, height: u32, opts: &CadRenderOptions,
+) -> (f64, (f64, f64)) {
+    let base = opts.focus_bounds.unwrap_or_else(|| doc.effective_view_bounds());
+    let span_x = (base.2 - base.0).max(1.0);
+    let span_y = (base.3 - base.1).max(1.0);
+    let pad = 32.0;
+    let zoom = if opts.zoom <= 0.0 { 1.0 } else { opts.zoom };
+    let scale = ((width as f64 - 2.0 * pad) / span_x).min((height as f64 - 2.0 * pad) / span_y) * zoom.clamp(0.2, 25.0);
+    let center = ((base.0 + base.2) * 0.5 + opts.pan_x_frac * span_x,
+                  (base.1 + base.3) * 0.5 + opts.pan_y_frac * span_y);
+    (scale, center)
+}
+
+/// 画布像素坐标 -> 图纸世界坐标（点击拾取反算）
+pub fn screen_to_world(
+    doc: &CadDocument, width: u32, height: u32, opts: &CadRenderOptions, sx: f64, sy: f64,
+) -> (f64, f64) {
+    let (scale, (cx_w, cy_w)) = view_transform(doc, width, height, opts);
+    (cx_w + (sx - width as f64 * 0.5) / scale, cy_w - (sy - height as f64 * 0.5) / scale)
+}
+
 fn aci_to_rgba(idx: i16) -> (u8, u8, u8) {
     match idx {
         1 => (240, 82, 82), 2 => (245, 210, 66), 3 => (78, 201, 110),
@@ -655,16 +917,23 @@ pub fn render_cad_preview_png(
     doc: &CadDocument, out_png: &Path, width: u32, height: u32,
     zoom: f64, pan_x_frac: f64, pan_y_frac: f64, highlight_layer: Option<&str>,
 ) -> Result<(), String> {
+    let opts = CadRenderOptions {
+        zoom, pan_x_frac, pan_y_frac,
+        highlight_layer: highlight_layer.map(|s| s.to_string()),
+        focus_bounds: None, selected_region: None, show_region_badges: true,
+    };
+    render_cad_preview_png_ex(doc, out_png, width, height, &opts)
+}
+
+pub fn render_cad_preview_png_ex(
+    doc: &CadDocument, out_png: &Path, width: u32, height: u32, opts: &CadRenderOptions,
+) -> Result<(), String> {
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("创建画布失败")?;
     pixmap.fill(tiny_skia::Color::from_rgba8(22, 26, 34, 255));
 
     let visible_layers: HashSet<&str> = doc.layers.iter().filter(|(_, l)| l.visible).map(|(k, _)| k.as_str()).collect();
-    let (min_x, min_y, max_x, max_y) = doc.bounds;
-    let span_x = (max_x - min_x).max(1.0);
-    let span_y = (max_y - min_y).max(1.0);
-    let pad = 32.0;
-    let scale = ((width as f64 - 2.0 * pad) / span_x).min((height as f64 - 2.0 * pad) / span_y) * zoom.clamp(0.2, 25.0);
-    let (cx_w, cy_w) = ((min_x + max_x) * 0.5 + pan_x_frac * span_x, (min_y + max_y) * 0.5 + pan_y_frac * span_y);
+    let highlight_layer = opts.highlight_layer.as_deref();
+    let (scale, (cx_w, cy_w)) = view_transform(doc, width, height, opts);
     let (cx_s, cy_s) = (width as f64 * 0.5, height as f64 * 0.5);
     let to_s = |wx: f64, wy: f64| -> (f32, f32) { ((cx_s + (wx - cx_w) * scale) as f32, (cy_s - (wy - cy_w) * scale) as f32) };
 
@@ -719,9 +988,107 @@ pub fn render_cad_preview_png(
         }
         if let Some(path) = pb.finish() { pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None); }
     }
+
+    // 闭合环编号徽章：编号与右侧量测列表、计算书来源标签一一对应
+    if opts.show_region_badges {
+        let refs = closed_region_refs(doc);
+        // 环太多时只画选中的，避免徽章糊成一片
+        let draw_all = refs.len() <= 300;
+        for r in &refs {
+            if !visible_layers.contains(r.layer.as_str()) { continue; }
+            let is_sel = opts.selected_region.as_ref()
+                .map(|(l, i)| l == &r.layer && *i == r.region_index).unwrap_or(false);
+            if !draw_all && !is_sel { continue; }
+            let (sx, sy) = to_s(r.center.0, r.center.1);
+            if sx < -20.0 || sy < -20.0 || sx > width as f32 + 20.0 || sy > height as f32 + 20.0 { continue; }
+            if is_sel {
+                // 选中环范围框
+                let p1 = to_s(r.bounds.0, r.bounds.3);
+                let p2 = to_s(r.bounds.2, r.bounds.1);
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.move_to(p1.0, p1.1); pb.line_to(p2.0, p1.1); pb.line_to(p2.0, p2.1); pb.line_to(p1.0, p2.1); pb.close();
+                if let Some(path) = pb.finish() {
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.set_color(tiny_skia::Color::from_rgba8(248, 113, 113, 255));
+                    paint.anti_alias = true;
+                    pixmap.stroke_path(&path, &paint, &tiny_skia::Stroke { width: 2.4, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                }
+            }
+            draw_number_badge(&mut pixmap, sx, sy, r.number, is_sel);
+        }
+    }
     pixmap.save_png(out_png).map_err(|e| format!("保存图纸预览图失败: {e}"))?;
     Ok(())
 }
+
+/// 编号徽章：实心圆 + 白描边 + 七段数码管式数字（tiny-skia 无字体时的矢量画法）
+fn draw_number_badge(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, number: usize, selected: bool) {
+    let digits: Vec<u8> = number.to_string().bytes().map(|b| b - b'0').collect();
+    let dw = 6.5f32; // 单个数字宽
+    let dh = 11.0f32; // 数字高
+    let total_w = dw * digits.len() as f32 + 2.0 * (digits.len().saturating_sub(1)) as f32;
+    let radius = (total_w * 0.5 + 5.0).max(11.0) * if selected { 1.25 } else { 1.0 };
+    // 圆底
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.push_circle(cx, cy, radius);
+    if let Some(path) = pb.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(if selected {
+            tiny_skia::Color::from_rgba8(220, 38, 38, 255)
+        } else {
+            tiny_skia::Color::from_rgba8(37, 99, 235, 235)
+        });
+        paint.anti_alias = true;
+        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        let mut ring = tiny_skia::Paint::default();
+        ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+        ring.anti_alias = true;
+        pixmap.stroke_path(&path, &ring, &tiny_skia::Stroke { width: 1.8, ..Default::default() }, tiny_skia::Transform::identity(), None);
+    }
+    // 数字（七段：a b c d e f g）
+    const SEGS: [[bool; 7]; 10] = [
+        [true, true, true, true, true, true, false],    // 0
+        [false, true, true, false, false, false, false], // 1
+        [true, true, false, true, true, false, true],    // 2
+        [true, true, true, true, false, false, true],    // 3
+        [false, true, true, false, false, true, true],   // 4
+        [true, false, true, true, false, true, true],    // 5
+        [true, false, true, true, true, true, true],     // 6
+        [true, true, true, false, false, false, false],  // 7
+        [true, true, true, true, true, true, true],      // 8
+        [true, true, true, true, false, true, true],     // 9
+    ];
+    let scale_d = if selected { 1.25 } else { 1.0 };
+    let (dw, dh) = (dw * scale_d, dh * scale_d);
+    let total_w = total_w * scale_d;
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke { width: 1.7 * scale_d, ..Default::default() };
+    for (i, d) in digits.iter().enumerate() {
+        let x0 = cx - total_w * 0.5 + i as f32 * (dw + 2.0 * scale_d);
+        let y0 = cy - dh * 0.5;
+        let (xm, ym, x1, y1) = (x0 + dw, y0 + dh * 0.5, x0 + dw, y0 + dh);
+        let seg_pts: [((f32, f32), (f32, f32)); 7] = [
+            ((x0, y0), (xm, y0)),       // a 上
+            ((xm, y0), (x1, ym)),       // b 右上
+            ((x1, ym), (x1, y1)),       // c 右下
+            ((x0, y1), (xm, y1)),       // d 下
+            ((x0, ym), (x0, y1)),       // e 左下
+            ((x0, y0), (x0, ym)),       // f 左上
+            ((x0, ym), (xm, ym)),       // g 中
+        ];
+        for (on, (p1, p2)) in SEGS[*d as usize].iter().zip(seg_pts.iter()) {
+            if !on { continue; }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(p1.0, p1.1); pb.line_to(p2.0, p2.1);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +1109,73 @@ mod tests {
         let err = convert_dwg_to_temp_dxf(&fake).expect_err("should fail without converters");
         assert!(err.contains("未能自动转换"), "{err}");
         assert!(err.contains("GCSP_ACAD_PATH"), "{err}");
+    }
+
+    #[test]
+    fn robust_bounds_crops_far_outlier() {
+        // 主体在 0..9000，另有一个远在 1e6 的离群点：主体范围不应被撑大
+        let mut prims = Vec::new();
+        for i in 0..40 {
+            let x = (i % 10) as f64 * 1000.0;
+            let y = (i / 10) as f64 * 1000.0;
+            prims.push(CadPrimitive::Line { layer: "W".into(), x1: x, y1: y, x2: x + 500.0, y2: y + 500.0, color_idx: 7 });
+        }
+        prims.push(CadPrimitive::Line { layer: "X".into(), x1: 1e6, y1: 1e6, x2: 1e6 + 10.0, y2: 1e6, color_idx: 7 });
+        let full = (0.0, 0.0, 1e6 + 10.0, 1e6);
+        let view = robust_view_bounds(&prims, full);
+        assert!(view.2 < 20000.0 && view.3 < 20000.0, "view={view:?}");
+    }
+
+    #[test]
+    fn region_numbering_and_pick() {
+        let doc = build_demo_drawing();
+        let refs = closed_region_refs(&doc);
+        // COLUMN(2) + ROOM(2)，按图层名序全局编号 1..4
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0].number, 1);
+        assert_eq!(region_global_number(&doc, "ROOM", 1), Some(4));
+        // 点在房间1中心附近应拾取到该环
+        let hit = nearest_closed_region(&doc, 2700.0, 2100.0, 100.0).expect("hit");
+        assert_eq!(hit.layer, "ROOM");
+        assert_eq!(hit.region_index, 0);
+        // 点在柱子圆内优先小环
+        let hit2 = nearest_closed_region(&doc, 1200.0, 1200.0, 100.0).expect("hit2");
+        assert_eq!(hit2.layer, "COLUMN");
+        // 远处无环
+        assert!(nearest_closed_region(&doc, 50000.0, 50000.0, 100.0).is_none());
+    }
+
+    #[test]
+    fn old_json_backfills_region_geometry() {
+        // 模拟旧版 .gcsp：闭合环无 center/bounds、文档无 view_bounds
+        let mut doc = build_demo_drawing();
+        for stat in doc.layers.values_mut() {
+            for r in stat.closed_regions.iter_mut() { r.center = (0.0, 0.0); r.bounds = (0.0, 0.0, 0.0, 0.0); }
+        }
+        doc.view_bounds = None;
+        let json = doc.to_json().unwrap();
+        let restored = CadDocument::from_json(&json).unwrap();
+        assert!(restored.view_bounds.is_some());
+        let refs = closed_region_refs(&restored);
+        assert!(refs.iter().all(|r| (r.bounds.2 - r.bounds.0) > 0.0), "{refs:?}");
+    }
+
+    #[test]
+    fn render_badges_and_focus_and_inverse() {
+        let doc = build_demo_drawing();
+        let out = std::env::temp_dir().join("gcsp_render_test.png");
+        let opts = CadRenderOptions {
+            zoom: 1.0, show_region_badges: true,
+            focus_bounds: Some(pad_bounds((0.0, 0.0, 5400.0, 4200.0), 0.25, 1000.0)),
+            selected_region: Some(("ROOM".into(), 0)),
+            ..Default::default()
+        };
+        render_cad_preview_png_ex(&doc, &out, 960, 600, &opts).unwrap();
+        assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+        // 画布中心应反算回 focus 中心附近
+        let (wx, wy) = screen_to_world(&doc, 960, 600, &opts, 480.0, 300.0);
+        assert!((wx - 2700.0).abs() < 1.0 && (wy - 2100.0).abs() < 1.0, "{wx},{wy}");
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

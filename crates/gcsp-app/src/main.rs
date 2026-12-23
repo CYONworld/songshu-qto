@@ -2,7 +2,11 @@
 
 mod tray;
 
-use gcsp_cad::{build_demo_drawing, load_cad_file, render_cad_preview_png, CadDocument, LayerSemantic};
+use gcsp_cad::{
+    build_demo_drawing, closed_region_refs, layer_bounds, load_cad_file, nearest_closed_region,
+    pad_bounds, region_global_number, render_cad_preview_png_ex, screen_to_world, CadDocument,
+    CadRenderOptions, LayerSemantic,
+};
 use gcsp_core::templates::{build_custom_project, WizardKind, DIVISION_OPTIONS};
 use gcsp_core::{
     builtin_constants, evaluate_tree, CalcRow, EvalRowOutput, MeasureKind, MeasurementRecord,
@@ -98,6 +102,11 @@ enum AppMsg {
     ToggleCadLayerVisible(String),
     ToggleCadLayerSemantic(String),
     ClearCadHighlight,
+    FocusCadLayer(String),
+    FocusCadRegion(String, usize),
+    CadCanvasClicked(f64, f64),
+    CadShowFullBounds,
+    CadCycleCanvasSize,
     CadZoom(f64),
     CadPan(f64, f64),
     CadResetView,
@@ -117,6 +126,7 @@ fn msg_wiz1(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(1, s.to_string()) }
 fn msg_wiz2(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(2, s.to_string()) }
 fn msg_wiz3(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(3, s.to_string()) }
 fn msg_wiz4(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(4, s.to_string()) }
+fn msg_canvas_click(info: PointerEventInfo) -> AppMsg { AppMsg::CadCanvasClicked(info.x, info.y) }
 fn msg_col0(v: f64) -> AppMsg { AppMsg::SetColWidth(0, v) }
 fn msg_col1(v: f64) -> AppMsg { AppMsg::SetColWidth(1, v) }
 fn msg_col2(v: f64) -> AppMsg { AppMsg::SetColWidth(2, v) }
@@ -269,6 +279,12 @@ struct GcspApp {
     cad_doc: Option<CadDocument>,
     cad_mm_to_m: bool,
     cad_highlight_layer: Option<String>,
+    /// 画布定位范围（闭合环/图层/全图），None=主体范围自动缩放
+    cad_focus_bounds: Option<(f64, f64, f64, f64)>,
+    /// 选中的闭合环 (图层, 环序号)，与画布红色徽章对应
+    cad_selected_region: Option<(String, usize)>,
+    /// 画布显示宽（DIP），高=宽*0.625；固定尺寸才能把点击坐标准确反算回图纸
+    cad_canvas_w: f64,
     cad_zoom: f64,
     cad_pan_x: f64,
     cad_pan_y: f64,
@@ -346,6 +362,7 @@ impl GcspApp {
                     self.active_drawing_idx = Some(idx);
                     self.cad_mm_to_m = saved.unit_mm_to_m;
                     self.cad_doc = Some(cad);
+                    self.cad_focus_bounds = None; self.cad_selected_region = None;
                     self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0;
                     self.rerender_cad_preview();
                 }
@@ -454,6 +471,38 @@ impl GcspApp {
         String::new()
     }
 
+    fn cad_render_options(&self) -> CadRenderOptions {
+        CadRenderOptions {
+            zoom: self.cad_zoom, pan_x_frac: self.cad_pan_x, pan_y_frac: self.cad_pan_y,
+            highlight_layer: self.cad_highlight_layer.clone(),
+            focus_bounds: self.cad_focus_bounds,
+            selected_region: self.cad_selected_region.clone(),
+            show_region_badges: true,
+        }
+    }
+
+    /// 定位到某闭合环：高亮图层 + 红色徽章 + 画布缩放至该环范围
+    fn focus_cad_region(&mut self, layer: &str, region_index: usize) {
+        if let Some(r) = self.cad_doc.as_ref()
+            .and_then(|c| closed_region_refs(c).into_iter().find(|r| r.layer == layer && r.region_index == region_index))
+        {
+            let view = self.cad_doc.as_ref().map(|c| c.effective_view_bounds()).unwrap_or(r.bounds);
+            let min_span = ((view.2 - view.0).max(view.3 - view.1) * 0.12).max(1.0);
+            self.cad_focus_bounds = Some(pad_bounds(r.bounds, 0.35, min_span));
+            self.cad_selected_region = Some((layer.to_string(), region_index));
+            self.cad_highlight_layer = Some(layer.to_string());
+            self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0;
+        }
+    }
+
+    fn focus_cad_layer(&mut self, layer: &str) {
+        if let Some(b) = self.cad_doc.as_ref().and_then(|c| layer_bounds(c, layer)) {
+            self.cad_focus_bounds = Some(pad_bounds(b, 0.08, 1.0));
+            self.cad_highlight_layer = Some(layer.to_string());
+            self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0;
+        }
+    }
+
     fn rerender_cad_preview(&mut self) {
         let Some(ref cad) = self.cad_doc else { return };
         if let Some(old) = self.cad_preview_path.take() { let _ = std::fs::remove_file(old); }
@@ -461,7 +510,8 @@ impl GcspApp {
         let cache_dir = std::env::temp_dir().join("squirrel_qty_cad");
         let _ = std::fs::create_dir_all(&cache_dir);
         let out_png = cache_dir.join(format!("cad_preview_{}.png", self.cad_render_seq));
-        if let Err(e) = render_cad_preview_png(cad, &out_png, 960, 600, self.cad_zoom, self.cad_pan_x, self.cad_pan_y, self.cad_highlight_layer.as_deref()) {
+        let opts = self.cad_render_options();
+        if let Err(e) = render_cad_preview_png_ex(cad, &out_png, 960, 600, &opts) {
             self.status_text = e;
         } else { self.cad_preview_path = Some(out_png); }
     }
@@ -487,7 +537,7 @@ impl Component for GcspApp {
             status_text: format!("v{} · 图纸与量测随 .gcsp 保存 · 自动保存草稿已启用", env!("CARGO_PKG_VERSION")),
             wizard_spec: Specialty::Civil, wizard_kind: WizardKind::PitEarthwork,
             wizard_vals: Default::default(), wizard_preview: String::new(),
-            active_drawing_idx: None, cad_doc: None, cad_mm_to_m: true, cad_highlight_layer: None,
+            active_drawing_idx: None, cad_doc: None, cad_mm_to_m: true, cad_highlight_layer: None, cad_focus_bounds: None, cad_selected_region: None, cad_canvas_w: 800.0,
             cad_zoom: 1.0, cad_pan_x: 0.0, cad_pan_y: 0.0, cad_preview_path: None, cad_render_seq: 0,
         };
         app.recalc_cache(); app.load_row_into_draft(2); app.load_wizard_defaults(WizardKind::PitEarthwork);
@@ -577,7 +627,7 @@ impl Component for GcspApp {
                 self.doc = build_custom_project(self.new_proj_name.clone(), self.new_proj_divs, self.doc.expr_decimals, self.doc.total_decimals);
                 self.selected_row_idx = if self.doc.rows.len() > 1 { Some(1) } else { Some(0) };
                 self.focus_group_idx = None; self.focus_only = false; self.current_file = None;
-                self.active_drawing_idx = None; self.cad_doc = None; self.cad_highlight_layer = None;
+                self.active_drawing_idx = None; self.cad_doc = None; self.cad_highlight_layer = None; self.cad_focus_bounds = None; self.cad_selected_region = None; self.cad_focus_bounds = None; self.cad_selected_region = None;
                 self.show_new_proj_bar = false; self.is_dirty = true;
                 self.recalc_cache();
                 if let Some(i) = self.selected_row_idx { self.load_row_into_draft(i); }
@@ -678,11 +728,20 @@ impl Component for GcspApp {
                         if let Some(meas) = self.doc.measurements.iter().find(|m| m.id == mid).cloned() {
                             if let Some(d_pos) = self.doc.drawings.iter().position(|d| d.id == meas.drawing_id) {
                                 self.restore_drawing_at(d_pos);
-                                self.cad_highlight_layer = Some(meas.layer.clone());
+                                // 来源标签含全局编号「闭合#N」时定位到该环，否则定位到整图层
+                                let region_no = meas.label.split("闭合#").nth(1)
+                                    .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+                                    .and_then(|t| t.parse::<usize>().ok());
+                                let hit = region_no.and_then(|n| self.cad_doc.as_ref()
+                                    .and_then(|c| closed_region_refs(c).into_iter().find(|r| r.number == n && r.layer == meas.layer)));
+                                match hit {
+                                    Some(r) => self.focus_cad_region(&r.layer.clone(), r.region_index),
+                                    None => self.focus_cad_layer(&meas.layer.clone()),
+                                }
                                 self.tab = WorkspaceTab::Cad;
                                 self.settings.show_wizard = false;
                                 self.rerender_cad_preview();
-                                self.status_text = format!("已在图纸中高亮定位来源: {}", meas.label);
+                                self.status_text = format!("已在图纸中定位来源（红色编号徽章）: {}", meas.label);
                             }
                         }
                     }
@@ -772,7 +831,7 @@ impl Component for GcspApp {
                 let sha = cad.source_sha256.clone();
                 self.doc.drawings.push(SavedCadDrawing { id: d_id.clone(), name: d_name.clone(), source_sha256: sha, unit_mm_to_m: self.cad_mm_to_m, payload_json });
                 self.active_drawing_idx = Some(self.doc.drawings.len() - 1);
-                self.cad_highlight_layer = None;
+                self.cad_highlight_layer = None; self.cad_focus_bounds = None; self.cad_selected_region = None;
                 self.status_text = format!("已导入 [{d_id}] {d_name}（已嵌入工程，保存 .gcsp 不丢失）");
                 self.cad_doc = Some(cad);
                 self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0;
@@ -795,10 +854,60 @@ impl Component for GcspApp {
                 }
                 self.persist_active_cad_into_doc(); self.is_dirty = true;
             }
-            AppMsg::ClearCadHighlight => { self.cad_highlight_layer = None; self.rerender_cad_preview(); }
+            AppMsg::ClearCadHighlight => { self.cad_highlight_layer = None; self.cad_selected_region = None; self.cad_focus_bounds = None; self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0; self.rerender_cad_preview(); }
+            AppMsg::FocusCadLayer(lname) => {
+                self.focus_cad_layer(&lname.clone());
+                self.rerender_cad_preview();
+                self.status_text = format!("已定位到图层 [{lname}]（琥珀金高亮）");
+            }
+            AppMsg::FocusCadRegion(lname, ridx) => {
+                let no = self.cad_doc.as_ref().and_then(|c| region_global_number(c, &lname, ridx)).unwrap_or(ridx + 1);
+                self.focus_cad_region(&lname.clone(), ridx);
+                self.rerender_cad_preview();
+                self.status_text = format!("已定位到闭合环 #{no}（图层 [{lname}]，红色徽章）");
+            }
+            AppMsg::CadShowFullBounds => {
+                if let Some(cad) = &self.cad_doc {
+                    self.cad_focus_bounds = Some(cad.bounds);
+                    self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0;
+                    self.rerender_cad_preview();
+                    self.status_text = "已显示全图范围（含远处图框/离群图元）；点「主体」回到自动缩放".into();
+                }
+            }
+            AppMsg::CadCycleCanvasSize => {
+                self.cad_canvas_w = match self.cad_canvas_w as i32 { 640 => 800.0, 800 => 960.0, _ => 640.0 };
+                self.status_text = format!("画布显示宽度 {}px（点击图纸编号可选中闭合环）", self.cad_canvas_w as i32);
+            }
+            AppMsg::CadCanvasClicked(sx, sy) => {
+                // 显示坐标 -> 渲染图坐标(960x600) -> 图纸世界坐标 -> 最近闭合环
+                let px = sx / self.cad_canvas_w * 960.0;
+                let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
+                let opts = self.cad_render_options();
+                let picked = self.cad_doc.as_ref().and_then(|cad| {
+                    let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
+                    let view = opts.focus_bounds.unwrap_or_else(|| cad.effective_view_bounds());
+                    let tol = ((view.2 - view.0).max(view.3 - view.1) * 0.06).max(1.0);
+                    nearest_closed_region(cad, wx, wy, tol)
+                });
+                match picked {
+                    Some(r) => {
+                        let scale = self.cad_scale_len();
+                        let (a, peri) = (r.area_raw * scale * scale, r.perimeter_raw * scale);
+                        self.cad_selected_region = Some((r.layer.clone(), r.region_index));
+                        self.cad_highlight_layer = Some(r.layer.clone());
+                        self.rerender_cad_preview();
+                        self.status_text = format!(
+                            "已选中闭合环 #{}（图层 [{}]）：面积 {:.3}m²，周长 {:.3}m。右侧列表 #{} 可入表，「定位」可放大查看",
+                            r.number, r.layer, a, peri, r.number);
+                    }
+                    None => {
+                        self.status_text = "未点中闭合环：请点击图纸上的蓝色编号徽章附近，或在右侧列表点「定位」".into();
+                    }
+                }
+            }
             AppMsg::CadZoom(f) => { self.cad_zoom = (self.cad_zoom * f).clamp(0.25, 20.0); self.rerender_cad_preview(); }
             AppMsg::CadPan(dx, dy) => { self.cad_pan_x += dx / self.cad_zoom; self.cad_pan_y += dy / self.cad_zoom; self.rerender_cad_preview(); }
-            AppMsg::CadResetView => { self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0; self.rerender_cad_preview(); }
+            AppMsg::CadResetView => { self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0; self.cad_focus_bounds = None; self.rerender_cad_preview(); }
             AppMsg::ImportCadLayerLength(lname) => {
                 let scale = self.cad_scale_len();
                 let d_id = self.active_drawing_id();
@@ -816,20 +925,21 @@ impl Component for GcspApp {
                         lvl, spec, format!("图层[{lname}]线长"), format!("{m_id}[{}]", meas.label), "m", "图纸关联-可定位", &meas,
                     ));
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
-                    self.cad_highlight_layer = Some(lname); self.rerender_cad_preview();
+                    self.focus_cad_layer(&lname.clone()); self.rerender_cad_preview();
                     self.status_text = format!("已入表并建立来源追溯: {}", meas.label);
                 }
             }
             AppMsg::ImportCadClosedRegion(lname, ridx, combo) => {
                 let scale = self.cad_scale_len();
                 let d_id = self.active_drawing_id();
+                let gno = self.cad_doc.as_ref().and_then(|c| region_global_number(c, &lname, ridx)).unwrap_or(ridx + 1);
                 if let Some((a, p)) = self.cad_doc.as_ref().and_then(|c| c.layers.get(&lname)).and_then(|l| l.closed_regions.get(ridx)).map(|r| (r.area_raw * scale * scale, r.perimeter_raw * scale)) {
                     self.push_undo();
                     let m_area_id = self.next_measurement_id(&d_id);
                     let meas_area = MeasurementRecord {
                         id: m_area_id.clone(), drawing_id: d_id.clone(), layer: lname.clone(),
                         kind: MeasureKind::Area, raw_value: a, unit: "m²".into(),
-                        label: format!("{d_id} / {lname} / 闭合#{} / 面积", ridx + 1),
+                        label: format!("{d_id} / {lname} / 闭合#{gno} / 面积"),
                     };
                     self.doc.measurements.push(meas_area.clone());
                     let (mut pos, lvl, spec) = self.target_insert_pos_and_level();
@@ -838,18 +948,18 @@ impl Component for GcspApp {
                         let meas_peri = MeasurementRecord {
                             id: m_peri_id.clone(), drawing_id: d_id.clone(), layer: lname.clone(),
                             kind: MeasureKind::Length, raw_value: p, unit: "m".into(),
-                            label: format!("{d_id} / {lname} / 闭合#{} / 周长", ridx + 1),
+                            label: format!("{d_id} / {lname} / 闭合#{gno} / 周长"),
                         };
                         self.doc.measurements.push(meas_peri.clone());
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间地面({lname}#{})", ridx + 1), format!("{m_area_id}[面积]"), "m²", "图纸关联-可定位", &meas_area)); pos += 1;
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间踢脚线({lname}#{})", ridx + 1), format!("({m_peri_id}[周长]-0.9[门])*0.15[高]"), "m²", "图纸关联-可定位", &meas_peri)); pos += 1;
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间墙面涂料({lname}#{})", ridx + 1), format!("{m_peri_id}[周长]*2.8[净高]-0.9*2.1[门]-1.8*1.5[窗]"), "m²", "图纸关联-可定位", &meas_peri));
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间地面({lname}#{gno})"), format!("{m_area_id}[面积]"), "m²", "图纸关联-可定位", &meas_area)); pos += 1;
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间踢脚线({lname}#{gno})"), format!("({m_peri_id}[周长]-0.9[门])*0.15[高]"), "m²", "图纸关联-可定位", &meas_peri)); pos += 1;
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间墙面涂料({lname}#{gno})"), format!("{m_peri_id}[周长]*2.8[净高]-0.9*2.1[门]-1.8*1.5[窗]"), "m²", "图纸关联-可定位", &meas_peri));
                     } else {
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("闭合面积({lname}#{})", ridx + 1), format!("{m_area_id}[{}]", meas_area.label), "m²", "图纸关联-可定位", &meas_area));
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("闭合面积({lname}#{gno})"), format!("{m_area_id}[{}]", meas_area.label), "m²", "图纸关联-可定位", &meas_area));
                     }
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
-                    self.cad_highlight_layer = Some(lname); self.rerender_cad_preview();
-                    self.status_text = format!("已入表并建立来源追溯: {}", meas_area.label);
+                    self.focus_cad_region(&lname.clone(), ridx); self.rerender_cad_preview();
+                    self.status_text = format!("已入表并建立来源追溯: {}（画布红色徽章 #{gno} 即此部位）", meas_area.label);
                 }
             }
             AppMsg::ImportCadBlockCount(lname, bname) => {
@@ -866,7 +976,7 @@ impl Component for GcspApp {
                     let (pos, lvl, spec) = self.target_insert_pos_and_level();
                     self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("图块[{bname}]"), format!("{m_id}[{}]", meas.label), "个", "图纸关联-可定位", &meas));
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
-                    self.cad_highlight_layer = Some(lname); self.rerender_cad_preview();
+                    self.focus_cad_layer(&lname.clone()); self.rerender_cad_preview();
                     self.status_text = format!("已入表并建立来源追溯: {}", meas.label);
                 }
             }
@@ -1239,13 +1349,18 @@ impl Component for GcspApp {
                     let scale = self.cad_scale_len();
                     let dg = &cad.diagnostics;
                     let hl_tip = self.cad_highlight_layer.as_deref().map(|l| format!("  |  高亮图层: [{l}]")).unwrap_or_default();
+                    let sel_tip = self.cad_selected_region.as_ref()
+                        .and_then(|(l, i)| region_global_number(cad, l, *i))
+                        .map(|n| format!("  |  已选闭合环 #{n}")).unwrap_or_default();
                     let cad_toolbar = round_card(
                         pal.toolbar_bg, pal.border, Thickness::new(8.0, 6.0, 8.0, 6.0), 8.0,
                         StackPanel::new().spacing(4.0).children((
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("放大+", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(1.35))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("缩小-", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(0.74))),
-                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("全图", pal.text_pri)).on_click(context.message(AppMsg::CadResetView)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("主体", pal.text_pri)).on_click(context.message(AppMsg::CadResetView)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("全范围", pal.text_pri)).on_click(context.message(AppMsg::CadShowFullBounds)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(&format!("画布{}px", self.cad_canvas_w as i32), pal.text_pri)).on_click(context.message(AppMsg::CadCycleCanvasSize)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("←", pal.text_pri)).on_click(context.message(AppMsg::CadPan(-0.18, 0.0))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("→", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.18, 0.0))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, 0.18))),
@@ -1254,15 +1369,26 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(if !self.cad_mm_to_m { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("单位:m", pal.text_pri)).on_click(context.message(AppMsg::SetCadUnitMmToM(false))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除高亮", pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
                             )),
-                            TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}{hl_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count)).foreground(fg_mut.clone()).font_size(11.5),
+                            TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}{hl_tip}{sel_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count)).foreground(fg_mut.clone()).font_size(11.5),
+                            TextBlock::new().text("图纸上的蓝色编号徽章与右侧列表编号一一对应；点击徽章附近可选中闭合环，点列表「定位」放大到该部位。").foreground(fg_mut.clone()).font_size(11.5),
                         )),
                     ).grid_row(0);
 
+                    let (cv_w, cv_h) = (self.cad_canvas_w, self.cad_canvas_w * 0.625);
                     let preview_view: View = if let Some(ref png) = self.cad_preview_path {
                         let uri = format!("file:///{}", png.to_string_lossy().replace('\\', "/"));
-                        match Image::new().source(uri.as_str()) { Ok(img) => img.into(), Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into() }
+                        match Image::new().source(uri.as_str()) {
+                            Ok(img) => img.stretch(Stretch::Fill).width(cv_w).height(cv_h).into(),
+                            Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into(),
+                        }
                     } else { TextBlock::new().text("正在渲染图纸...").foreground(fg_mut.clone()).into() };
-                    let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((preview_view,))).grid_column(0);
+                    // Border 支持 on_pointer_pressed（元素内坐标）；固定显示尺寸使点击可准确反算回图纸坐标
+                    let canvas_click = Border::new()
+                        .width(cv_w).height(cv_h)
+                        .background(Brush::Solid(Color::argb(255, 22, 26, 34)))
+                        .content(preview_view)
+                        .on_pointer_pressed(context.callback(msg_canvas_click));
+                    let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((canvas_click,))).grid_column(0);
 
                     let mut extract_items: Vec<View> = Vec::new();
                     for (lname, stat) in &cad.layers {
@@ -1274,18 +1400,26 @@ impl Component for GcspApp {
                             TextBlock::new().text(if is_q { format!("[{lname}] ({}图元)", stat.entity_count) } else { format!("[{lname}] (文字/辅助，已默认排除)") }).foreground(if is_q { fg_pri.clone() } else { fg_mut.clone() }).font_size(12.0).vertical_alignment(VerticalAlignment::Center).grid_column(1).into(),
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if is_q { "忽略" } else { "启用" }, pal.text_mut)).on_click(context.message(AppMsg::ToggleCadLayerSemantic(lname.clone()))).grid_column(2).into(),
                         ];
+                        header_btns.push(Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadLayer(lname.clone()))).grid_column(3).into());
                         if is_q && len_m > 1e-4 {
-                            header_btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("+长度({}m)", fmt_qty(len_m, d)), pal.text_acc)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).grid_column(3).into());
+                            header_btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("+长度({}m)", fmt_qty(len_m, d)), pal.text_acc)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).grid_column(4).into());
                         }
-                        let mut lc: Vec<View> = vec![Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]).column_spacing(4.0).children(header_btns).into()];
+                        let mut lc: Vec<View> = vec![Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Auto, GridLength::Auto]).column_spacing(4.0).children(header_btns).into()];
                         if is_q {
-                            for (ri, reg) in stat.closed_regions.iter().take(10).enumerate() {
+                            for (ri, reg) in stat.closed_regions.iter().take(100).enumerate() {
                                 let (a, p) = (reg.area_raw * scale * scale, reg.perimeter_raw * scale);
+                                let gno = region_global_number(cad, lname, ri).unwrap_or(ri + 1);
+                                let is_sel = self.cad_selected_region.as_ref()
+                                    .map(|(l, i)| l == lname && *i == ri).unwrap_or(false);
                                 lc.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
-                                    TextBlock::new().text(format!("闭合#{}: {}m² (周{:.2}m)", ri + 1, fmt_qty(a, d), p)).foreground(fg_acc.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().text(format!("{}#{}: {}m² (周{:.2}m)", if is_sel { "▶" } else { "" }, gno, fmt_qty(a, d), p)).foreground(if is_sel { fg_acc.clone() } else { fg_pri.clone() }).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
+                                    Button::new().background(Brush::Solid(if is_sel { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadRegion(lname.clone(), ri))),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+面积", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, false))),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+房间地面/踢脚/墙面", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, true))),
                                 )).into());
+                            }
+                            if stat.closed_regions.len() > 100 {
+                                lc.push(TextBlock::new().text(format!("（闭合环共 {} 个，列表只显示前 100 个；其余可在图纸上点击编号徽章选中）", stat.closed_regions.len())).foreground(fg_mut.clone()).font_size(11.0).into());
                             }
                             for (bname, &bcnt) in &stat.block_counts {
                                 lc.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
