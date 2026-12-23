@@ -1058,10 +1058,13 @@ impl Component for GcspApp {
                         TextBlock::new().text("常用常量代码（点击插入）").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
                         Button::new().padding(Thickness::new(6.0, 2.0, 6.0, 2.0)).background(Brush::Solid(pal.btn_bg)).content(btn_txt_small(if self.settings.show_constants { "折叠 ▲" } else { "展开 ▼" }, pal.text_acc)).on_click(context.message(AppMsg::ToggleConstants)).grid_column(1),
                     )),
-                    if self.settings.show_constants {
-                        ScrollViewer::new().grid_row(1).content(StackPanel::new().spacing(0.0).children(const_views)).into()
-                    } else {
-                        TextBlock::new().text("已折叠").foreground(fg_mut.clone()).font_size(11.0).grid_row(1).into()
+                    {
+                        let const_body: View = if self.settings.show_constants {
+                            ScrollViewer::new().grid_row(1).content(StackPanel::new().spacing(0.0).children(const_views)).into()
+                        } else {
+                            TextBlock::new().text("已折叠").foreground(fg_mut.clone()).font_size(11.0).grid_row(1).into()
+                        };
+                        const_body
                     },
                 ))).grid_row(2),
             ));
