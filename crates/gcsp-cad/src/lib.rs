@@ -172,9 +172,8 @@ fn reg_query(key: &str, log: &mut Vec<String>) -> String {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if !out.status.success() && stdout.trim().is_empty() {
-                log.push(format!("[注册表] reg query {key} 失败({}): {stderr}", out.status));
-            }
+            // 注册表键不存在是正常情况（未装对应软件），不逐条记日志，避免刷屏
+            let _ = stderr;
             stdout
         }
         Err(e) => {
@@ -316,6 +315,31 @@ fn brief_output(out: &std::process::Output) -> String {
     parts.join(" | ")
 }
 
+
+/// 内置纯 Rust DWG 转换（acadrust）：无需 AutoCAD/ODA，DWG R12-R2018+ -> DXF。
+/// 天正等自定义对象可能只保留代理图形或丢失，失败时由调用方回退外部转换。
+fn convert_dwg_builtin(dwg_path: &Path, out_dxf: &Path, log: &mut Vec<String>) -> bool {
+    let dwg_owned = dwg_path.to_path_buf();
+    let out_owned = out_dxf.to_path_buf();
+    // 解析器面对损坏/非标文件可能 panic，捕获后回退外部路径，不拖垮应用
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || -> Result<usize, String> {
+        let mut reader = acadrust::DwgReader::from_file(&dwg_owned).map_err(|e| e.to_string())?;
+        let doc = reader.read().map_err(|e| e.to_string())?;
+        let n = doc.entities().count();
+        acadrust::DxfWriter::new(&doc).write_to_file(&out_owned).map_err(|e| e.to_string())?;
+        Ok(n)
+    }));
+    match result {
+        Ok(Ok(n)) if out_dxf.exists() => {
+            log.push(format!("[内置 acadrust] DWG 解析成功，实体 {n} 个，已写出 DXF"));
+            true
+        }
+        Ok(Ok(_)) => { log.push("[内置 acadrust] 未写出 DXF 文件".into()); false }
+        Ok(Err(e)) => { log.push(format!("[内置 acadrust] 转换失败: {e}")); false }
+        Err(_) => { log.push("[内置 acadrust] 解析异常(panic)，已回退外部转换".into()); false }
+    }
+}
+
 pub fn convert_dwg_to_temp_dxf(dwg_path: &Path) -> Result<(PathBuf, String), String> {
     let temp_dir = std::env::temp_dir().join("squirrel_qty_cad");
     std::fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
@@ -323,6 +347,11 @@ pub fn convert_dwg_to_temp_dxf(dwg_path: &Path) -> Result<(PathBuf, String), Str
     let out_dxf = temp_dir.join(format!("{stem}_converted.dxf"));
     let _ = std::fs::remove_file(&out_dxf);
     let mut log: Vec<String> = Vec::new();
+
+    // 0) 内置纯 Rust 转换（无 AutoCAD 也能导入 DWG）
+    if convert_dwg_builtin(dwg_path, &out_dxf, &mut log) {
+        return Ok((out_dxf, "通过内置引擎转换 DWG 成功（无需 AutoCAD）".into()));
+    }
 
     // 1) ODA File Converter
     let oda_cands = find_oda_candidates(&mut log);
@@ -409,9 +438,18 @@ $doc.Close($false)
         Err(e) => log.push(format!("[AutoCAD COM] 启动 powershell 失败: {e}")),
     }
 
+    // 详细日志写文件，界面只显示简短结论，避免状态栏被日志刷屏
+    let log_path = temp_dir.join("dwg_convert.log");
+    let _ = std::fs::write(&log_path, log.join("\n"));
+    let found_any = !oda_cands.is_empty() || !core_cands.is_empty() || !acad_cands.is_empty();
+    let reason = if found_any {
+        "找到了转换程序但转换未成功"
+    } else {
+        "内置引擎未能解析此 DWG，且本机未检测到 AutoCAD / 天正 / ODA 转换程序"
+    };
     Err(format!(
-        "未能自动转换此 .dwg。尝试日志：\n{}\n处理办法：① 在天正/AutoCAD 中打开该图纸，输入 LCZH 导出 T3/DXF(.dxf) 后再导入；② 或设置环境变量 GCSP_ACAD_PATH 指向 acad.exe（或其目录）、GCSP_ODA_PATH 指向 ODAFileConverter.exe 后重试。",
-        log.join("\n")
+        "未能自动转换此 .dwg：{reason}。处理办法：① 在天正/AutoCAD 中打开该图纸，输入 LCZH 导出 T3/DXF(.dxf) 后再导入；② 或设置环境变量 GCSP_ACAD_PATH 指向 acad.exe、GCSP_ODA_PATH 指向 ODAFileConverter.exe 后重试。详细日志：{}",
+        log_path.display()
     ))
 }
 
@@ -702,7 +740,23 @@ mod tests {
         let fake = std::env::temp_dir().join("gcsp_fake_test.dwg");
         std::fs::write(&fake, b"not a dwg").unwrap();
         let err = convert_dwg_to_temp_dxf(&fake).expect_err("should fail without converters");
-        assert!(err.contains("尝试日志"), "{err}");
+        assert!(err.contains("未能自动转换"), "{err}");
         assert!(err.contains("GCSP_ACAD_PATH"), "{err}");
+    }
+
+    #[test]
+    fn builtin_dwg_roundtrip() {
+        // 用 acadrust 自造一个 DWG（一条线），验证内置转换 DWG->DXF->现有解析全链路
+        let mut doc = acadrust::CadDocument::new();
+        let line = acadrust::Line::from_coords(0.0, 0.0, 0.0, 3000.0, 4000.0, 0.0);
+        doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+        let dwg = std::env::temp_dir().join("gcsp_roundtrip_test.dwg");
+        acadrust::DwgWriter::write_to_file(&dwg, &doc).unwrap();
+        let (dxf, note) = convert_dwg_to_temp_dxf(&dwg).expect("builtin convert should succeed");
+        assert!(note.contains("内置"), "{note}");
+        let cad = load_cad_file(&dwg).expect("load dwg via builtin");
+        assert!(!cad.primitives.is_empty(), "primitives empty");
+        let _ = std::fs::remove_file(&dwg);
+        let _ = std::fs::remove_file(&dxf);
     }
 }
