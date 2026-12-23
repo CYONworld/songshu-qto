@@ -95,29 +95,225 @@ fn compute_file_sha256(path: &Path) -> String {
     }
 }
 
-fn find_oda_converter() -> Option<PathBuf> {
-    for base in [r"C:\Program Files\ODA", r"C:\Program Files (x86)\ODA"] {
-        if let Ok(entries) = std::fs::read_dir(Path::new(base)) {
-            for entry in entries.flatten() {
-                let exe = entry.path().join("ODAFileConverter.exe");
-                if exe.exists() { return Some(exe); }
+// ---------- v1.2.0: DWG 转换器发现（环境变量 / 注册表 / 多盘扫描）+ 真实失败日志 ----------
+
+fn env_exe(var: &str, exe_names: &[&str], log: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(v) = std::env::var(var) {
+        let v = v.trim().trim_matches('"').to_string();
+        if !v.is_empty() {
+            let p = PathBuf::from(&v);
+            if p.is_file() {
+                log.push(format!("[环境变量 {var}] 指定文件: {}", p.display()));
+                out.push(p);
+            } else if p.is_dir() {
+                for name in exe_names {
+                    let cand = p.join(name);
+                    if cand.is_file() {
+                        log.push(format!("[环境变量 {var}] 目录中找到: {}", cand.display()));
+                        out.push(cand);
+                    }
+                }
+                if out.is_empty() {
+                    log.push(format!("[环境变量 {var}] 目录 {} 下未找到 {:?}", p.display(), exe_names));
+                }
+            } else {
+                log.push(format!("[环境变量 {var}] 路径不存在: {v}"));
             }
         }
     }
-    None
+    out
 }
 
-fn find_accoreconsole() -> Option<PathBuf> {
-    if let Ok(entries) = std::fs::read_dir(Path::new(r"C:\Program Files\Autodesk")) {
-        let mut cands = Vec::new();
-        for entry in entries.flatten() {
-            let exe = entry.path().join("accoreconsole.exe");
-            if exe.exists() { cands.push(exe); }
+/// 从一段文本（注册表输出等）里提取形似 Windows 路径、且以目标 exe 结尾的片段
+fn extract_exe_paths(text: &str, exe_names: &[&str]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    for name in exe_names {
+        let needle = name.to_ascii_lowercase();
+        let mut start = 0usize;
+        while let Some(pos) = lower[start..].find(&needle) {
+            let match_start = start + pos;
+            let end = match_start + needle.len();
+            // 向前回溯到最近的引号/换行边界（按 char 边界，避免切碎中文）
+            let mut begin = 0usize;
+            for (i, c) in text[..match_start].char_indices() {
+                if c == '"' || c == '\'' || c == '\n' || c == '\r' || c == '\t' {
+                    begin = i + c.len_utf8();
+                }
+            }
+            // 若片段里有盘符 X:\，从盘符处开始（去掉注册表键名等前缀）
+            let seg = &text[begin..end];
+            let seg_bytes = seg.as_bytes();
+            let mut drive_at: Option<usize> = None;
+            if seg_bytes.len() > 2 {
+                for i in 0..seg_bytes.len() - 2 {
+                    if seg_bytes[i].is_ascii_alphabetic() && seg_bytes[i + 1] == b':' && seg_bytes[i + 2] == b'\\' {
+                        drive_at = Some(i);
+                    }
+                }
+            }
+            let cand = match drive_at {
+                Some(i) => seg[i..].trim().trim_matches('"').trim().to_string(),
+                None => seg.trim().trim_matches('"').trim().to_string(),
+            };
+            if cand.len() > name.len() {
+                let p = PathBuf::from(&cand);
+                if !out.contains(&p) { out.push(p); }
+            }
+            start = end;
         }
-        cands.sort();
-        return cands.pop();
     }
-    None
+    out
+}
+
+fn reg_query(key: &str, log: &mut Vec<String>) -> String {
+    match Command::new("reg").args(["query", key, "/s"]).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !out.status.success() && stdout.trim().is_empty() {
+                log.push(format!("[注册表] reg query {key} 失败({}): {stderr}", out.status));
+            }
+            stdout
+        }
+        Err(e) => {
+            log.push(format!("[注册表] 无法执行 reg query {key}: {e}"));
+            String::new()
+        }
+    }
+}
+
+/// 注册表搜索 AutoCAD / 天正(Tangent) / ODA 安装路径
+fn registry_exe_candidates(exe_names: &[&str], log: &mut Vec<String>) -> Vec<PathBuf> {
+    let keys = [
+        r"HKLM\SOFTWARE\Autodesk\AutoCAD",
+        r"HKCU\SOFTWARE\Autodesk\AutoCAD",
+        r"HKLM\SOFTWARE\WOW6432Node\Autodesk\AutoCAD",
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\acad.exe",
+        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\acad.exe",
+        r"HKLM\SOFTWARE\Tangent",
+        r"HKCU\SOFTWARE\Tangent",
+        r"HKLM\SOFTWARE\WOW6432Node\Tangent",
+        r"HKLM\SOFTWARE\天正",
+        r"HKCU\SOFTWARE\天正",
+        r"HKLM\SOFTWARE\ODA",
+        r"HKLM\SOFTWARE\Open Design Alliance",
+    ];
+    let mut out: Vec<PathBuf> = Vec::new();
+    for key in keys {
+        let text = reg_query(key, log);
+        if text.is_empty() { continue; }
+        // 1) 直接出现 exe 全路径
+        for p in extract_exe_paths(&text, exe_names) {
+            if p.is_file() && !out.contains(&p) {
+                log.push(format!("[注册表] {key} -> {}", p.display()));
+                out.push(p);
+            }
+        }
+        // 2) 安装目录类键值（InstallLocation / AcadLocation / Location 等）：拼 exe 名
+        for line in text.lines() {
+            let low = line.to_ascii_lowercase();
+            if low.contains("installlocation") || low.contains("acadlocation") || low.contains("installpath") || low.contains("location") {
+                if let Some(idx) = line.find("REG_SZ") {
+                    let dir = line[idx + 6..].trim().trim_matches('"');
+                    if dir.len() > 3 {
+                        for name in exe_names {
+                            let cand = Path::new(dir).join(name);
+                            if cand.is_file() && !out.contains(&cand) {
+                                log.push(format!("[注册表] {key} 安装目录 -> {}", cand.display()));
+                                out.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scan_dir_for_exes(dir: &Path, exe_names: &[&str], depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 || out.len() >= 24 { return; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_dir_for_exes(&path, exe_names, depth - 1, out);
+        } else if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+            if exe_names.iter().any(|n| n.eq_ignore_ascii_case(fname)) && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+        if out.len() >= 24 { return; }
+    }
+}
+
+/// 扫描 C/D/E 盘常见安装目录
+fn disk_scan_candidates(exe_names: &[&str], log: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let roots = [
+        "Program Files\\Autodesk", "Program Files (x86)\\Autodesk", "Autodesk",
+        "Program Files\\ODA", "Program Files (x86)\\ODA", "ODA",
+        "Program Files\\Tangent", "Program Files (x86)\\Tangent", "Tangent",
+        "天正", "Program Files\\天正",
+    ];
+    for drive in ["C", "D", "E"] {
+        for root in roots {
+            let dir = PathBuf::from(format!("{drive}:\\{root}"));
+            if dir.is_dir() {
+                let before = out.len();
+                scan_dir_for_exes(&dir, exe_names, 3, &mut out);
+                if out.len() > before {
+                    log.push(format!("[磁盘扫描] {} 找到 {} 个候选", dir.display(), out.len() - before));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dedup_existing(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if p.is_file() && !out.contains(&p) { out.push(p); }
+    }
+    out
+}
+
+fn find_oda_candidates(log: &mut Vec<String>) -> Vec<PathBuf> {
+    let names = ["ODAFileConverter.exe"];
+    let mut all = env_exe("GCSP_ODA_PATH", &names, log);
+    all.extend(registry_exe_candidates(&names, log));
+    all.extend(disk_scan_candidates(&names, log));
+    dedup_existing(all)
+}
+
+fn find_autocad_candidates(log: &mut Vec<String>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // 返回 (accoreconsole 候选, acad.exe 候选)
+    let mut core = env_exe("GCSP_ACAD_PATH", &["accoreconsole.exe"], log);
+    let mut acad = env_exe("GCSP_ACAD_PATH", &["acad.exe"], log);
+    core.extend(registry_exe_candidates(&["accoreconsole.exe"], log));
+    acad.extend(registry_exe_candidates(&["acad.exe"], log));
+    core.extend(disk_scan_candidates(&["accoreconsole.exe"], log));
+    acad.extend(disk_scan_candidates(&["acad.exe"], log));
+    // acad.exe 同目录通常有 accoreconsole.exe，反之亦然
+    for a in acad.clone() {
+        if let Some(dir) = a.parent() { core.push(dir.join("accoreconsole.exe")); }
+    }
+    for c in core.clone() {
+        if let Some(dir) = c.parent() { acad.push(dir.join("acad.exe")); }
+    }
+    (dedup_existing(core), dedup_existing(acad))
+}
+
+fn brief_output(out: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut parts = vec![format!("退出码 {}", out.status)];
+    if !stdout.is_empty() { parts.push(format!("stdout: {}", stdout.chars().take(400).collect::<String>())); }
+    if !stderr.is_empty() { parts.push(format!("stderr: {}", stderr.chars().take(400).collect::<String>())); }
+    parts.join(" | ")
 }
 
 pub fn convert_dwg_to_temp_dxf(dwg_path: &Path) -> Result<(PathBuf, String), String> {
@@ -126,22 +322,71 @@ pub fn convert_dwg_to_temp_dxf(dwg_path: &Path) -> Result<(PathBuf, String), Str
     let stem = dwg_path.file_stem().and_then(|s| s.to_str()).unwrap_or("drawing");
     let out_dxf = temp_dir.join(format!("{stem}_converted.dxf"));
     let _ = std::fs::remove_file(&out_dxf);
+    let mut log: Vec<String> = Vec::new();
 
-    if let Some(oda_exe) = find_oda_converter() {
+    // 1) ODA File Converter
+    let oda_cands = find_oda_candidates(&mut log);
+    if oda_cands.is_empty() {
+        log.push("[ODA] 未找到 ODAFileConverter.exe（可设置环境变量 GCSP_ODA_PATH 指向其 exe 或所在目录）".into());
+    }
+    for oda_exe in &oda_cands {
         let in_dir = temp_dir.join("oda_in");
         let _ = std::fs::remove_dir_all(&in_dir);
-        std::fs::create_dir_all(&in_dir).ok();
+        if let Err(e) = std::fs::create_dir_all(&in_dir) {
+            log.push(format!("[ODA] 创建临时输入目录失败: {e}"));
+            continue;
+        }
         let copy_dwg = in_dir.join(dwg_path.file_name().unwrap_or_default());
-        if std::fs::copy(dwg_path, &copy_dwg).is_ok() {
-            let status = Command::new(&oda_exe).arg(&in_dir).arg(&temp_dir).arg("ACAD2018").arg("DXF").arg("0").arg("1").status();
-            let oda_out = temp_dir.join(format!("{stem}.dxf"));
-            if status.map(|s| s.success()).unwrap_or(false) && oda_out.exists() {
-                let _ = std::fs::rename(&oda_out, &out_dxf);
-                if out_dxf.exists() { return Ok((out_dxf, "通过 ODA 转换 DWG 成功".into())); }
+        if let Err(e) = std::fs::copy(dwg_path, &copy_dwg) {
+            log.push(format!("[ODA] 复制 DWG 到临时目录失败: {e}"));
+            continue;
+        }
+        match Command::new(oda_exe).arg(&in_dir).arg(&temp_dir).arg("ACAD2018").arg("DXF").arg("0").arg("1").output() {
+            Ok(out) => {
+                let oda_out = temp_dir.join(format!("{stem}.dxf"));
+                log.push(format!("[ODA] {} -> {}", oda_exe.display(), brief_output(&out)));
+                if oda_out.exists() {
+                    let _ = std::fs::rename(&oda_out, &out_dxf);
+                    if out_dxf.exists() { return Ok((out_dxf, format!("通过 ODA 转换 DWG 成功（{}）", oda_exe.display()))); }
+                }
             }
+            Err(e) => log.push(format!("[ODA] 启动 {} 失败: {e}", oda_exe.display())),
         }
     }
 
+    // 2) AutoCAD Core Console (accoreconsole.exe)
+    let (core_cands, acad_cands) = find_autocad_candidates(&mut log);
+    if core_cands.is_empty() && acad_cands.is_empty() {
+        log.push("[AutoCAD] 未找到 acad.exe / accoreconsole.exe（可设置环境变量 GCSP_ACAD_PATH 指向 acad.exe 或其所在目录）".into());
+    }
+    let scr_path = temp_dir.join("export_dxf.scr");
+    let scr_content = format!("._SAVEAS\nDXF\n16\n\"{}\"\n._QUIT\n_Y\n", out_dxf.display());
+    match std::fs::write(&scr_path, &scr_content) {
+        Ok(()) => {
+            for console_exe in &core_cands {
+                match Command::new(console_exe).args(["/i", &dwg_path.to_string_lossy(), "/s", &scr_path.to_string_lossy(), "/l", "zh-CN"]).output() {
+                    Ok(out) => {
+                        log.push(format!("[accoreconsole] {} -> {}", console_exe.display(), brief_output(&out)));
+                        if out_dxf.exists() { return Ok((out_dxf, format!("通过 AutoCAD Core Console 转换 DWG 成功（{}）", console_exe.display()))); }
+                    }
+                    Err(e) => log.push(format!("[accoreconsole] 启动 {} 失败: {e}", console_exe.display())),
+                }
+            }
+            // 3) acad.exe 批处理脚本模式
+            for acad_exe in &acad_cands {
+                match Command::new(acad_exe).args([&dwg_path.to_string_lossy().to_string(), "/b", &scr_path.to_string_lossy().to_string()]).output() {
+                    Ok(out) => {
+                        log.push(format!("[acad /b] {} -> {}", acad_exe.display(), brief_output(&out)));
+                        if out_dxf.exists() { return Ok((out_dxf, format!("通过 AutoCAD 批处理转换 DWG 成功（{}）", acad_exe.display()))); }
+                    }
+                    Err(e) => log.push(format!("[acad /b] 启动 {} 失败: {e}", acad_exe.display())),
+                }
+            }
+        }
+        Err(e) => log.push(format!("[AutoCAD] 写脚本文件 {} 失败: {e}", scr_path.display())),
+    }
+
+    // 4) 本机 AutoCAD COM（PowerShell）
     let dwg_esc = dwg_path.to_string_lossy().replace('\'', "''");
     let dxf_esc = out_dxf.to_string_lossy().replace('\'', "''");
     let ps_script = format!(
@@ -154,23 +399,22 @@ $doc.SaveAs('{dxf_esc}', 61)
 $doc.Close($false)
 "#
     );
-    if let Ok(out) = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]).output() {
-        if out.status.success() && out_dxf.exists() {
-            return Ok((out_dxf, "通过本机 AutoCAD COM 转换 DWG 成功".into()));
+    match Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]).output() {
+        Ok(out) => {
+            log.push(format!("[AutoCAD COM] powershell -> {}", brief_output(&out)));
+            if out.status.success() && out_dxf.exists() {
+                return Ok((out_dxf, "通过本机 AutoCAD COM 转换 DWG 成功".into()));
+            }
         }
+        Err(e) => log.push(format!("[AutoCAD COM] 启动 powershell 失败: {e}")),
     }
 
-    if let Some(console_exe) = find_accoreconsole() {
-        let scr_path = temp_dir.join("export_dxf.scr");
-        let scr_content = format!("._SAVEAS\nDXF\n16\n\"{}\"\n._QUIT\n_Y\n", out_dxf.display());
-        if std::fs::write(&scr_path, scr_content).is_ok() {
-            let _ = Command::new(&console_exe).args(["/i", &dwg_path.to_string_lossy(), "/s", &scr_path.to_string_lossy(), "/l", "zh-CN"]).output();
-            if out_dxf.exists() { return Ok((out_dxf, "通过 AutoCAD Core Console 转换 DWG 成功".into())); }
-        }
-    }
-
-    Err("未能自动转换此 .dwg：请在天正/AutoCAD中打开该图纸，输入 LCZH 导出 T3/DXF(.dxf) 后再导入本软件！".into())
+    Err(format!(
+        "未能自动转换此 .dwg。尝试日志：\n{}\n处理办法：① 在天正/AutoCAD 中打开该图纸，输入 LCZH 导出 T3/DXF(.dxf) 后再导入；② 或设置环境变量 GCSP_ACAD_PATH 指向 acad.exe（或其目录）、GCSP_ODA_PATH 指向 ODAFileConverter.exe 后重试。",
+        log.join("\n")
+    ))
 }
+
 
 pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -439,4 +683,26 @@ pub fn render_cad_preview_png(
     }
     pixmap.save_png(out_png).map_err(|e| format!("保存图纸预览图失败: {e}"))?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_paths_from_registry_text() {
+        let text = "    AcadLocation    REG_SZ    D:\\Program Files\\Autodesk\\AutoCAD 2024\\acad.exe\r\n    中文路径 REG_SZ E:\\天正\\Tangent\\accoreconsole.exe\r\n";
+        let found = extract_exe_paths(text, &["acad.exe", "accoreconsole.exe"]);
+        assert!(found.iter().any(|p| p.to_string_lossy().contains("AutoCAD 2024")), "{found:?}");
+        assert!(found.iter().any(|p| p.to_string_lossy().contains("accoreconsole")), "{found:?}");
+    }
+
+    #[test]
+    fn dwg_convert_failure_returns_log() {
+        // Linux 上没有 AutoCAD/ODA，应返回带尝试日志的错误而非吞错
+        let fake = std::env::temp_dir().join("gcsp_fake_test.dwg");
+        std::fs::write(&fake, b"not a dwg").unwrap();
+        let err = convert_dwg_to_temp_dxf(&fake).expect_err("should fail without converters");
+        assert!(err.contains("尝试日志"), "{err}");
+        assert!(err.contains("GCSP_ACAD_PATH"), "{err}");
+    }
 }

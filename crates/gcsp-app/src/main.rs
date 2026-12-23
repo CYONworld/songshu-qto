@@ -21,6 +21,10 @@ fn fmt_qty(v: f64, d: u8) -> String { format!("{v:.*}", d as usize) }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkspaceTab { Cad, TreeTable }
 
+/// v1.2.0: 未保存拦截——新建/打开前若 is_dirty，先挂起动作等用户二次确认
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingUnsavedAction { CreateProject, OpenProject }
+
 #[derive(Clone)]
 enum AppMsg {
     InitTray,
@@ -31,6 +35,9 @@ enum AppMsg {
     ToggleWizardPanel,
     ToggleDetailPane,
     ToggleTreeShowItems,
+    ToggleConstants,
+    ConfirmDiscardPending,
+    CancelDiscardPending,
     SwitchTab(WorkspaceTab),
     SetDecimals(u8, u8),
     ResetPanelSizes,
@@ -121,7 +128,7 @@ fn dynamic_table_cols(cw: &[f64; 6]) -> [GridLength; 7] {
         GridLength::Pixel(cw[0].clamp(56.0, 140.0)),
         GridLength::Pixel(cw[1].clamp(110.0, 360.0)),
         GridLength::Pixel(cw[2].clamp(180.0, 680.0)),
-        GridLength::Pixel(cw[3].clamp(64.0, 110.0)),
+        GridLength::Pixel(cw[3].clamp(86.0, 140.0)), // v1.2.0: 单位列最小 86px，m³+下拉箭头不裁切
         GridLength::Pixel(cw[4].clamp(78.0, 180.0)),
         GridLength::Pixel(cw[5].clamp(64.0, 140.0)),
         GridLength::Star(1.0),
@@ -187,6 +194,10 @@ fn btn_txt(label: &str, color: Color) -> TextBlock {
     TextBlock::new().text(label).foreground(Brush::Solid(color)).font_size(12.5)
 }
 
+fn btn_txt_small(label: &str, color: Color) -> TextBlock {
+    TextBlock::new().text(label).foreground(Brush::Solid(color)).font_size(11.5)
+}
+
 fn lined_cell(col: i32, text: &str, fg: Color, align: HorizontalAlignment, line: Color, right_line: bool) -> Grid {
     let tb = TextBlock::new()
         .text(text).foreground(Brush::Solid(fg)).font_size(12.5)
@@ -244,6 +255,8 @@ struct GcspApp {
     focus_group_idx: Option<usize>,
     focus_only: bool,
     current_file: Option<PathBuf>,
+    pending_unsaved: Option<PendingUnsavedAction>,
+    last_autosave_hash: u64,
     draft: DraftRow,
     status_text: String,
 
@@ -264,6 +277,32 @@ struct GcspApp {
 }
 
 impl GcspApp {
+    /// v1.2.0: 自动保存草稿路径（temp/squirrel_qty/autosave_draft.gcsp）
+    fn autosave_draft_path() -> PathBuf {
+        std::env::temp_dir().join("squirrel_qty").join("autosave_draft.gcsp")
+    }
+
+    /// v1.2.0: 修改后把工程写到草稿文件（内容没变则跳过，避免拖拽轮询反复写盘）
+    fn write_autosave_draft(&mut self) {
+        if !self.is_dirty { return; }
+        self.persist_active_cad_into_doc();
+        let Ok(json) = serde_json::to_string(&self.doc) else { return };
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        json.hash(&mut hasher);
+        let h = hasher.finish();
+        if h == self.last_autosave_hash { return; }
+        let path = Self::autosave_draft_path();
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+        if std::fs::write(&path, &json).is_ok() { self.last_autosave_hash = h; }
+    }
+
+    fn clear_autosave_draft(&mut self) {
+        self.last_autosave_hash = 0;
+        let _ = std::fs::remove_file(Self::autosave_draft_path());
+    }
+
     fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool) {
         let sleep_ms = if fast { 16 } else { 45 };
         context.spawn_background(move |_| { std::thread::sleep(Duration::from_millis(sleep_ms)); AppMsg::DragPollTick(tray::sample_edge_drag()) });
@@ -444,8 +483,8 @@ impl Component for GcspApp {
             active_drag_edge: 0, tab: WorkspaceTab::TreeTable,
             doc: ProjectDoc::default(), undo_stack: Vec::new(), redo_stack: Vec::new(), is_dirty: false,
             cached_evals: Vec::new(), cached_summary: String::new(), selected_row_idx: Some(2),
-            focus_group_idx: None, focus_only: false, current_file: None, draft: DraftRow::default(),
-            status_text: "v1.1.0 · 图纸与量测记录随 .gcsp 完整保存，支持双向定位高亮与撤销重做".into(),
+            focus_group_idx: None, focus_only: false, current_file: None, pending_unsaved: None, last_autosave_hash: 0, draft: DraftRow::default(),
+            status_text: format!("v{} · 图纸与量测随 .gcsp 保存 · 自动保存草稿已启用", env!("CARGO_PKG_VERSION")),
             wizard_spec: Specialty::Civil, wizard_kind: WizardKind::PitEarthwork,
             wizard_vals: Default::default(), wizard_preview: String::new(),
             active_drawing_idx: None, cad_doc: None, cad_mm_to_m: true, cad_highlight_layer: None,
@@ -456,6 +495,8 @@ impl Component for GcspApp {
     }
 
     fn update(&mut self, message: AppMsg, context: &ComponentContext<Self>) {
+        // v1.2.0: 拖拽轮询/初始化不触发自动保存序列化，避免高频写盘检查
+        let skip_autosave = matches!(message, AppMsg::DragPollTick(_) | AppMsg::InitTray);
         match message {
             AppMsg::InitTray => { tray::install_tray_hook_on_ui(); tray::sync_layout_snapshot(&self.settings, self.show_settings); }
             AppMsg::DragPollTick(tick) => {
@@ -475,9 +516,22 @@ impl Component for GcspApp {
             AppMsg::ToggleWizardPanel => { self.settings.show_wizard = !self.settings.show_wizard; tray::save_settings(&self.settings); tray::sync_layout_snapshot(&self.settings, self.show_settings || self.show_new_proj_bar); }
             AppMsg::ToggleDetailPane => { self.settings.show_detail_pane = !self.settings.show_detail_pane; tray::save_settings(&self.settings); tray::sync_layout_snapshot(&self.settings, self.show_settings || self.show_new_proj_bar); }
             AppMsg::ToggleTreeShowItems => { self.tree_show_items = !self.tree_show_items; }
+            AppMsg::ToggleConstants => { self.settings.show_constants = !self.settings.show_constants; tray::save_settings(&self.settings); }
+            AppMsg::CancelDiscardPending => {
+                self.pending_unsaved = None;
+                self.status_text = "已取消，未保存内容保留（草稿已自动保存）".into();
+            }
+            AppMsg::ConfirmDiscardPending => {
+                // 保留 pending 标记重入目标动作，目标 arm 见 pending==自身即放行并清掉
+                match self.pending_unsaved {
+                    Some(PendingUnsavedAction::CreateProject) => self.update(AppMsg::ConfirmCreateProject, context),
+                    Some(PendingUnsavedAction::OpenProject) => self.update(AppMsg::PickOpenProject, context),
+                    None => {}
+                }
+            }
             AppMsg::ResetPanelSizes => { self.settings = AppSettings { minimize_to_tray: self.settings.minimize_to_tray, is_dark: self.settings.is_dark, show_wizard: self.settings.show_wizard, ..Default::default() }; tray::save_settings(&self.settings); tray::sync_layout_snapshot(&self.settings, self.show_settings); }
             AppMsg::SetRowHeight(h) => { self.settings.row_height = h.clamp(30.0, 56.0); tray::save_settings(&self.settings); }
-            AppMsg::SetColWidth(idx, w) => { if idx < 6 { self.settings.col_widths[idx] = w.clamp(56.0, 680.0); tray::save_settings(&self.settings); } }
+            AppMsg::SetColWidth(idx, w) => { if idx < 6 { let min_w = if idx == 3 { 86.0 } else { 56.0 }; self.settings.col_widths[idx] = w.clamp(min_w, 680.0); tray::save_settings(&self.settings); } }
             AppMsg::SwitchTab(t) => {
                 self.tab = t;
                 // 切到图纸算量时自动收起右侧公式模板，把最大画布空间留给图纸！
@@ -511,6 +565,13 @@ impl Component for GcspApp {
             AppMsg::ToggleNewDiv(i) => { if i < 9 { self.new_proj_divs[i] = !self.new_proj_divs[i]; } }
             AppMsg::ApplyNewPreset(flags) => { self.new_proj_divs = flags; }
             AppMsg::ConfirmCreateProject => {
+                // v1.2.0: 未保存拦截——先提示确认，二次确认（ConfirmDiscardPending 置空 pending 后重入）才真正新建
+                if self.is_dirty && self.pending_unsaved != Some(PendingUnsavedAction::CreateProject) {
+                    self.pending_unsaved = Some(PendingUnsavedAction::CreateProject);
+                    self.write_autosave_draft();
+                    self.status_text = format!("⚠ 当前工程有未保存修改！草稿已自动保存到 {}。请在顶部确认条选择「放弃未保存并继续」或「取消」，或先点保存。", Self::autosave_draft_path().display());
+                } else {
+                self.pending_unsaved = None;
                 self.push_undo();
                 let div_cnt = self.new_proj_divs.iter().filter(|&&b| b).count();
                 self.doc = build_custom_project(self.new_proj_name.clone(), self.new_proj_divs, self.doc.expr_decimals, self.doc.total_decimals);
@@ -522,9 +583,17 @@ impl Component for GcspApp {
                 if let Some(i) = self.selected_row_idx { self.load_row_into_draft(i); }
                 self.tab = WorkspaceTab::TreeTable;
                 self.status_text = format!("已创建【{}】（含 {div_cnt} 个所选分部）", self.doc.project_name);
+                }
             }
             AppMsg::EditProjectName(s) => { self.doc.project_name = s; self.is_dirty = true; }
             AppMsg::PickOpenProject => {
+                // v1.2.0: 未保存拦截（同新建）
+                if self.is_dirty && self.pending_unsaved != Some(PendingUnsavedAction::OpenProject) {
+                    self.pending_unsaved = Some(PendingUnsavedAction::OpenProject);
+                    self.write_autosave_draft();
+                    self.status_text = format!("⚠ 当前工程有未保存修改！草稿已自动保存到 {}。请在顶部确认条选择「放弃未保存并继续」或「取消」，或先点保存。", Self::autosave_draft_path().display());
+                } else {
+                self.pending_unsaved = None;
                 context.spawn_background(|_| {
                     let picked = rfd::FileDialog::new().set_title("打开松鼠算量工程文件").add_filter("松鼠算量文件", &["gcsp", "json"]).pick_file();
                     match picked {
@@ -535,9 +604,10 @@ impl Component for GcspApp {
                         None => AppMsg::ProjectOpened(Err("已取消打开".into())),
                     }
                 });
+                }
             }
             AppMsg::ProjectOpened(Ok((path, doc))) => {
-                self.doc = doc; self.undo_stack.clear(); self.redo_stack.clear(); self.is_dirty = false;
+                self.doc = doc; self.undo_stack.clear(); self.redo_stack.clear(); self.is_dirty = false; self.clear_autosave_draft();
                 self.focus_group_idx = None; self.focus_only = false;
                 self.selected_row_idx = if self.doc.rows.is_empty() { None } else { Some(0) };
                 self.recalc_cache();
@@ -556,7 +626,7 @@ impl Component for GcspApp {
                 if let Some(path) = self.current_file.clone() {
                     if let Ok(json) = serde_json::to_string_pretty(&self.doc) {
                         match std::fs::write(&path, json) {
-                            Ok(_) => { self.is_dirty = false; self.status_text = format!("已保存（含图纸与来源链）: {}", path.display()); }
+                            Ok(_) => { self.is_dirty = false; self.clear_autosave_draft(); self.status_text = format!("已保存（含图纸与来源链）: {}", path.display()); }
                             Err(e) => self.status_text = format!("保存失败: {e}"),
                         }
                     }
@@ -574,7 +644,7 @@ impl Component for GcspApp {
                     }
                 });
             }
-            AppMsg::ProjectSaved(Ok(path)) => { self.current_file = Some(path.clone()); self.is_dirty = false; self.status_text = format!("已保存（含图纸与来源链）: {}", path.display()); }
+            AppMsg::ProjectSaved(Ok(path)) => { self.current_file = Some(path.clone()); self.is_dirty = false; self.clear_autosave_draft(); self.status_text = format!("已保存（含图纸与来源链）: {}", path.display()); }
             AppMsg::ProjectSaved(Err(e)) => self.status_text = e,
             AppMsg::PickExportXlsx => {
                 let doc_clone = self.doc.clone();
@@ -801,6 +871,8 @@ impl Component for GcspApp {
                 }
             }
         }
+        // v1.2.0: 每次消息处理后，若工程已修改则自动保存草稿（内容哈希去重）
+        if !skip_autosave { self.write_autosave_draft(); }
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
@@ -839,7 +911,17 @@ impl Component for GcspApp {
             )),
         ).grid_row(0);
 
-        let sub_bar: Grid = if self.show_new_proj_bar {
+        let sub_bar: Grid = if self.pending_unsaved.is_some() {
+            // v1.2.0: 未保存拦截确认条
+            round_card(
+                pal.grp1_bg, pal.warn, Thickness::new(12.0, 8.0, 12.0, 8.0), 8.0,
+                Grid::new().columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]).column_spacing(8.0).children((
+                    TextBlock::new().text("⚠ 当前工程有未保存修改，草稿已自动保存。继续将放弃未保存内容（可从草稿文件恢复），确定吗？").text_wrapping(TextWrapping::Wrap).foreground(Brush::Solid(pal.warn)).font_size(12.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
+                    Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 5.0, 10.0, 5.0)).content(btn_txt("放弃未保存并继续", pal.text_acc)).on_click(context.message(AppMsg::ConfirmDiscardPending)).grid_column(1),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(10.0, 5.0, 10.0, 5.0)).content(btn_txt("取消", pal.text_pri)).on_click(context.message(AppMsg::CancelDiscardPending)).grid_column(2),
+                )),
+            )
+        } else if self.show_new_proj_bar {
             let sel_cnt = self.new_proj_divs.iter().filter(|&&b| b).count();
             let div_btns: Vec<View> = DIVISION_OPTIONS.iter().enumerate().map(|(i, (label, _))| {
                 let checked = self.new_proj_divs[i];
@@ -954,8 +1036,10 @@ impl Component for GcspApp {
             ).into()
         }).collect();
 
-        let top_tree_ratio = self.settings.left_tree_pct.clamp(22.0, 82.0);
-        let bot_const_ratio = (100.0 - top_tree_ratio).max(18.0);
+        let (top_tree_ratio, bot_const_ratio) = if self.settings.show_constants {
+            let t = self.settings.left_tree_pct.clamp(22.0, 82.0);
+            (t, (100.0 - t).max(18.0))
+        } else { (96.0, 4.0) }; // v1.2.0: 常量区折叠后把空间让给目录树
         let sidebar = Grid::new()
             .rows([GridLength::Star(top_tree_ratio), GridLength::Pixel(8.0), GridLength::Star(bot_const_ratio)])
             .grid_column(0)
@@ -970,8 +1054,15 @@ impl Component for GcspApp {
                 ))).grid_row(0),
                 Border::new().background(Brush::Solid(handle_col(3))).height(3.0).corner_radius(CornerRadius::uniform(2.0)).margin(Thickness::new(36.0, 2.0, 36.0, 2.0)).grid_row(1),
                 round_stretch(pal.sidebar_bg, pal.border, Thickness::uniform(8.0), 8.0, Grid::new().rows([GridLength::Auto, GridLength::Star(1.0)]).row_spacing(4.0).children((
-                    TextBlock::new().text("常用常量代码（点击插入）").foreground(fg_mut.clone()).font_size(11.5).grid_row(0),
-                    ScrollViewer::new().grid_row(1).content(StackPanel::new().spacing(0.0).children(const_views)),
+                    Grid::new().columns([GridLength::Star(1.0), GridLength::Auto]).grid_row(0).children((
+                        TextBlock::new().text("常用常量代码（点击插入）").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
+                        Button::new().padding(Thickness::new(6.0, 2.0, 6.0, 2.0)).background(Brush::Solid(pal.btn_bg)).content(btn_txt_small(if self.settings.show_constants { "折叠 ▲" } else { "展开 ▼" }, pal.text_acc)).on_click(context.message(AppMsg::ToggleConstants)).grid_column(1),
+                    )),
+                    if self.settings.show_constants {
+                        ScrollViewer::new().grid_row(1).content(StackPanel::new().spacing(0.0).children(const_views)).into()
+                    } else {
+                        TextBlock::new().text("已折叠").foreground(fg_mut.clone()).font_size(11.0).grid_row(1).into()
+                    },
                 ))).grid_row(2),
             ));
 
@@ -1223,21 +1314,34 @@ impl Component for GcspApp {
 
         // 4. 右侧：参数化公式模板库
         let wizard_panel: View = if self.settings.show_wizard {
-            let spec_tabs = Grid::new().columns([GridLength::Star(1.0), GridLength::Star(1.0), GridLength::Star(1.0), GridLength::Star(1.0)]).column_spacing(4.0).children((
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_spec == Specialty::Civil { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("土建", if self.wizard_spec == Specialty::Civil { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizardSpec(Specialty::Civil))).grid_column(0),
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_spec == Specialty::Mep { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("水电", if self.wizard_spec == Specialty::Mep { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizardSpec(Specialty::Mep))).grid_column(1),
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_spec == Specialty::Decoration { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("装修", if self.wizard_spec == Specialty::Decoration { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizardSpec(Specialty::Decoration))).grid_column(2),
-                Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_spec == Specialty::Rebar { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("钢筋", if self.wizard_spec == Specialty::Rebar { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizardSpec(Specialty::Rebar))).grid_column(3),
-            ));
+            // v1.2.0: 专业按钮改 2x2 + 小内边距/小字号，避免窄栏文字重叠裁切
+            let spec_btn = |spec: Specialty, label: &str, col: i32, row: i32| {
+                Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
+                    .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
+                    .background(Brush::Solid(if self.wizard_spec == spec { pal.btn_active_bg } else { pal.btn_bg }))
+                    .content(btn_txt_small(label, if self.wizard_spec == spec { pal.text_acc } else { pal.text_pri }))
+                    .on_click(context.message(AppMsg::SelectWizardSpec(spec)))
+                    .grid_column(col).grid_row(row)
+            };
+            let spec_tabs = Grid::new()
+                .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
+                .rows([GridLength::Auto, GridLength::Auto])
+                .column_spacing(4.0).row_spacing(4.0)
+                .children((
+                    spec_btn(Specialty::Civil, "土建", 0, 0),
+                    spec_btn(Specialty::Mep, "水电", 1, 0),
+                    spec_btn(Specialty::Decoration, "装修", 0, 1),
+                    spec_btn(Specialty::Rebar, "钢筋", 1, 1),
+                ));
             let kinds_btns: Vec<View> = WizardKind::for_specialty(self.wizard_spec).into_iter().map(|k| {
                 Button::new().horizontal_alignment(HorizontalAlignment::Stretch).background(Brush::Solid(if self.wizard_kind == k { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(k.title(), if self.wizard_kind == k { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectWizard(k))).into()
             }).collect();
             let fields = self.wizard_kind.fields();
-            let usage_tip = round_card(pal.surface_bg, pal.border, Thickness::new(8.0, 6.0, 8.0, 6.0), 6.0, TextBlock::new().text("使用说明：\n1. 选上方专业与构件公式模板；\n2. 填入尺寸后上方实时预览结果；\n3. 先在主表选中目标分部行；\n4. 点击下方按钮生成带[注释]算式入表。").foreground(fg_mut.clone()).font_size(11.0));
+            let usage_tip = round_card(pal.surface_bg, pal.border, Thickness::new(8.0, 6.0, 8.0, 6.0), 6.0, TextBlock::new().text("使用说明：\n1. 选上方专业与构件公式模板；\n2. 填入尺寸后上方实时预览结果；\n3. 先在主表选中目标分部行；\n4. 点击下方按钮生成带[注释]算式入表。").foreground(fg_mut.clone()).text_wrapping(TextWrapping::Wrap).font_size(11.0));
             round_stretch(
                 pal.sidebar_bg, pal.border, Thickness::uniform(10.0), 8.0,
                 Grid::new().rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]).row_spacing(6.0).children((
-                    StackPanel::new().spacing(5.0).grid_row(0).children((TextBlock::new().text("参数化公式模板").foreground(fg_pri.clone()).font_size(12.5), spec_tabs, StackPanel::new().spacing(3.0).children(kinds_btns), TextBlock::new().text(self.wizard_kind.desc()).foreground(fg_mut.clone()).font_size(11.0))),
+                    StackPanel::new().spacing(5.0).grid_row(0).children((TextBlock::new().text("参数化公式模板").foreground(fg_pri.clone()).font_size(12.5), spec_tabs, StackPanel::new().spacing(3.0).children(kinds_btns), TextBlock::new().text(self.wizard_kind.desc()).text_wrapping(TextWrapping::Wrap).foreground(fg_mut.clone()).font_size(11.0))),
                     StackPanel::new().spacing(4.0).grid_row(1).children((
                         TextBlock::new().text(fields[0].0).foreground(fg_mut.clone()).font_size(11.5), TextBox::new().text(self.wizard_vals[0].as_str()).on_text_changed(context.callback(msg_wiz0)),
                         TextBlock::new().text(fields[1].0).foreground(fg_mut.clone()).font_size(11.5), TextBox::new().text(self.wizard_vals[1].as_str()).on_text_changed(context.callback(msg_wiz1)),

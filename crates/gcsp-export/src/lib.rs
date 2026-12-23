@@ -18,17 +18,19 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     let left_fmt = Format::new().set_border(FormatBorder::Thin).set_align(FormatAlign::Left);
     let center_fmt = Format::new().set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
     let qty_fmt = Format::new().set_bold().set_font_color(Color::RGB(0x1D4ED8)).set_border(FormatBorder::Thin).set_num_format("0.000").set_align(FormatAlign::Right);
+    let warn_fmt = Format::new().set_bold().set_font_color(Color::RGB(0xB45309)).set_background_color(Color::RGB(0xFEF3C7)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+    let source_fmt = Format::new().set_font_color(Color::RGB(0x1E40AF)).set_border(FormatBorder::Thin).set_align(FormatAlign::Left).set_text_wrap();
 
     let mut ws_detail = Worksheet::new();
     ws_detail.set_name("树状工程量计算书").map_err(|e| e.to_string())?;
     let mut ws_summary = Worksheet::new();
     ws_summary.set_name("工程量分类汇总表").map_err(|e| e.to_string())?;
 
-    ws_detail.merge_range(0, 0, 0, 6, &format!("{} - 工程量计算书", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
+    ws_detail.merge_range(0, 0, 0, 8, &format!("{} - 工程量计算书", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
     ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
 
-    let headers = ["编号", "项目名称", "计算公式（含注释）", "单位", "工程量(公式)", "引用代码", "备注"];
-    let widths = [11.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0];
+    let headers = ["编号", "项目名称", "计算公式（含注释）", "单位", "工程量(公式)", "引用代码", "备注", "来源追溯", "人工覆盖"];
+    let widths = [11.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 13.0];
     for (col, (h, w)) in headers.iter().zip(widths.iter()).enumerate() {
         ws_detail.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
@@ -39,6 +41,10 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     let mut var_cell_map: HashMap<String, String> = HashMap::new();
     for (k, v, _) in builtin_constants() {
         var_cell_map.insert(k.to_string(), format!("{v}"));
+    }
+    // v1.2.0: 注入图纸量测变量（如 D01_M001），使 Excel 公式可直接引用图纸来源量
+    for m in &doc.measurements {
+        var_cell_map.insert(m.id.clone(), format!("{}", m.raw_value));
     }
 
     let mut excel_row: u32 = 2;
@@ -66,6 +72,8 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
             }
             ws_detail.write_with_format(excel_row, 5, "", gfmt).map_err(|e| e.to_string())?;
             ws_detail.write_with_format(excel_row, 6, row.note.as_str(), gfmt).map_err(|e| e.to_string())?;
+            ws_detail.write_with_format(excel_row, 7, "", gfmt).map_err(|e| e.to_string())?;
+            ws_detail.write_with_format(excel_row, 8, "", gfmt).map_err(|e| e.to_string())?;
             ws_detail.set_row_height(excel_row, 22).map_err(|e| e.to_string())?;
             excel_row += 1;
             continue;
@@ -96,6 +104,19 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
         ws_detail.write_with_format(excel_row, 4, f_qty, &qty_fmt).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(excel_row, 5, row.var_name.as_str(), &center_fmt).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(excel_row, 6, row.note.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        // v1.2.0: 来源追溯列（优先可读标签，其次量测 ID 对应标签）+ 人工覆盖列
+        let source_text = row.source_label.clone()
+            .or_else(|| row.source_measurement_id.as_ref().and_then(|mid| {
+                doc.measurements.iter().find(|m| &m.id == mid).map(|m| format!("{} ({mid})", m.label))
+            }))
+            .or_else(|| row.source_measurement_id.clone())
+            .unwrap_or_default();
+        ws_detail.write_with_format(excel_row, 7, source_text.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        if row.manual_override {
+            ws_detail.write_with_format(excel_row, 8, "⚠ 人工覆盖", &warn_fmt).map_err(|e| e.to_string())?;
+        } else {
+            ws_detail.write_with_format(excel_row, 8, "", &center_fmt).map_err(|e| e.to_string())?;
+        }
 
         var_cell_map.insert(ev.seq_label.clone(), e_cell.clone());
         let vn = row.var_name.trim();
@@ -122,4 +143,29 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     workbook.push_worksheet(ws_summary);
     workbook.save(path).map_err(|e| format!("保存 Excel 失败: {e}"))?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gcsp_core::{CalcRow, MeasureKind, MeasurementRecord, Specialty};
+
+    #[test]
+    fn export_with_source_and_measurement_var() {
+        let meas = MeasurementRecord {
+            id: "D01_M001".into(), drawing_id: "D01".into(), layer: "ROOM".into(),
+            kind: MeasureKind::Area, raw_value: 22.68, unit: "m²".into(),
+            label: "D01 / ROOM / 闭合#1 / 面积".into(),
+        };
+        let mut row = CalcRow::item_from_measurement(1, Specialty::Decoration, "房间地面", "D01_M001[面积]", "m²", "图纸关联", &meas);
+        row.manual_override = true;
+        let doc = ProjectDoc {
+            schema_version: 2, project_name: "测试工程".into(), expr_decimals: 4, total_decimals: 3,
+            rows: vec![CalcRow::group(0, Specialty::Decoration, "装修"), row],
+            drawings: Vec::new(), measurements: vec![meas],
+        };
+        let path = std::env::temp_dir().join("gcsp_export_test_v120.xlsx");
+        export_to_xlsx(&doc, &path).expect("export should succeed");
+        let bytes = std::fs::read(&path).expect("xlsx exists");
+        assert!(bytes.len() > 1000);
+    }
 }

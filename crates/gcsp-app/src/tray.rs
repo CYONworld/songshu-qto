@@ -46,7 +46,7 @@ fn def_pct() -> f64 { 58.0 }
 fn def_det() -> f64 { 128.0 }
 fn def_true() -> bool { true }
 fn def_row_h() -> f64 { 34.0 }
-fn def_cols() -> [f64; 6] { [78.0, 188.0, 320.0, 62.0, 104.0, 82.0] }
+fn def_cols() -> [f64; 6] { [78.0, 188.0, 320.0, 86.0, 104.0, 82.0] } // v1.2.0: 单位列默认 86px，避免 m³ 下拉框被裁切
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -67,6 +67,8 @@ pub struct AppSettings {
     pub row_height: f64,
     #[serde(default = "def_cols")]
     pub col_widths: [f64; 6], // 编号/名称/公式/单位/工程量/引用代码 (备注列自适应)
+    #[serde(default = "def_true")]
+    pub show_constants: bool, // v1.2.0: 左下角常用常量区可折叠
 }
 
 impl Default for AppSettings {
@@ -75,7 +77,7 @@ impl Default for AppSettings {
             minimize_to_tray: true, is_dark: false, show_wizard: true,
             left_width: def_left(), right_width: def_right(), left_tree_pct: def_pct(),
             detail_height: def_det(), show_detail_pane: true, row_height: def_row_h(),
-            col_widths: def_cols(),
+            col_widths: def_cols(), show_constants: true,
         }
     }
 }
@@ -91,6 +93,7 @@ pub fn load_settings() -> AppSettings {
     cfg.left_tree_pct = cfg.left_tree_pct.clamp(22.0, 82.0);
     cfg.detail_height = cfg.detail_height.clamp(86.0, 380.0);
     cfg.row_height = cfg.row_height.clamp(28.0, 56.0);
+    cfg.col_widths[3] = cfg.col_widths[3].clamp(86.0, 140.0); // v1.2.0: 旧设置单位列过窄时自动抬到 86px
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
     sync_layout_snapshot(&cfg, false);
     cfg
