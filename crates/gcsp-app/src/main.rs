@@ -293,14 +293,13 @@ impl GcspApp {
     }
 
     fn persist_active_cad_into_doc(&mut self) {
-        右上角 Commit changes... 提交
+        if let (Some(idx), Some(cad)) = (self.active_drawing_idx, &self.cad_doc) {
             if let Some(slot) = self.doc.drawings.get_mut(idx) {
                 slot.unit_mm_to_m = self.cad_mm_to_m;
                 if let Ok(json) = cad.to_json() { slot.payload_json = json; }
             }
         }
     }
-
     fn restore_drawing_at(&mut self, idx: usize) {
         if let Some(saved) = self.doc.drawings.get(idx).cloned() {
             match CadDocument::from_json(&saved.payload_json) {
