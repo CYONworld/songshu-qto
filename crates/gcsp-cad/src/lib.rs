@@ -1205,6 +1205,40 @@ fn draw_number_badge(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, number: u
     }
 }
 
+/// 按构件类别汇总量测（生成构件计算式用）：只统计可计量图层，
+/// 轴线/标注不参与。scale 为图纸单位->米换算（mm 图纸 0.001）。
+#[derive(Debug, Clone, Default)]
+pub struct CategorySummary {
+    pub category: ComponentCategory,
+    pub layers: Vec<String>,
+    pub total_length_m: f64,
+    pub closed_area_m2: f64,
+    pub closed_perimeter_m: f64,
+    pub region_count: usize,
+    pub block_count: usize,
+}
+impl Default for ComponentCategory {
+    fn default() -> Self { Self::Other }
+}
+pub fn category_summaries(doc: &CadDocument, scale: f64) -> Vec<CategorySummary> {
+    let mut map: BTreeMap<ComponentCategory, CategorySummary> = BTreeMap::new();
+    for (lname, stat) in &doc.layers {
+        if stat.semantic != LayerSemantic::Quantifiable { continue; }
+        let cat = classify_layer_category(lname);
+        if matches!(cat, ComponentCategory::Axis | ComponentCategory::Annotation) { continue; }
+        let e = map.entry(cat).or_insert_with(|| CategorySummary { category: cat, ..Default::default() });
+        e.layers.push(lname.clone());
+        e.total_length_m += stat.total_length_raw * scale;
+        e.region_count += stat.closed_regions.len();
+        e.block_count += stat.block_counts.values().sum::<usize>();
+        for r in &stat.closed_regions {
+            e.closed_area_m2 += r.area_raw * scale * scale;
+            e.closed_perimeter_m += r.perimeter_raw * scale;
+        }
+    }
+    map.into_values().filter(|c| c.total_length_m > 1e-6 || c.closed_area_m2 > 1e-6 || c.region_count > 0 || c.block_count > 0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1345,5 +1379,20 @@ mod tests {
         assert!(!cad.primitives.is_empty(), "primitives empty");
         let _ = std::fs::remove_file(&dwg);
         let _ = std::fs::remove_file(&dxf);
+    }
+
+    #[test]
+    fn category_summaries_demo() {
+        let doc = build_demo_drawing();
+        let sums = category_summaries(&doc, 0.001);
+        let wall = sums.iter().find(|c| c.category == ComponentCategory::Wall).unwrap();
+        assert!((wall.total_length_m - 30.6).abs() < 1e-6);
+        let col = sums.iter().find(|c| c.category == ComponentCategory::Column).unwrap();
+        assert_eq!(col.region_count, 2);
+        assert!((col.closed_area_m2 - 0.392699).abs() < 1e-4, "{}", col.closed_area_m2);
+        let door = sums.iter().find(|c| c.category == ComponentCategory::DoorWindow).unwrap();
+        assert_eq!(door.block_count, 2);
+        // NOTE 标注层不参与
+        assert!(sums.iter().all(|c| c.category != ComponentCategory::Annotation));
     }
 }

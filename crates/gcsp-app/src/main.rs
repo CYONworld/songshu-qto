@@ -3,7 +3,7 @@
 mod tray;
 
 use gcsp_cad::{
-    build_demo_drawing, classify_layer_category, closed_region_refs, layer_bounds, load_cad_file,
+    build_demo_drawing, category_summaries, classify_layer_category, closed_region_refs, layer_bounds, load_cad_file,
     nearest_closed_region, pad_bounds, region_global_number, render_cad_preview_png_ex,
     screen_to_world, view_transform, CadDocument, CadRenderOptions, ComponentCategory,
     LayerSemantic,
@@ -124,6 +124,7 @@ enum AppMsg {
     ImportCadLayerLength(String),
     ImportCadClosedRegion(String, usize, bool),
     ImportCadBlockCount(String, String),
+    GenerateComponentRows,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg { AppMsg::EditProjectName(s.to_string()) }
@@ -312,6 +313,8 @@ struct GcspApp {
     /// 拖拽渲染节流：上次渲染时刻 + 是否有待补渲染
     cad_last_render: Option<Instant>,
     cad_render_pending: bool,
+    /// 画布内最近指针位置 (DIP, 时刻)：滚轮以光标为中心缩放用
+    cad_hover: Option<(f64, f64, Instant)>,
 }
 
 impl GcspApp {
@@ -355,7 +358,7 @@ impl GcspApp {
             loop {
                 std::thread::sleep(Duration::from_millis(if fast { 16 } else { 60 }));
                 let tick = tray::sample_edge_drag();
-                if tick.changed.is_some() || tick.active_mode != 0 {
+                if tick.changed.is_some() || tick.active_mode != 0 || tick.wheel.is_some() {
                     return AppMsg::DragPollTick(tick);
                 }
                 fast = false;
@@ -612,6 +615,177 @@ impl GcspApp {
         } else { self.cad_preview_path = Some(out_png); }
     }
 
+
+    /// 滚轮缩放：以光标（画布内最近指针位置，过期则画布中心）为中心，
+    /// 缩放前后光标下世界点不变（精准定位）。
+    fn cad_wheel_zoom(&mut self, delta: i32) {
+        if delta == 0 { return; }
+        let factor = 1.0015f64.powi(delta); // 每格120 -> 约1.20倍
+        let (sx, sy) = match self.cad_hover {
+            Some((x, y, t)) if t.elapsed() < Duration::from_secs(3) => (x, y),
+            _ => (self.cad_canvas_w * 0.5, self.cad_canvas_w * 0.625 * 0.5),
+        };
+        let px = sx / self.cad_canvas_w * 960.0;
+        let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
+        let Some(cad) = self.cad_doc.clone() else { return };
+        let opts = self.cad_render_options();
+        let (wx, wy) = screen_to_world(&cad, 960, 600, &opts, px, py);
+        self.cad_zoom = (self.cad_zoom * factor).clamp(0.25, 25.0);
+        // 反算 pan 使 (wx,wy) 仍落在光标像素处
+        let opts2 = self.cad_render_options();
+        let (scale, _) = view_transform(&cad, 960, 600, &opts2);
+        let base = opts2.focus_bounds.unwrap_or_else(|| cad.effective_view_bounds());
+        let span_x = (base.2 - base.0).max(1.0);
+        let span_y = (base.3 - base.1).max(1.0);
+        if scale > 0.0 {
+            let cx_needed = wx - (px - 480.0) / scale;
+            let cy_needed = wy + (py - 300.0) / scale;
+            self.cad_pan_x = (cx_needed - (base.0 + base.2) * 0.5) / span_x;
+            self.cad_pan_y = (cy_needed - (base.1 + base.3) * 0.5) / span_y;
+        }
+        self.rerender_cad_preview();
+        self.status_text = format!("滚轮缩放 {:.0}%（以光标为中心；拖拽平移，+/- 缩放，0 复位，F 主体）", self.cad_zoom * 100.0);
+    }
+
+    /// 按构件生成计算式：墙/柱/梁/门窗/其他分类汇总量测 -> 分组行，
+    /// 公式引用量测变量 + 可编辑参数占位（墙高/墙厚/柱高…注释说明）。
+    /// 重复生成先清除旧的自动生成行（备注标记），量测记录复用更新不堆叠。
+    fn generate_component_rows(&mut self) {
+        const MARK: &str = "[自动生成:构件汇总]";
+        let Some(cad) = self.cad_doc.clone() else {
+            self.status_text = "请先导入图纸，再按构件生成计算式".into(); return;
+        };
+        let scale = self.cad_scale_len();
+        let d_id = self.active_drawing_id();
+        let sums = category_summaries(&cad, scale);
+        if sums.is_empty() {
+            self.status_text = "未识别到可计量构件（墙/柱/梁/门窗图层为空或被忽略）".into(); return;
+        }
+        self.push_undo();
+        self.doc.rows.retain(|r| !r.note.contains(MARK));
+        // 复用或新建汇总量测：同标签更新数值，避免重复堆叠
+        let mut mk_meas = |doc: &mut ProjectDoc, layer: &str, kind: MeasureKind, val: f64, unit: &str, label: String| -> MeasurementRecord {
+            if let Some(m) = doc.measurements.iter_mut().find(|m| m.label == label) {
+                m.raw_value = val;
+                return m.clone();
+            }
+            let mut max_n = 0usize;
+            let prefix = format!("{d_id}_M");
+            for m in &doc.measurements {
+                if let Some(rest) = m.id.strip_prefix(&prefix) {
+                    if let Ok(n) = rest.parse::<usize>() { max_n = max_n.max(n); }
+                }
+            }
+            let meas = MeasurementRecord {
+                id: format!("{prefix}{:03}", max_n + 1), drawing_id: d_id.clone(),
+                layer: layer.to_string(), kind, raw_value: val, unit: unit.into(), label,
+            };
+            doc.measurements.push(meas.clone());
+            meas
+        };
+        let mut rows: Vec<CalcRow> = Vec::new();
+        let mut grp = CalcRow::group(0, Specialty::Civil, "图纸构件算量（自动生成）");
+        grp.note = format!("{MARK} 来源图纸 {d_id}；参数占位请按实际修改，改公式后标人工覆盖");
+        rows.push(grp);
+        let mut item_cnt = 0usize;
+        for sum in &sums {
+            let cat = sum.category;
+            let first_layer = sum.layers.first().cloned().unwrap_or_default();
+            let layer_list = sum.layers.join("/");
+            let mut g = CalcRow::group(1, Specialty::Civil, format!("{}工程（图层 {}）", cat.label(), layer_list));
+            g.note = MARK.into();
+            rows.push(g);
+            let mut add = |rows: &mut Vec<CalcRow>, name: String, formula: String, unit: &str, note: &str, meas: &MeasurementRecord| {
+                let mut r = CalcRow::item_from_measurement(2, Specialty::Civil, name, formula, unit,
+                    format!("{MARK} {note}"), meas);
+                r.source_label = Some(meas.label.clone());
+                rows.push(r);
+            };
+            match cat {
+                ComponentCategory::Wall => {
+                    if sum.total_length_m > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.total_length_m, "m",
+                            format!("{d_id} / 墙体汇总[{layer_list}] / 总长"));
+                        add(&mut rows, "墙体砌筑体积".into(),
+                            format!("{}[墙体总长]*2.8[墙高,请按实际改]*0.24[墙厚,请按实际改]", m.id),
+                            "m³", "墙长×墙高×墙厚；门窗洞口另行扣除", &m); item_cnt += 1;
+                        add(&mut rows, "墙体抹灰面积（双面）".into(),
+                            format!("{}[墙体总长]*2.8[墙高,请按实际改]*2[双面]", m.id),
+                            "m²", "双面抹灰，洞口另扣", &m); item_cnt += 1;
+                    }
+                    if sum.closed_area_m2 > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
+                            format!("{d_id} / 墙体汇总[{layer_list}] / 闭合面积({}环)", sum.region_count));
+                        add(&mut rows, format!("墙体闭合面积（{}环）", sum.region_count),
+                            format!("{}[闭合面积合计]", m.id), "m²", "墙体轮廓闭合环面积合计", &m); item_cnt += 1;
+                    }
+                }
+                ComponentCategory::Column => {
+                    if sum.closed_area_m2 > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
+                            format!("{d_id} / 柱子汇总[{layer_list}] / 截面合计({}根)", sum.region_count));
+                        add(&mut rows, format!("柱混凝土体积（{}根）", sum.region_count),
+                            format!("{}[柱截面合计]*3.0[柱高,请按实际改]", m.id),
+                            "m³", "截面合计×柱高", &m); item_cnt += 1;
+                        if sum.closed_perimeter_m > 1e-6 {
+                            let mp = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.closed_perimeter_m, "m",
+                                format!("{d_id} / 柱子汇总[{layer_list}] / 周长合计"));
+                            add(&mut rows, "柱模板面积".into(),
+                                format!("{}[柱周长合计]*3.0[柱高,请按实际改]", mp.id),
+                                "m²", "周长合计×柱高", &mp); item_cnt += 1;
+                        }
+                    }
+                    let cnt = sum.region_count + sum.block_count;
+                    if cnt > 0 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Count, cnt as f64, "根",
+                            format!("{d_id} / 柱子汇总[{layer_list}] / 个数"));
+                        add(&mut rows, "柱子个数".into(), format!("{}[柱个数]", m.id), "根", "闭合环+图块计数", &m); item_cnt += 1;
+                    }
+                }
+                ComponentCategory::Beam => {
+                    if sum.total_length_m > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.total_length_m, "m",
+                            format!("{d_id} / 梁汇总[{layer_list}] / 总长"));
+                        add(&mut rows, "梁混凝土体积".into(),
+                            format!("{}[梁总长]*0.25[梁宽,请按实际改]*0.5[梁高,请按实际改]", m.id),
+                            "m³", "梁长×宽×高", &m); item_cnt += 1;
+                    }
+                }
+                ComponentCategory::DoorWindow => {
+                    let cnt = sum.block_count + sum.region_count;
+                    if cnt > 0 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Count, cnt as f64, "樘",
+                            format!("{d_id} / 门窗汇总[{layer_list}] / 个数"));
+                        add(&mut rows, "门窗个数".into(), format!("{}[门窗个数]", m.id), "樘", "图块+闭合环计数", &m); item_cnt += 1;
+                    }
+                    if sum.closed_area_m2 > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
+                            format!("{d_id} / 门窗汇总[{layer_list}] / 面积合计"));
+                        add(&mut rows, "门窗面积".into(), format!("{}[门窗面积合计]", m.id), "m²", "闭合环面积合计", &m); item_cnt += 1;
+                    }
+                }
+                _ => {
+                    if sum.total_length_m > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.total_length_m, "m",
+                            format!("{d_id} / {}汇总[{layer_list}] / 总长", cat.label()));
+                        add(&mut rows, format!("{}总长", cat.label()), format!("{}[总长]", m.id), "m", "图层线长合计", &m); item_cnt += 1;
+                    }
+                    if sum.closed_area_m2 > 1e-6 {
+                        let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
+                            format!("{d_id} / {}汇总[{layer_list}] / 闭合面积({}环)", cat.label(), sum.region_count));
+                        add(&mut rows, format!("{}闭合面积（{}环）", cat.label(), sum.region_count),
+                            format!("{}[闭合面积合计]", m.id), "m²", "闭合环面积合计", &m); item_cnt += 1;
+                    }
+                }
+            }
+        }
+        let start = self.doc.rows.len();
+        self.doc.rows.extend(rows);
+        self.selected_row_idx = Some(start);
+        self.tab = WorkspaceTab::TreeTable;
+        self.recalc_cache(); self.load_row_into_draft(start);
+        self.status_text = format!("已按构件生成计算式 {item_cnt} 项（墙/柱/梁/门窗分组，参数占位请按实际改；重复生成自动替换旧行）");
+    }
     fn cad_scale_len(&self) -> f64 { if self.cad_mm_to_m { 0.001 } else { 1.0 } }
 }
 
@@ -635,7 +809,7 @@ impl Component for GcspApp {
             wizard_vals: Default::default(), wizard_preview: String::new(),
             active_drawing_idx: None, cad_doc: None, cad_mm_to_m: true, cad_highlight_layer: None, cad_focus_bounds: None, cad_selected_region: None, cad_canvas_w: 800.0,
             cad_zoom: 1.0, cad_pan_x: 0.0, cad_pan_y: 0.0, cad_preview_path: None, cad_render_seq: 0,
-            cad_category_filter: None, cad_drag: None, cad_last_render: None, cad_render_pending: false,
+            cad_category_filter: None, cad_drag: None, cad_last_render: None, cad_render_pending: false, cad_hover: None,
         };
         app.recalc_cache(); app.load_row_into_draft(2); app.load_wizard_defaults(WizardKind::PitEarthwork);
         app
@@ -653,6 +827,11 @@ impl Component for GcspApp {
                     self.settings.left_width = lw; self.settings.right_width = rw; self.settings.left_tree_pct = pct; self.settings.detail_height = dh;
                     fast = !finished;
                     if finished { tray::save_settings(&self.settings); }
+                }
+                if let Some((delta, _cx, _cy)) = tick.wheel {
+                    if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
+                        self.cad_wheel_zoom(delta);
+                    }
                 }
                 Self::schedule_drag_poll(context, fast);
             }
@@ -977,9 +1156,11 @@ impl Component for GcspApp {
             }
             AppMsg::CadCanvasClicked(sx, sy) => { self.pick_cad_at(sx, sy); }
             AppMsg::CadPointerPressed(sx, sy) => {
+                self.cad_hover = Some((sx, sy, Instant::now()));
                 self.cad_drag = Some((sx, sy, sx, sy, false));
             }
             AppMsg::CadPointerMoved(sx, sy, left_pressed) => {
+                self.cad_hover = Some((sx, sy, Instant::now()));
                 if let Some((x0, y0, lx, ly, moved)) = self.cad_drag {
                     if !left_pressed {
                         // 按钮已松开但没收到 released（移出画布）：结束拖拽并补全量渲染
@@ -1035,6 +1216,7 @@ impl Component for GcspApp {
             AppMsg::CadZoom(f) => { self.cad_zoom = (self.cad_zoom * f).clamp(0.25, 20.0); self.rerender_cad_preview(); }
             AppMsg::CadPan(dx, dy) => { self.cad_pan_x += dx / self.cad_zoom; self.cad_pan_y += dy / self.cad_zoom; self.rerender_cad_preview(); }
             AppMsg::CadResetView => { self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0; self.cad_focus_bounds = None; self.rerender_cad_preview(); }
+            AppMsg::GenerateComponentRows => { self.generate_component_rows(); }
             AppMsg::ImportCadLayerLength(lname) => {
                 let scale = self.cad_scale_len();
                 let d_id = self.active_drawing_id();
@@ -1049,7 +1231,7 @@ impl Component for GcspApp {
                     self.doc.measurements.push(meas.clone());
                     let (pos, lvl, spec) = self.target_insert_pos_and_level();
                     self.doc.rows.insert(pos, CalcRow::item_from_measurement(
-                        lvl, spec, format!("图层[{lname}]线长"), format!("{m_id}[{}]", meas.label), "m", "图纸关联-可定位", &meas,
+                        lvl, spec, format!("{}图层[{lname}]线长", classify_layer_category(&lname).label()), format!("{m_id}[{}]", meas.label), "m", "图纸关联-可定位", &meas,
                     ));
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
                     self.focus_cad_layer(&lname.clone()); self.rerender_cad_preview();
@@ -1082,7 +1264,7 @@ impl Component for GcspApp {
                         self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间踢脚线({lname}#{gno})"), format!("({m_peri_id}[周长]-0.9[门])*0.15[高]"), "m²", "图纸关联-可定位", &meas_peri)); pos += 1;
                         self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间墙面涂料({lname}#{gno})"), format!("{m_peri_id}[周长]*2.8[净高]-0.9*2.1[门]-1.8*1.5[窗]"), "m²", "图纸关联-可定位", &meas_peri));
                     } else {
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("闭合面积({lname}#{gno})"), format!("{m_area_id}[{}]", meas_area.label), "m²", "图纸关联-可定位", &meas_area));
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("{}闭合面积({lname}#{gno})", classify_layer_category(&lname).label()), format!("{m_area_id}[{}]", meas_area.label), "m²", "图纸关联-可定位", &meas_area));
                     }
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
                     self.focus_cad_region(&lname.clone(), ridx); self.rerender_cad_preview();
@@ -1101,7 +1283,7 @@ impl Component for GcspApp {
                     };
                     self.doc.measurements.push(meas.clone());
                     let (pos, lvl, spec) = self.target_insert_pos_and_level();
-                    self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("图块[{bname}]"), format!("{m_id}[{}]", meas.label), "个", "图纸关联-可定位", &meas));
+                    self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("{}图块[{bname}]", classify_layer_category(&lname).label()), format!("{m_id}[{}]", meas.label), "个", "图纸关联-可定位", &meas));
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
                     self.focus_cad_layer(&lname.clone()); self.rerender_cad_preview();
                     self.status_text = format!("已入表并建立来源追溯: {}", meas.label);
@@ -1113,6 +1295,12 @@ impl Component for GcspApp {
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
+        // 发布滚轮画布区域（近似左缘=边距8+左侧栏+分隔8+内衬6），供子类化判断光标是否在画布列
+        tray::set_wheel_canvas(
+            self.tab == WorkspaceTab::Cad && self.cad_doc.is_some(),
+            8.0 + self.settings.left_width + 8.0 + 6.0,
+            self.cad_canvas_w + 12.0,
+        );
         let pal = ThemePalette::for_mode(self.settings.is_dark);
         let fg_pri = Brush::Solid(pal.text_pri);
         let fg_mut = Brush::Solid(pal.text_mut);
@@ -1495,6 +1683,7 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(if self.cad_mm_to_m { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("单位:mm→m", pal.text_acc)).on_click(context.message(AppMsg::SetCadUnitMmToM(true))),
                                 Button::new().background(Brush::Solid(if !self.cad_mm_to_m { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("单位:m", pal.text_pri)).on_click(context.message(AppMsg::SetCadUnitMmToM(false))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除高亮", pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("⚙ 按构件生成计算式", pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
                             )),
                             TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}{hl_tip}{sel_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count)).foreground(fg_mut.clone()).font_size(11.5),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
@@ -1508,7 +1697,7 @@ impl Component for GcspApp {
                                 }
                                 btns
                             }),
-                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色。操作：拖拽平移、双击放大、点击徽章选中闭合环；点画布后快捷键 +/- 缩放、0 复位、F 主体、方向键平移。").foreground(fg_mut.clone()).font_size(11.5),
+                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色。操作：滚轮以光标为中心缩放、拖拽平移、双击放大、点击徽章选中闭合环；点画布后快捷键 +/- 缩放、0 复位、F 主体、方向键平移。").foreground(fg_mut.clone()).font_size(11.5),
                         )),
                     ).grid_row(0);
 
@@ -1521,7 +1710,7 @@ impl Component for GcspApp {
                         }
                     } else { TextBlock::new().text("正在渲染图纸...").foreground(fg_mut.clone()).into() };
                     // 画布交互：拖拽平移 / 点击拾取（5DIP 阈值区分）/ 双击放大 / 快捷键。
-                    // 注：windows-reactor 0.101 无滚轮事件，缩放用双击+按钮+快捷键。
+                    // 滚轮缩放经 tray 子类化截获 WM_MOUSEWHEEL（画布区域内消费），快捷键需先点画布获焦。
                     let key_cb = context.callback(|a: CadKeyAction| AppMsg::CadKey(a));
                     let canvas_click = Border::new()
                         .width(cv_w).height(cv_h)

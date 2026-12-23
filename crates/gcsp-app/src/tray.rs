@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, IsWindowVisible, LoadCursorW, LoadIconW, PostMessageW,
     SetCursor, SetForegroundWindow, ShowWindow, TrackPopupMenu, IDC_SIZENS, IDC_SIZEWE,
     IDI_APPLICATION, MF_STRING, SW_HIDE, SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
@@ -30,6 +30,35 @@ static TRAY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static DRAG_MODE: AtomicU8 = AtomicU8::new(0);
 static PREV_LBTN: AtomicBool = AtomicBool::new(false);
+
+// 滚轮缩放：子类化截获 WM_MOUSEWHEEL（比 WH_MOUSE_LL 低级钩子安全：
+ // 只处理本窗口消息，不装全局钩子、不影响其他应用）。仅当 app 声明
+ // 画布激活且光标落在画布近似区域内才消费，否则放行给 DefSubclassProc，
+ // 右侧列表/计算书的正常滚动不受影响。事件经原子队列由后台轮询送回 UI。
+static WHEEL_CANVAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WHEEL_CANVAS_X0_X10: AtomicI32 = AtomicI32::new(0);
+static WHEEL_CANVAS_W_X10: AtomicI32 = AtomicI32::new(8000);
+static WHEEL_DELTA_ACC: AtomicI32 = AtomicI32::new(0);
+static WHEEL_CURSOR_X10: AtomicI32 = AtomicI32::new(0);
+static WHEEL_CURSOR_Y10: AtomicI32 = AtomicI32::new(0);
+static WHEEL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// app 每帧发布画布状态：是否在图纸页、画布左缘近似位置与宽度（DIP）
+pub fn set_wheel_canvas(active: bool, canvas_x0_dip: f64, canvas_w_dip: f64) {
+    WHEEL_CANVAS_ACTIVE.store(active, Ordering::Relaxed);
+    WHEEL_CANVAS_X0_X10.store((canvas_x0_dip * 10.0) as i32, Ordering::Relaxed);
+    WHEEL_CANVAS_W_X10.store((canvas_w_dip * 10.0) as i32, Ordering::Relaxed);
+}
+
+/// 取走累积的滚轮事件 (总delta, 光标客户区DIP坐标)，无则 None
+pub fn take_wheel_event() -> Option<(i32, f64, f64)> {
+    let delta = WHEEL_DELTA_ACC.swap(0, Ordering::SeqCst);
+    if delta == 0 { return None; }
+    Some((delta,
+          WHEEL_CURSOR_X10.load(Ordering::Relaxed) as f64 / 10.0,
+          WHEEL_CURSOR_Y10.load(Ordering::Relaxed) as f64 / 10.0))
+}
+pub fn wheel_pending() -> bool { WHEEL_DELTA_ACC.load(Ordering::Relaxed) != 0 }
 
 static SHOW_WIZARD_FLAG: AtomicBool = AtomicBool::new(true);
 static SHOW_SETTINGS_FLAG: AtomicBool = AtomicBool::new(false);
@@ -122,16 +151,18 @@ pub fn sync_layout_snapshot(cfg: &AppSettings, show_settings: bool) {
 pub struct DragTickResult {
     pub active_mode: u8,
     pub changed: Option<(f64, f64, f64, f64, bool)>,
+    /// 累积滚轮事件 (delta, 光标客户区DIP x, y)
+    pub wheel: Option<(i32, f64, f64)>,
 }
 
 pub fn sample_edge_drag() -> DragTickResult {
     let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
-    if hwnd.is_null() { return DragTickResult { active_mode: 0, changed: None }; }
+    if hwnd.is_null() { return DragTickResult { active_mode: 0, changed: None, wheel: take_wheel_event() }; }
     unsafe {
         if IsWindowVisible(hwnd) == 0 || GetForegroundWindow() != hwnd {
             PREV_LBTN.store(false, Ordering::Relaxed);
             DRAG_MODE.store(0, Ordering::Relaxed);
-            return DragTickResult { active_mode: 0, changed: None };
+            return DragTickResult { active_mode: 0, changed: None, wheel: take_wheel_event() };
         }
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -199,15 +230,15 @@ pub fn sample_edge_drag() -> DragTickResult {
             DETAIL_H_X10.store((ndh * 10.0) as i32, Ordering::Relaxed);
             if !lbtn {
                 DRAG_MODE.store(0, Ordering::Relaxed);
-                return DragTickResult { active_mode: 0, changed: Some((nlw, nrw, npct, ndh, true)) };
+                return DragTickResult { active_mode: 0, changed: Some((nlw, nrw, npct, ndh, true)), wheel: take_wheel_event() };
             }
-            return DragTickResult { active_mode: mode, changed: Some((nlw, nrw, npct, ndh, false)) };
+            return DragTickResult { active_mode: mode, changed: Some((nlw, nrw, npct, ndh, false)), wheel: take_wheel_event() };
         }
         if hit != 0 {
             let cur = if hit == 3 || hit == 4 { IDC_SIZENS } else { IDC_SIZEWE };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
         }
-        DragTickResult { active_mode: hit, changed: None }
+        DragTickResult { active_mode: hit, changed: None, wheel: take_wheel_event() }
     }
 }
 
@@ -274,6 +305,33 @@ unsafe extern "system" fn tray_subclass_proc(
                 }
             }
             return 0;
+        }
+    }
+    if umsg == WM_MOUSEWHEEL && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+        // wparam 高字为有符号滚轮 delta（每格 120）；lparam 为屏幕坐标
+        let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
+        let mut pt = POINT { x: (lparam & 0xffff) as u16 as i16 as i32,
+                             y: ((lparam >> 16) & 0xffff) as u16 as i16 as i32 };
+        unsafe {
+            if GetForegroundWindow() == hwnd && ScreenToClient(hwnd, &mut pt) != 0 {
+                let dpi = GetDpiForWindow(hwnd);
+                let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
+                let (lx, ly) = (pt.x as f64 / scale, pt.y as f64 / scale);
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let ch = (rc.bottom - rc.top) as f64 / scale;
+                let x0 = WHEEL_CANVAS_X0_X10.load(Ordering::Relaxed) as f64 / 10.0;
+                let cw = WHEEL_CANVAS_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
+                // 画布近似区域：x 在画布列内、y 在工具栏之下状态栏之上；
+                // 精确缩放中心由 app 用画布内最近指针位置反算
+                if lx >= x0 && lx <= x0 + cw && ly >= 140.0 && ly <= ch - 36.0 {
+                    WHEEL_DELTA_ACC.fetch_add(delta, Ordering::SeqCst);
+                    WHEEL_CURSOR_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
+                    WHEEL_CURSOR_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
+                    WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
+                    return 0; // 消费：画布缩放，不再滚动页面
+                }
+            }
         }
     }
     unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
