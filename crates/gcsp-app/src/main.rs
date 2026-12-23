@@ -281,6 +281,7 @@ struct GcspApp {
     current_file: Option<PathBuf>,
     pending_unsaved: Option<PendingUnsavedAction>,
     last_autosave_hash: u64,
+    last_autosave_at: Option<Instant>,
     draft: DraftRow,
     status_text: String,
 
@@ -322,6 +323,11 @@ impl GcspApp {
     /// v1.2.0: 修改后把工程写到草稿文件（内容没变则跳过，避免拖拽轮询反复写盘）
     fn write_autosave_draft(&mut self) {
         if !self.is_dirty { return; }
+        // 节流：距上次自动保存不足 2 秒直接跳过，避免高频消息反复序列化整个工程（含图纸 payload）
+        if let Some(t) = self.last_autosave_at {
+            if t.elapsed() < Duration::from_secs(2) { return; }
+        }
+        self.last_autosave_at = Some(Instant::now());
         self.persist_active_cad_into_doc();
         let Ok(json) = serde_json::to_string(&self.doc) else { return };
         use std::collections::hash_map::DefaultHasher;
@@ -341,8 +347,20 @@ impl GcspApp {
     }
 
     fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool) {
-        let sleep_ms = if fast { 16 } else { 45 };
-        context.spawn_background(move |_| { std::thread::sleep(Duration::from_millis(sleep_ms)); AppMsg::DragPollTick(tray::sample_edge_drag()) });
+        // 关键修复：旧实现每 45ms 向 UI 线程发一条消息，每条消息都触发整棵视图树重建，
+        // 空闲时也以约 22fps 全量重渲染，导致界面卡死/未响应。
+        // 现在在后台线程内循环采样，仅当拖拽状态变化时才发消息给 UI。
+        context.spawn_background(move |_| {
+            let mut fast = fast;
+            loop {
+                std::thread::sleep(Duration::from_millis(if fast { 16 } else { 60 }));
+                let tick = tray::sample_edge_drag();
+                if tick.changed.is_some() || tick.active_mode != 0 {
+                    return AppMsg::DragPollTick(tick);
+                }
+                fast = false;
+            }
+        });
     }
 
     fn push_undo(&mut self) {
@@ -611,7 +629,7 @@ impl Component for GcspApp {
             active_drag_edge: 0, tab: WorkspaceTab::TreeTable,
             doc: ProjectDoc::default(), undo_stack: Vec::new(), redo_stack: Vec::new(), is_dirty: false,
             cached_evals: Vec::new(), cached_summary: String::new(), selected_row_idx: Some(2),
-            focus_group_idx: None, focus_only: false, current_file: None, pending_unsaved: None, last_autosave_hash: 0, draft: DraftRow::default(),
+            focus_group_idx: None, focus_only: false, current_file: None, pending_unsaved: None, last_autosave_hash: 0, last_autosave_at: None, draft: DraftRow::default(),
             status_text: format!("v{} · 图纸与量测随 .gcsp 保存 · 自动保存草稿已启用", env!("CARGO_PKG_VERSION")),
             wizard_spec: Specialty::Civil, wizard_kind: WizardKind::PitEarthwork,
             wizard_vals: Default::default(), wizard_preview: String::new(),
