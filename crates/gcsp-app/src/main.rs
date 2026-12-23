@@ -3,9 +3,10 @@
 mod tray;
 
 use gcsp_cad::{
-    build_demo_drawing, closed_region_refs, layer_bounds, load_cad_file, nearest_closed_region,
-    pad_bounds, region_global_number, render_cad_preview_png_ex, screen_to_world, CadDocument,
-    CadRenderOptions, LayerSemantic,
+    build_demo_drawing, classify_layer_category, closed_region_refs, layer_bounds, load_cad_file,
+    nearest_closed_region, pad_bounds, region_global_number, render_cad_preview_png_ex,
+    screen_to_world, view_transform, CadDocument, CadRenderOptions, ComponentCategory,
+    LayerSemantic,
 };
 use gcsp_core::templates::{build_custom_project, WizardKind, DIVISION_OPTIONS};
 use gcsp_core::{
@@ -15,7 +16,7 @@ use gcsp_core::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray::{AppSettings, DragTickResult};
 use windows_reactor::*;
 
@@ -28,6 +29,10 @@ enum WorkspaceTab { Cad, TreeTable }
 /// v1.2.0: 未保存拦截——新建/打开前若 is_dirty，先挂起动作等用户二次确认
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingUnsavedAction { CreateProject, OpenProject }
+
+/// 图纸画布快捷键动作（画布获得焦点后：+/- 缩放、0 复位、F 主体、方向键平移）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CadKeyAction { ZoomIn, ZoomOut, Reset, FitBody, PanLeft, PanRight, PanUp, PanDown }
 
 #[derive(Clone)]
 enum AppMsg {
@@ -105,6 +110,12 @@ enum AppMsg {
     FocusCadLayer(String),
     FocusCadRegion(String, usize),
     CadCanvasClicked(f64, f64),
+    CadPointerPressed(f64, f64),
+    CadPointerMoved(f64, f64, bool),
+    CadPointerReleased(f64, f64),
+    CadDoubleTapped,
+    CadKey(CadKeyAction),
+    SetCadCategoryFilter(Option<ComponentCategory>),
     CadShowFullBounds,
     CadCycleCanvasSize,
     CadZoom(f64),
@@ -127,6 +138,9 @@ fn msg_wiz2(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(2, s.to_string()) }
 fn msg_wiz3(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(3, s.to_string()) }
 fn msg_wiz4(s: Rc<str>) -> AppMsg { AppMsg::EditWizardField(4, s.to_string()) }
 fn msg_canvas_click(info: PointerEventInfo) -> AppMsg { AppMsg::CadCanvasClicked(info.x, info.y) }
+fn msg_canvas_pressed(info: PointerEventInfo) -> AppMsg { AppMsg::CadPointerPressed(info.x, info.y) }
+fn msg_canvas_moved(info: PointerEventInfo) -> AppMsg { AppMsg::CadPointerMoved(info.x, info.y, info.is_left_button_pressed) }
+fn msg_canvas_released(info: PointerEventInfo) -> AppMsg { AppMsg::CadPointerReleased(info.x, info.y) }
 fn msg_col0(v: f64) -> AppMsg { AppMsg::SetColWidth(0, v) }
 fn msg_col1(v: f64) -> AppMsg { AppMsg::SetColWidth(1, v) }
 fn msg_col2(v: f64) -> AppMsg { AppMsg::SetColWidth(2, v) }
@@ -290,6 +304,13 @@ struct GcspApp {
     cad_pan_y: f64,
     cad_preview_path: Option<PathBuf>,
     cad_render_seq: u64,
+    /// 类别筛选（只看墙/只看柱…），None=全部
+    cad_category_filter: Option<ComponentCategory>,
+    /// 拖拽状态 (起点x, 起点y, 上次x, 上次y, 是否已超过点击阈值)
+    cad_drag: Option<(f64, f64, f64, f64, bool)>,
+    /// 拖拽渲染节流：上次渲染时刻 + 是否有待补渲染
+    cad_last_render: Option<Instant>,
+    cad_render_pending: bool,
 }
 
 impl GcspApp {
@@ -478,6 +499,52 @@ impl GcspApp {
             focus_bounds: self.cad_focus_bounds,
             selected_region: self.cad_selected_region.clone(),
             show_region_badges: true,
+            category_filter: self.cad_category_filter,
+            fast_preview: self.cad_drag.map(|d| d.4).unwrap_or(false),
+        }
+    }
+
+    /// 点击拾取闭合环（显示坐标 DIP）；拖拽松手未超阈值时也走这里
+    fn pick_cad_at(&mut self, sx: f64, sy: f64) {
+        let px = sx / self.cad_canvas_w * 960.0;
+        let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
+        let opts = self.cad_render_options();
+        let picked = self.cad_doc.as_ref().and_then(|cad| {
+            let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
+            let view = opts.focus_bounds.unwrap_or_else(|| cad.effective_view_bounds());
+            let tol = ((view.2 - view.0).max(view.3 - view.1) * 0.06 / self.cad_zoom.max(0.25)).max(1.0);
+            nearest_closed_region(cad, wx, wy, tol)
+        });
+        match picked {
+            Some(r) => {
+                let scale = self.cad_scale_len();
+                let (a, peri) = (r.area_raw * scale * scale, r.perimeter_raw * scale);
+                self.cad_selected_region = Some((r.layer.clone(), r.region_index));
+                self.cad_highlight_layer = Some(r.layer.clone());
+                self.rerender_cad_preview();
+                self.status_text = format!(
+                    "已选中{}闭合环 #{}（图层 [{}]）：面积 {:.3}m²，周长 {:.3}m。右侧列表 #{} 可入表，「定位」可放大查看",
+                    r.category.label(), r.number, r.layer, a, peri, r.number);
+            }
+            None => {
+                self.status_text = "未点中闭合环：点击编号徽章附近选中；按住拖拽平移，双击或 +/- 缩放，0 复位".into();
+            }
+        }
+    }
+
+    /// 拖拽平移：显示坐标增量 -> pan 分数（内容跟随光标）
+    fn cad_drag_pan(&mut self, dx_dip: f64, dy_dip: f64) {
+        let Some(cad) = &self.cad_doc else { return };
+        let opts = self.cad_render_options();
+        let (scale, _) = view_transform(cad, 960, 600, &opts);
+        let base = opts.focus_bounds.unwrap_or_else(|| cad.effective_view_bounds());
+        let span_x = (base.2 - base.0).max(1.0);
+        let span_y = (base.3 - base.1).max(1.0);
+        let dx_px = dx_dip / self.cad_canvas_w * 960.0;
+        let dy_px = dy_dip / (self.cad_canvas_w * 0.625) * 600.0;
+        if scale > 0.0 {
+            self.cad_pan_x -= dx_px / (scale * span_x);
+            self.cad_pan_y += dy_px / (scale * span_y);
         }
     }
 
@@ -504,6 +571,17 @@ impl GcspApp {
     }
 
     fn rerender_cad_preview(&mut self) {
+        // 拖拽中节流到约 30fps（快速预览），松手时补一帧全量渲染
+        if self.cad_drag.map(|d| d.4).unwrap_or(false) {
+            if let Some(t) = self.cad_last_render {
+                if t.elapsed() < Duration::from_millis(33) {
+                    self.cad_render_pending = true;
+                    return;
+                }
+            }
+        }
+        self.cad_last_render = Some(Instant::now());
+        self.cad_render_pending = false;
         let Some(ref cad) = self.cad_doc else { return };
         if let Some(old) = self.cad_preview_path.take() { let _ = std::fs::remove_file(old); }
         self.cad_render_seq += 1;
@@ -539,6 +617,7 @@ impl Component for GcspApp {
             wizard_vals: Default::default(), wizard_preview: String::new(),
             active_drawing_idx: None, cad_doc: None, cad_mm_to_m: true, cad_highlight_layer: None, cad_focus_bounds: None, cad_selected_region: None, cad_canvas_w: 800.0,
             cad_zoom: 1.0, cad_pan_x: 0.0, cad_pan_y: 0.0, cad_preview_path: None, cad_render_seq: 0,
+            cad_category_filter: None, cad_drag: None, cad_last_render: None, cad_render_pending: false,
         };
         app.recalc_cache(); app.load_row_into_draft(2); app.load_wizard_defaults(WizardKind::PitEarthwork);
         app
@@ -546,7 +625,7 @@ impl Component for GcspApp {
 
     fn update(&mut self, message: AppMsg, context: &ComponentContext<Self>) {
         // v1.2.0: 拖拽轮询/初始化不触发自动保存序列化，避免高频写盘检查
-        let skip_autosave = matches!(message, AppMsg::DragPollTick(_) | AppMsg::InitTray);
+        let skip_autosave = matches!(message, AppMsg::DragPollTick(_) | AppMsg::InitTray | AppMsg::CadPointerMoved(..) | AppMsg::CadPointerPressed(..));
         match message {
             AppMsg::InitTray => { tray::install_tray_hook_on_ui(); tray::sync_layout_snapshot(&self.settings, self.show_settings); }
             AppMsg::DragPollTick(tick) => {
@@ -878,32 +957,62 @@ impl Component for GcspApp {
                 self.cad_canvas_w = match self.cad_canvas_w as i32 { 640 => 800.0, 800 => 960.0, _ => 640.0 };
                 self.status_text = format!("画布显示宽度 {}px（点击图纸编号可选中闭合环）", self.cad_canvas_w as i32);
             }
-            AppMsg::CadCanvasClicked(sx, sy) => {
-                // 显示坐标 -> 渲染图坐标(960x600) -> 图纸世界坐标 -> 最近闭合环
-                let px = sx / self.cad_canvas_w * 960.0;
-                let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
-                let opts = self.cad_render_options();
-                let picked = self.cad_doc.as_ref().and_then(|cad| {
-                    let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
-                    let view = opts.focus_bounds.unwrap_or_else(|| cad.effective_view_bounds());
-                    let tol = ((view.2 - view.0).max(view.3 - view.1) * 0.06).max(1.0);
-                    nearest_closed_region(cad, wx, wy, tol)
-                });
-                match picked {
-                    Some(r) => {
-                        let scale = self.cad_scale_len();
-                        let (a, peri) = (r.area_raw * scale * scale, r.perimeter_raw * scale);
-                        self.cad_selected_region = Some((r.layer.clone(), r.region_index));
-                        self.cad_highlight_layer = Some(r.layer.clone());
-                        self.rerender_cad_preview();
-                        self.status_text = format!(
-                            "已选中闭合环 #{}（图层 [{}]）：面积 {:.3}m²，周长 {:.3}m。右侧列表 #{} 可入表，「定位」可放大查看",
-                            r.number, r.layer, a, peri, r.number);
-                    }
-                    None => {
-                        self.status_text = "未点中闭合环：请点击图纸上的蓝色编号徽章附近，或在右侧列表点「定位」".into();
+            AppMsg::CadCanvasClicked(sx, sy) => { self.pick_cad_at(sx, sy); }
+            AppMsg::CadPointerPressed(sx, sy) => {
+                self.cad_drag = Some((sx, sy, sx, sy, false));
+            }
+            AppMsg::CadPointerMoved(sx, sy, left_pressed) => {
+                if let Some((x0, y0, lx, ly, moved)) = self.cad_drag {
+                    if !left_pressed {
+                        // 按钮已松开但没收到 released（移出画布）：结束拖拽并补全量渲染
+                        self.cad_drag = None;
+                        if moved { self.rerender_cad_preview(); }
+                    } else {
+                        let total = ((sx - x0).powi(2) + (sy - y0).powi(2)).sqrt();
+                        let now_moved = moved || total > 5.0; // 5 DIP 阈值区分点击与拖拽
+                        if now_moved {
+                            self.cad_drag_pan(sx - lx, sy - ly);
+                            self.cad_drag = Some((x0, y0, sx, sy, true));
+                            self.rerender_cad_preview(); // 内部节流+快速预览
+                        } else {
+                            self.cad_drag = Some((x0, y0, sx, sy, false));
+                        }
                     }
                 }
+            }
+            AppMsg::CadPointerReleased(sx, sy) => {
+                let was_drag = self.cad_drag.take().map(|d| d.4).unwrap_or(false);
+                if was_drag {
+                    self.rerender_cad_preview(); // 松手全量渲染（徽章/抗锯齿恢复）
+                } else {
+                    self.pick_cad_at(sx, sy);
+                }
+            }
+            AppMsg::CadDoubleTapped => {
+                self.cad_zoom = (self.cad_zoom * 1.6).clamp(0.25, 20.0);
+                self.rerender_cad_preview();
+                self.status_text = format!("已放大到 {:.0}%（双击继续放大，- 缩小，0 复位）", self.cad_zoom * 100.0);
+            }
+            AppMsg::CadKey(action) => {
+                match action {
+                    CadKeyAction::ZoomIn => self.cad_zoom = (self.cad_zoom * 1.3).clamp(0.25, 20.0),
+                    CadKeyAction::ZoomOut => self.cad_zoom = (self.cad_zoom / 1.3).clamp(0.25, 20.0),
+                    CadKeyAction::Reset => { self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0; self.cad_focus_bounds = None; }
+                    CadKeyAction::FitBody => { self.cad_zoom = 1.0; self.cad_pan_x = 0.0; self.cad_pan_y = 0.0; self.cad_focus_bounds = None; }
+                    CadKeyAction::PanLeft => self.cad_pan_x -= 0.12 / self.cad_zoom,
+                    CadKeyAction::PanRight => self.cad_pan_x += 0.12 / self.cad_zoom,
+                    CadKeyAction::PanUp => self.cad_pan_y += 0.12 / self.cad_zoom,
+                    CadKeyAction::PanDown => self.cad_pan_y -= 0.12 / self.cad_zoom,
+                }
+                self.rerender_cad_preview();
+            }
+            AppMsg::SetCadCategoryFilter(cat) => {
+                self.cad_category_filter = cat;
+                self.rerender_cad_preview();
+                self.status_text = match cat {
+                    Some(c) => format!("只看{}：其余类别已压暗（点「全部」恢复）", c.label()),
+                    None => "已显示全部类别（墙橙/柱品红/梁蓝/门窗绿）".into(),
+                };
             }
             AppMsg::CadZoom(f) => { self.cad_zoom = (self.cad_zoom * f).clamp(0.25, 20.0); self.rerender_cad_preview(); }
             AppMsg::CadPan(dx, dy) => { self.cad_pan_x += dx / self.cad_zoom; self.cad_pan_y += dy / self.cad_zoom; self.rerender_cad_preview(); }
@@ -1370,7 +1479,18 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除高亮", pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
                             )),
                             TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}{hl_tip}{sel_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count)).foreground(fg_mut.clone()).font_size(11.5),
-                            TextBlock::new().text("图纸上的蓝色编号徽章与右侧列表编号一一对应；点击徽章附近可选中闭合环，点列表「定位」放大到该部位。").foreground(fg_mut.clone()).font_size(11.5),
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
+                                let mut btns: Vec<View> = vec![
+                                    TextBlock::new().text("构件筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
+                                    Button::new().background(Brush::Solid(if self.cad_category_filter.is_none() { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("全部", pal.text_pri)).on_click(context.message(AppMsg::SetCadCategoryFilter(None))).into(),
+                                ];
+                                for cat in [ComponentCategory::Wall, ComponentCategory::Column, ComponentCategory::Beam, ComponentCategory::DoorWindow, ComponentCategory::Axis, ComponentCategory::Annotation] {
+                                    let active = self.cad_category_filter == Some(cat);
+                                    btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(&format!("只看{}", cat.label()), if active { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadCategoryFilter(Some(cat)))).into());
+                                }
+                                btns
+                            }),
+                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色。操作：拖拽平移、双击放大、点击徽章选中闭合环；点画布后快捷键 +/- 缩放、0 复位、F 主体、方向键平移。").foreground(fg_mut.clone()).font_size(11.5),
                         )),
                     ).grid_row(0);
 
@@ -1382,22 +1502,67 @@ impl Component for GcspApp {
                             Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into(),
                         }
                     } else { TextBlock::new().text("正在渲染图纸...").foreground(fg_mut.clone()).into() };
-                    // Border 支持 on_pointer_pressed（元素内坐标）；固定显示尺寸使点击可准确反算回图纸坐标
+                    // 画布交互：拖拽平移 / 点击拾取（5DIP 阈值区分）/ 双击放大 / 快捷键。
+                    // 注：windows-reactor 0.101 无滚轮事件，缩放用双击+按钮+快捷键。
+                    let key_cb = context.callback(|a: CadKeyAction| AppMsg::CadKey(a));
                     let canvas_click = Border::new()
                         .width(cv_w).height(cv_h)
                         .background(Brush::Solid(Color::argb(255, 22, 26, 34)))
                         .content(preview_view)
-                        .on_pointer_pressed(context.callback(msg_canvas_click));
+                        .is_tab_stop(true)
+                        .focus_on_pointer_release(true)
+                        .capture_pointer_on_press(true)
+                        .pointer_cursor(InputSystemCursorShape::SizeAll)
+                        .on_pointer_pressed(context.callback(msg_canvas_pressed))
+                        .on_pointer_moved(context.callback(msg_canvas_moved))
+                        .on_pointer_released(context.callback(msg_canvas_released))
+                        .on_double_tapped(context.message(AppMsg::CadDoubleTapped))
+                        .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
+                            let action = match info.key {
+                                VirtualKey::F => Some(CadKeyAction::FitBody),
+                                VirtualKey::LEFT => Some(CadKeyAction::PanLeft),
+                                VirtualKey::RIGHT => Some(CadKeyAction::PanRight),
+                                VirtualKey::UP => Some(CadKeyAction::PanUp),
+                                VirtualKey::DOWN => Some(CadKeyAction::PanDown),
+                                // OEM +/-/0 与小键盘 +/-/0（VK 码）
+                                VirtualKey(0xBB) | VirtualKey(0x6B) => Some(CadKeyAction::ZoomIn),
+                                VirtualKey(0xBD) | VirtualKey(0x6D) => Some(CadKeyAction::ZoomOut),
+                                VirtualKey(0x30) | VirtualKey(0x60) => Some(CadKeyAction::Reset),
+                                _ => None,
+                            };
+                            match action {
+                                Some(a) => { key_cb.call(a); true }
+                                None => false,
+                            }
+                        }));
                     let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((canvas_click,))).grid_column(0);
 
                     let mut extract_items: Vec<View> = Vec::new();
-                    for (lname, stat) in &cad.layers {
+                    // 右侧列表按构件类别分组：墙体 -> 柱子 -> 梁 -> 门窗 -> 轴线 -> 标注 -> 其他
+                    let mut grouped_layers: Vec<(&String, &gcsp_cad::LayerStat)> = cad.layers.iter()
+                        .filter(|(lname, _)| self.cad_category_filter
+                            .map(|f| classify_layer_category(lname) == f).unwrap_or(true))
+                        .collect();
+                    grouped_layers.sort_by(|a, b| {
+                        classify_layer_category(a.0).cmp(&classify_layer_category(b.0))
+                            .then_with(|| a.0.cmp(b.0))
+                    });
+                    let mut last_cat: Option<ComponentCategory> = None;
+                    for (lname, stat) in grouped_layers {
+                        let cat = classify_layer_category(lname);
+                        if last_cat != Some(cat) {
+                            last_cat = Some(cat);
+                            let cnt = cad.layers.keys().filter(|k| classify_layer_category(k) == cat).count();
+                            extract_items.push(TextBlock::new()
+                                .text(format!("【{}】{} 个图层", cat.label(), cnt))
+                                .foreground(fg_acc.clone()).font_size(12.5).into());
+                        }
                         let is_q = stat.semantic == LayerSemantic::Quantifiable;
                         let is_hl = self.cad_highlight_layer.as_deref() == Some(lname.as_str());
                         let len_m = stat.total_length_raw * scale;
                         let mut header_btns: Vec<View> = vec![
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if stat.visible { "显示" } else { "隐藏" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleCadLayerVisible(lname.clone()))).grid_column(0).into(),
-                            TextBlock::new().text(if is_q { format!("[{lname}] ({}图元)", stat.entity_count) } else { format!("[{lname}] (文字/辅助，已默认排除)") }).foreground(if is_q { fg_pri.clone() } else { fg_mut.clone() }).font_size(12.0).vertical_alignment(VerticalAlignment::Center).grid_column(1).into(),
+                            TextBlock::new().text(if is_q { format!("[{lname}] {} ({}图元)", cat.label(), stat.entity_count) } else { format!("[{lname}] (文字/辅助，已默认排除)") }).foreground(if is_q { fg_pri.clone() } else { fg_mut.clone() }).font_size(12.0).vertical_alignment(VerticalAlignment::Center).grid_column(1).into(),
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if is_q { "忽略" } else { "启用" }, pal.text_mut)).on_click(context.message(AppMsg::ToggleCadLayerSemantic(lname.clone()))).grid_column(2).into(),
                         ];
                         header_btns.push(Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadLayer(lname.clone()))).grid_column(3).into());
@@ -1412,7 +1577,7 @@ impl Component for GcspApp {
                                 let is_sel = self.cad_selected_region.as_ref()
                                     .map(|(l, i)| l == lname && *i == ri).unwrap_or(false);
                                 lc.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
-                                    TextBlock::new().text(format!("{}#{}: {}m² (周{:.2}m)", if is_sel { "▶" } else { "" }, gno, fmt_qty(a, d), p)).foreground(if is_sel { fg_acc.clone() } else { fg_pri.clone() }).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().text(format!("{}{} #{}: {}m² (周{:.2}m)", if is_sel { "▶" } else { "" }, cat.label(), gno, fmt_qty(a, d), p)).foreground(if is_sel { fg_acc.clone() } else { fg_pri.clone() }).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
                                     Button::new().background(Brush::Solid(if is_sel { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadRegion(lname.clone(), ri))),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+面积", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, false))),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+房间地面/踢脚/墙面", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, true))),

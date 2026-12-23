@@ -43,6 +43,80 @@ pub enum LayerSemantic {
     NonQuantifiable,  // 文字/标注/尺寸/辅助线（默认不参与算量）
 }
 
+/// 构件类别：按图层名关键词识别墙/柱/梁/门窗/轴线/标注，
+/// 画布按类别着色、筛选，右侧列表按类别分组，闭合环标注类别。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ComponentCategory {
+    Wall,       // 墙体
+    Column,     // 柱子
+    Beam,       // 梁
+    DoorWindow, // 门窗
+    Axis,       // 轴线/轴网
+    Annotation, // 标注/文字/尺寸
+    Other,      // 其他
+}
+
+impl ComponentCategory {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Wall => "墙体", Self::Column => "柱子", Self::Beam => "梁",
+            Self::DoorWindow => "门窗", Self::Axis => "轴线",
+            Self::Annotation => "标注", Self::Other => "其他",
+        }
+    }
+    /// 画布着色 (r,g,b)：墙橙红、柱品红最醒目，轴线/标注压暗
+    pub fn color_rgb(&self) -> (u8, u8, u8) {
+        match self {
+            Self::Wall => (255, 122, 26),
+            Self::Column => (255, 45, 149),
+            Self::Beam => (56, 189, 248),
+            Self::DoorWindow => (74, 222, 128),
+            Self::Axis => (100, 116, 139),
+            Self::Annotation => (120, 130, 145),
+            Self::Other => (203, 213, 225),
+        }
+    }
+    pub fn all() -> [Self; 7] {
+        [Self::Wall, Self::Column, Self::Beam, Self::DoorWindow, Self::Axis, Self::Annotation, Self::Other]
+    }
+}
+
+/// 按图层名识别构件类别。顺序：轴线/标注优先（避免「墙标注」误判为墙），
+/// 再门窗、柱、梁、墙。中文用包含匹配；英文长词包含匹配；
+/// 短代码（KZ/GZ/MC/KL 等）按分词前缀匹配，避免误伤（如 "SKETCH" 含 K...）。
+pub fn classify_layer_category(layer_name: &str) -> ComponentCategory {
+    let up = layer_name.to_ascii_uppercase();
+    let has_cn = |keys: &[&str]| keys.iter().any(|k| layer_name.contains(k));
+    let has_word = |keys: &[&str]| keys.iter().any(|k| up.contains(k));
+    // 分词：按非字母数字切分，短代码匹配 token 本身或 token 以代码+数字开头（如 KZ1、MC-2）
+    let tokens: Vec<&str> = up.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let has_code = |codes: &[&str]| tokens.iter().any(|t| codes.iter().any(|c| {
+        *t == *c || (t.starts_with(c) && t[c.len()..].chars().next().map(|ch| ch.is_ascii_digit()).unwrap_or(false))
+    }));
+
+    if has_cn(&["轴线", "轴网", "轴号"]) || has_word(&["AXIS", "GRID"]) || has_code(&["AX", "ZW"]) {
+        return ComponentCategory::Axis;
+    }
+    if has_cn(&["标注", "文字", "尺寸", "说明", "图框", "填充", "引注", "标高"])
+        || has_word(&["DIM", "TEXT", "NOTE", "ANNO", "TITLE", "FRAME", "HATCH", "DEFPOINTS", "LEADER"])
+        || has_code(&["TXT", "BZ"]) {
+        return ComponentCategory::Annotation;
+    }
+    if has_cn(&["门窗", "门", "窗"]) || has_word(&["DOOR", "WINDOW", "MENCHUANG"]) || has_code(&["MC", "MEN", "CHUANG"]) {
+        return ComponentCategory::DoorWindow;
+    }
+    if has_cn(&["柱"]) || has_word(&["COLUMN", "COLU", "ZHU"]) || has_code(&["KZ", "GZ", "LZ", "XZ", "ZZ", "COL"]) {
+        return ComponentCategory::Column;
+    }
+    if has_cn(&["梁"]) || has_word(&["BEAM", "LIANG"]) || has_code(&["KL", "WKL", "LL", "XL", "GL"]) {
+        return ComponentCategory::Beam;
+    }
+    if has_cn(&["墙"]) || has_word(&["WALL", "QIANG"]) || has_code(&["QT", "JQ", "NQ", "WQ"]) {
+        return ComponentCategory::Wall;
+    }
+    ComponentCategory::Other
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LayerStat {
     pub layer_name: String,
@@ -805,6 +879,8 @@ pub struct ClosedRegionRef {
     pub bounds: (f64, f64, f64, f64),
     pub area_raw: f64,
     pub perimeter_raw: f64,
+    /// 所属图层的构件类别（墙/柱/梁…），列表与徽章着色用
+    pub category: ComponentCategory,
 }
 
 pub fn closed_region_refs(doc: &CadDocument) -> Vec<ClosedRegionRef> {
@@ -817,6 +893,7 @@ pub fn closed_region_refs(doc: &CadDocument) -> Vec<ClosedRegionRef> {
                 number: n, layer: lname.clone(), region_index: ri,
                 center: reg.center, bounds: reg.bounds,
                 area_raw: reg.area_raw, perimeter_raw: reg.perimeter_raw,
+                category: classify_layer_category(lname),
             });
         }
     }
@@ -880,6 +957,10 @@ pub struct CadRenderOptions {
     /// 选中的闭合环 (图层, 环序号)：画红色徽章 + 范围框
     pub selected_region: Option<(String, usize)>,
     pub show_region_badges: bool,
+    /// 类别筛选：Some(墙) 时只突出墙体，其余压到极淡；None=全部按类别着色
+    pub category_filter: Option<ComponentCategory>,
+    /// 拖拽中快速预览：关抗锯齿、降圆弧段数、只画选中徽章，松手后全量重绘
+    pub fast_preview: bool,
 }
 
 /// 画布变换：返回 (scale, 世界中心)；渲染与点击反算共用，保证坐标一致
@@ -921,6 +1002,7 @@ pub fn render_cad_preview_png(
         zoom, pan_x_frac, pan_y_frac,
         highlight_layer: highlight_layer.map(|s| s.to_string()),
         focus_bounds: None, selected_region: None, show_region_badges: true,
+        category_filter: None, fast_preview: false,
     };
     render_cad_preview_png_ex(doc, out_png, width, height, &opts)
 }
@@ -937,25 +1019,42 @@ pub fn render_cad_preview_png_ex(
     let (cx_s, cy_s) = (width as f64 * 0.5, height as f64 * 0.5);
     let to_s = |wx: f64, wy: f64| -> (f32, f32) { ((cx_s + (wx - cx_w) * scale) as f32, (cy_s - (wy - cy_w) * scale) as f32) };
 
+    // 图层 -> 类别缓存，避免每个图元重复分类
+    let layer_cat: std::collections::HashMap<&str, ComponentCategory> = doc.layers.keys()
+        .map(|k| (k.as_str(), classify_layer_category(k))).collect();
+    let (vw, vh) = (width as f32, height as f32);
     for prim in &doc.primitives {
         let (layer, color_idx) = match prim {
             CadPrimitive::Line { layer, color_idx, .. } | CadPrimitive::Polyline { layer, color_idx, .. }
             | CadPrimitive::Circle { layer, color_idx, .. } | CadPrimitive::Arc { layer, color_idx, .. } => (layer.as_str(), *color_idx),
         };
         if !visible_layers.contains(layer) { continue; }
+        let cat = layer_cat.get(layer).copied().unwrap_or(ComponentCategory::Other);
         let is_hl = highlight_layer == Some(layer);
+        let filtered_out = opts.category_filter.map(|f| f != cat).unwrap_or(false);
+        // 着色优先级：追溯高亮 > 类别筛选压暗 > 类别色（墙/柱加粗醒目，轴线/标注压暗）
         let (r, g, b, alpha, w) = if is_hl {
             (251, 191, 36, 255, 3.6) // 琥珀金高亮所追溯图层
+        } else if filtered_out {
+            let (r0, g0, b0) = cat.color_rgb();
+            (r0, g0, b0, 22, 0.8) // 筛选外类别极淡，只留方位参照
         } else if highlight_layer.is_some() {
-            let (r0, g0, b0) = aci_to_rgba(color_idx);
-            (r0, g0, b0, 95, 1.0)
+            let (r0, g0, b0) = cat.color_rgb();
+            (r0, g0, b0, 110, 1.0)
         } else {
-            let (r0, g0, b0) = aci_to_rgba(color_idx);
-            (r0, g0, b0, 235, 1.35)
+            let (r0, g0, b0) = cat.color_rgb();
+            match cat {
+                ComponentCategory::Wall => (r0, g0, b0, 255, 2.6),
+                ComponentCategory::Column => (r0, g0, b0, 255, 2.8),
+                ComponentCategory::Beam => (r0, g0, b0, 240, 1.9),
+                ComponentCategory::DoorWindow => (r0, g0, b0, 235, 1.6),
+                ComponentCategory::Axis | ComponentCategory::Annotation => (r0, g0, b0, 130, 0.9),
+                ComponentCategory::Other => { let (a, bb, c) = aci_to_rgba(color_idx); (a, bb, c, 200, 1.2) }
+            }
         };
         let mut paint = tiny_skia::Paint::default();
         paint.set_color(tiny_skia::Color::from_rgba8(r, g, b, alpha));
-        paint.anti_alias = true;
+        paint.anti_alias = !opts.fast_preview;
         let stroke = tiny_skia::Stroke { width: w, ..Default::default() };
 
         let mut pb = tiny_skia::PathBuilder::new();
@@ -969,8 +1068,9 @@ pub fn render_cad_preview_png_ex(
                 }
             }
             CadPrimitive::Circle { cx, cy, r, .. } => {
-                for i in 0..=36 {
-                    let ang = (i as f64) * 2.0 * std::f64::consts::PI / 36.0;
+                let seg = if opts.fast_preview { 14 } else { 36 };
+                for i in 0..=seg {
+                    let ang = (i as f64) * 2.0 * std::f64::consts::PI / seg as f64;
                     let p = to_s(cx + r * ang.cos(), cy + r * ang.sin());
                     if i == 0 { pb.move_to(p.0, p.1); } else { pb.line_to(p.0, p.1); }
                 }
@@ -979,21 +1079,36 @@ pub fn render_cad_preview_png_ex(
             CadPrimitive::Arc { cx, cy, r, start_deg, end_deg, .. } => {
                 let mut sweep = (end_deg - start_deg).rem_euclid(360.0);
                 if sweep <= 0.0 { sweep = 360.0; }
-                for i in 0..=24 {
-                    let ang = (start_deg + sweep * (i as f64) / 24.0).to_radians();
+                let seg = if opts.fast_preview { 10 } else { 24 };
+                for i in 0..=seg {
+                    let ang = (start_deg + sweep * (i as f64) / seg as f64).to_radians();
                     let p = to_s(cx + r * ang.cos(), cy + r * ang.sin());
                     if i == 0 { pb.move_to(p.0, p.1); } else { pb.line_to(p.0, p.1); }
                 }
             }
         }
-        if let Some(path) = pb.finish() { pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None); }
+        if let Some(path) = pb.finish() {
+            // 视口裁剪：完全在画布外的图元跳过绘制（大图拖拽/放大时省大量绘制）
+            let bb = path.bounds();
+            if bb.right() < -40.0 || bb.bottom() < -40.0 || bb.left() > vw + 40.0 || bb.top() > vh + 40.0 { continue; }
+            // 墙/柱闭合轮廓半透明填充，一眼认出构件实体
+            let is_closed_poly = matches!(prim, CadPrimitive::Polyline { closed: true, .. })
+                || matches!(prim, CadPrimitive::Circle { .. });
+            if is_closed_poly && !filtered_out && matches!(cat, ComponentCategory::Wall | ComponentCategory::Column) {
+                let mut fill = tiny_skia::Paint::default();
+                fill.set_color(tiny_skia::Color::from_rgba8(r, g, b, if is_hl { 70 } else { 46 }));
+                fill.anti_alias = !opts.fast_preview;
+                pixmap.fill_path(&path, &fill, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            }
+            pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+        }
     }
 
     // 闭合环编号徽章：编号与右侧量测列表、计算书来源标签一一对应
     if opts.show_region_badges {
         let refs = closed_region_refs(doc);
         // 环太多时只画选中的，避免徽章糊成一片
-        let draw_all = refs.len() <= 300;
+        let draw_all = refs.len() <= 300 && !opts.fast_preview;
         for r in &refs {
             if !visible_layers.contains(r.layer.as_str()) { continue; }
             let is_sel = opts.selected_region.as_ref()
@@ -1014,7 +1129,7 @@ pub fn render_cad_preview_png_ex(
                     pixmap.stroke_path(&path, &paint, &tiny_skia::Stroke { width: 2.4, ..Default::default() }, tiny_skia::Transform::identity(), None);
                 }
             }
-            draw_number_badge(&mut pixmap, sx, sy, r.number, is_sel);
+            draw_number_badge(&mut pixmap, sx, sy, r.number, is_sel, r.category.color_rgb());
         }
     }
     pixmap.save_png(out_png).map_err(|e| format!("保存图纸预览图失败: {e}"))?;
@@ -1022,7 +1137,7 @@ pub fn render_cad_preview_png_ex(
 }
 
 /// 编号徽章：实心圆 + 白描边 + 七段数码管式数字（tiny-skia 无字体时的矢量画法）
-fn draw_number_badge(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, number: usize, selected: bool) {
+fn draw_number_badge(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, number: usize, selected: bool, cat_rgb: (u8, u8, u8)) {
     let digits: Vec<u8> = number.to_string().bytes().map(|b| b - b'0').collect();
     let dw = 6.5f32; // 单个数字宽
     let dh = 11.0f32; // 数字高
@@ -1036,7 +1151,8 @@ fn draw_number_badge(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, number: u
         paint.set_color(if selected {
             tiny_skia::Color::from_rgba8(220, 38, 38, 255)
         } else {
-            tiny_skia::Color::from_rgba8(37, 99, 235, 235)
+            // 徽章底色=构件类别色（墙橙/柱品红/梁蓝…），与图元着色一致
+            tiny_skia::Color::from_rgba8(cat_rgb.0, cat_rgb.1, cat_rgb.2, 240)
         });
         paint.anti_alias = true;
         pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
@@ -1176,6 +1292,43 @@ mod tests {
         let (wx, wy) = screen_to_world(&doc, 960, 600, &opts, 480.0, 300.0);
         assert!((wx - 2700.0).abs() < 1.0 && (wy - 2100.0).abs() < 1.0, "{wx},{wy}");
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn classify_categories() {
+        use ComponentCategory::*;
+        assert_eq!(classify_layer_category("A-WALL"), Wall);
+        assert_eq!(classify_layer_category("墙体"), Wall);
+        assert_eq!(classify_layer_category("S-COLUMN"), Column);
+        assert_eq!(classify_layer_category("KZ1"), Column);
+        assert_eq!(classify_layer_category("构造柱"), Column);
+        assert_eq!(classify_layer_category("KL-2"), Beam);
+        assert_eq!(classify_layer_category("梁"), Beam);
+        assert_eq!(classify_layer_category("MC"), DoorWindow);
+        assert_eq!(classify_layer_category("门窗"), DoorWindow);
+        assert_eq!(classify_layer_category("AXIS"), Axis);
+        assert_eq!(classify_layer_category("轴线"), Axis);
+        assert_eq!(classify_layer_category("墙标注"), Annotation); // 标注优先于墙
+        assert_eq!(classify_layer_category("DIM-尺寸"), Annotation);
+        assert_eq!(classify_layer_category("ROOM"), Other);
+        assert_eq!(classify_layer_category("SKETCH"), Other); // 短代码不误伤
+    }
+
+    #[test]
+    fn category_filter_and_fast_render() {
+        let doc = build_demo_drawing();
+        let out = std::env::temp_dir().join("gcsp_render_filter_test.png");
+        let opts = CadRenderOptions {
+            zoom: 1.0, show_region_badges: true,
+            category_filter: Some(ComponentCategory::Column), fast_preview: true,
+            ..Default::default()
+        };
+        render_cad_preview_png_ex(&doc, &out, 960, 600, &opts).unwrap();
+        assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+        // 闭合环带类别：COLUMN 环应为柱子
+        let refs = closed_region_refs(&doc);
+        assert!(refs.iter().filter(|r| r.layer == "COLUMN")
+            .all(|r| r.category == ComponentCategory::Column));
     }
 
     #[test]
