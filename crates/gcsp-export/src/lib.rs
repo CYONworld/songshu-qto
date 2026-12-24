@@ -1,5 +1,49 @@
 use gcsp_core::formula::{parse_formula, to_excel_formula};
-use gcsp_core::{builtin_constants, evaluate_tree, ProjectDoc, ReviewStatus, RowKind};
+use gcsp_core::{
+    builtin_constants, evaluate_tree, parameter_vars, summarize_by_list_item, ProjectDoc,
+    ReviewStatus, RowKind,
+};
+
+/// 计算书 sheet 名（与清单 sheet 并存）。
+pub const DETAIL_SHEET_NAME: &str = "树状工程量计算书";
+/// 清单格式 sheet 名：序号/项目编码/项目名称/项目特征/单位/工程量。
+pub const BILL_SHEET_NAME: &str = "工程量清单";
+/// 分类汇总 sheet 名。
+pub const SUMMARY_SHEET_NAME: &str = "工程量分类汇总表";
+/// 工程参数表 sheet 名（层高/墙厚/保温系数…，公式引用来源可审计）。
+pub const PARAMETER_SHEET_NAME: &str = "工程参数表";
+
+/// 清单 sheet 的一行（按清单项聚合后）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BillOfQuantitiesRow {
+    pub seq: usize,
+    pub item_code: String,
+    pub item_name: String,
+    pub item_feature: String,
+    pub unit: String,
+    pub quantity: f64,
+    pub row_count: usize,
+    pub error_row_count: usize,
+}
+
+/// 清单行数据：按清单项（编码+名称+特征+单位）聚合明细行工程量。
+/// 编码未填时为空串（不编造清单编码，由用户在计算行补填后重导出）。
+pub fn bill_of_quantities_rows(doc: &ProjectDoc) -> Vec<BillOfQuantitiesRow> {
+    summarize_by_list_item(doc)
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| BillOfQuantitiesRow {
+            seq: i + 1,
+            item_code: e.item_code,
+            item_name: e.item_name,
+            item_feature: e.item_feature,
+            unit: e.unit,
+            quantity: e.quantity,
+            row_count: e.row_count,
+            error_row_count: e.error_row_count,
+        })
+        .collect()
+}
 use rust_xlsxwriter::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -27,9 +71,13 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     let status_formula_fmt = Format::new().set_font_color(Color::RGB(0x1D4ED8)).set_background_color(Color::RGB(0xDBEAFE)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
 
     let mut ws_detail = Worksheet::new();
-    ws_detail.set_name("树状工程量计算书").map_err(|e| e.to_string())?;
+    ws_detail.set_name(DETAIL_SHEET_NAME).map_err(|e| e.to_string())?;
     let mut ws_summary = Worksheet::new();
-    ws_summary.set_name("工程量分类汇总表").map_err(|e| e.to_string())?;
+    ws_summary.set_name(SUMMARY_SHEET_NAME).map_err(|e| e.to_string())?;
+    let mut ws_bill = Worksheet::new();
+    ws_bill.set_name(BILL_SHEET_NAME).map_err(|e| e.to_string())?;
+    let mut ws_params = Worksheet::new();
+    ws_params.set_name(PARAMETER_SHEET_NAME).map_err(|e| e.to_string())?;
 
     ws_detail.merge_range(0, 0, 0, 9, &format!("{} - 工程量计算书", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
     ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
@@ -46,6 +94,10 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     let mut var_cell_map: HashMap<String, String> = HashMap::new();
     for (k, v, _) in builtin_constants() {
         var_cell_map.insert(k.to_string(), format!("{v}"));
+    }
+    // beta.5: 注入工程参数（层高/墙厚/保温系数…），Excel 公式可引用参数名
+    for (k, v) in parameter_vars(&doc.parameters) {
+        var_cell_map.insert(k, format!("{v}"));
     }
     // v1.2.0: 注入图纸量测变量（如 D01_M001），使 Excel 公式可直接引用图纸来源量
     for m in &doc.measurements {
@@ -160,8 +212,56 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
         s_row += 1;
     }
 
+    // ---- beta.5 清单格式 sheet（与计算书并存）：序号/项目编码/名称/特征/单位/工程量 ----
+    ws_bill.merge_range(0, 0, 0, 5, &format!("{} - 工程量清单", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
+    ws_bill.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    for (col, (h, w)) in ["序号", "项目编码", "项目名称", "项目特征", "单位", "工程量"]
+        .iter().zip([8.0, 16.0, 30.0, 44.0, 10.0, 16.0].iter()).enumerate()
+    {
+        ws_bill.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+        ws_bill.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    ws_bill.set_row_height(1, 24).map_err(|e| e.to_string())?;
+    ws_bill.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
+    let mut b_row: u32 = 2;
+    for bill in bill_of_quantities_rows(doc) {
+        ws_bill.write_with_format(b_row, 0, bill.seq as i64, &center_fmt).map_err(|e| e.to_string())?;
+        // 项目编码按文本写，保留前导零
+        ws_bill.write_with_format(b_row, 1, bill.item_code.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_bill.write_with_format(b_row, 2, bill.item_name.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        ws_bill.write_with_format(b_row, 3, bill.item_feature.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws_bill.write_with_format(b_row, 4, bill.unit.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_bill.write_with_format(b_row, 5, bill.quantity, &qty_fmt).map_err(|e| e.to_string())?;
+        b_row += 1;
+    }
+
+    // ---- beta.5 工程参数表 sheet：公式引用参数的来源可审计 ----
+    ws_params.merge_range(0, 0, 0, 4, &format!("{} - 工程参数表", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
+    ws_params.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    for (col, (h, w)) in ["参数名（公式变量）", "值", "单位", "分组", "说明"]
+        .iter().zip([22.0, 14.0, 10.0, 14.0, 52.0].iter()).enumerate()
+    {
+        ws_params.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+        ws_params.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    ws_params.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
+    let mut p_row: u32 = 2;
+    if doc.parameters.is_empty() {
+        ws_params.write_with_format(p_row, 0, "（未设置工程参数，公式中的层高/墙厚等需在参数表维护）", &left_fmt).map_err(|e| e.to_string())?;
+    }
+    for param in &doc.parameters {
+        ws_params.write_with_format(p_row, 0, param.name.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        ws_params.write_with_format(p_row, 1, param.value, &qty_fmt).map_err(|e| e.to_string())?;
+        ws_params.write_with_format(p_row, 2, param.unit.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_params.write_with_format(p_row, 3, param.group.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_params.write_with_format(p_row, 4, param.note.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        p_row += 1;
+    }
+
     workbook.push_worksheet(ws_detail);
+    workbook.push_worksheet(ws_bill);
     workbook.push_worksheet(ws_summary);
+    workbook.push_worksheet(ws_params);
     workbook.save(path).map_err(|e| format!("保存 Excel 失败: {e}"))?;
     Ok(())
 }
@@ -184,10 +284,53 @@ mod tests {
             schema_version: 2, project_name: "测试工程".into(), expr_decimals: 4, total_decimals: 3,
             rows: vec![CalcRow::group(0, Specialty::Decoration, "装修"), row],
             drawings: Vec::new(), measurements: vec![meas], mappings: Vec::new(), custom_templates: Vec::new(),
+            parameters: gcsp_core::default_parameters(),
         };
         let path = std::env::temp_dir().join("gcsp_export_test_v120.xlsx");
         export_to_xlsx(&doc, &path).expect("export should succeed");
         let bytes = std::fs::read(&path).expect("xlsx exists");
         assert!(bytes.len() > 1000);
+    }
+
+    #[test]
+    fn bill_rows_aggregate_and_export_with_params() {
+        let mut wall1 = CalcRow::item(2, Specialty::Civil, "", "砌体墙", "42*层高*墙厚", "1", "m³", "备注特征");
+        wall1.item_code = "010401001001".into();
+        wall1.item_feature = "240厚页岩砖".into();
+        wall1.floor = "一层".into();
+        let mut wall2 = CalcRow::item(2, Specialty::Civil, "", "砌体墙", "10*层高*墙厚", "1", "m³", "");
+        wall2.item_code = "010401001001".into();
+        wall2.item_feature = "240厚页岩砖".into();
+        wall2.floor = "二层".into();
+        let ground = CalcRow::item(2, Specialty::Decoration, "", "客厅地面", "22.68", "1", "m²", "地砖");
+        let doc = ProjectDoc {
+            rows: vec![CalcRow::group(0, Specialty::Civil, "土建"), wall1, wall2, ground],
+            parameters: gcsp_core::default_parameters(),
+            ..Default::default()
+        };
+        let bill = bill_of_quantities_rows(&doc);
+        assert_eq!(bill.len(), 2);
+        let wall = bill.iter().find(|b| b.item_code == "010401001001").unwrap();
+        assert_eq!(wall.item_name, "砌体墙");
+        assert_eq!(wall.item_feature, "240厚页岩砖");
+        assert_eq!(wall.unit, "m³");
+        // (42+10)*3*0.24 = 37.44，跨楼层同清单项合并
+        assert!((wall.quantity - 37.44).abs() < 1e-9, "{}", wall.quantity);
+        assert_eq!(wall.row_count, 2);
+        // 未填编码/特征：编码空串不编造，特征回退备注
+        let g = bill.iter().find(|b| b.item_name == "客厅地面").unwrap();
+        assert_eq!(g.item_code, "");
+        assert_eq!(g.item_feature, "地砖");
+        assert_eq!(bill[0].seq, 1);
+
+        let path = std::env::temp_dir().join("gcsp_export_bill_test.xlsx");
+        export_to_xlsx(&doc, &path).expect("export with bill sheet");
+        let bytes = std::fs::read(&path).expect("xlsx exists");
+        assert!(bytes.len() > 1000);
+        // xlsx 为 zip：sheet 文件名在本地文件头中明文出现，4 个 sheet 应齐全
+        let text = String::from_utf8_lossy(&bytes);
+        for sheet in ["sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml"] {
+            assert!(text.contains(sheet), "missing {sheet}");
+        }
     }
 }

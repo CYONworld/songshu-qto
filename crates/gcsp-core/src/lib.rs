@@ -1,10 +1,30 @@
 pub mod check;
 pub mod diff;
 pub mod formula;
+pub mod openings;
+pub mod params;
+pub mod rooms;
+pub mod summary;
 pub mod templates;
 
 pub use check::{check_project, Issue, IssueKind, IssueSeverity};
 pub use diff::{apply_measurement_diff, diff_measurements, AffectedRow, DiffKind, MeasurementDiff};
+pub use openings::{
+    build_wall_deduction_formula, build_wall_row, detect_opening_overlaps, detect_wall_crossings,
+    OpeningIssue, OpeningIssueKind, OpeningRect, WallDeductionOptions, WallFormulaResult, WallSegment,
+};
+pub use params::{
+    default_parameters, parameter_vars, validate_parameter_name, validate_parameters,
+    ProjectParameter,
+};
+pub use rooms::{
+    build_room_rows, is_room_linked_row, RoomLinkInput, RoomRowKind, RoomRowsResult,
+    ROOM_ROW_FLOOR, ROOM_ROW_SKIRTING, ROOM_ROW_WALL,
+};
+pub use summary::{
+    row_floor, summarize, summarize_all, summarize_by_floor, summarize_by_list_item,
+    summarize_by_specialty, ProjectSummary, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR,
+};
 pub use templates::{
     parse_params_from_formula, render_custom_template, CustomTemplate, TemplateField, TemplateMeta,
     TemplateParam,
@@ -438,6 +458,15 @@ pub struct CalcRow {
     /// 锁定后不应被编辑/重导静默覆盖，旧文件默认未锁定
     #[serde(default)]
     pub locked: bool,
+    /// 楼层（如 "一层" / "B1"），汇总按楼层聚合用；空时回退来源图纸楼层。旧文件默认空
+    #[serde(default)]
+    pub floor: String,
+    /// 清单项目编码（如 "010401001001"），清单导出用；旧文件默认空
+    #[serde(default)]
+    pub item_code: String,
+    /// 清单项目特征（如 "240厚页岩砖，M5砂浆"），清单导出用；空时回退备注。旧文件默认空
+    #[serde(default)]
+    pub item_feature: String,
 }
 
 impl Default for CalcRow {
@@ -448,6 +477,7 @@ impl Default for CalcRow {
             count_expr: default_count(), unit: String::new(), note: String::new(),
             source_measurement_id: None, source_label: None, manual_override: false,
             review_status: ReviewStatus::Pending, locked: false,
+            floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
     }
 }
@@ -463,6 +493,7 @@ impl CalcRow {
             count_expr: String::new(), unit: String::new(), note: String::new(),
             source_measurement_id: None, source_label: None, manual_override: false,
             review_status: ReviewStatus::Pending, locked: false,
+            floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
     }
 
@@ -476,6 +507,7 @@ impl CalcRow {
             count_expr: count_expr.into(), unit: unit.into(), note: note.into(),
             source_measurement_id: None, source_label: None, manual_override: false,
             review_status: ReviewStatus::Pending, locked: false,
+            floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
     }
 
@@ -492,6 +524,7 @@ impl CalcRow {
             source_label: Some(meas.label.clone()),
             manual_override: false,
             review_status: ReviewStatus::Pending, locked: false,
+            floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
     }
 }
@@ -543,6 +576,10 @@ pub struct ProjectDoc {
     /// 用户自定义公式模板，旧文件默认空
     #[serde(default)]
     pub custom_templates: Vec<CustomTemplate>,
+    /// 工程级参数表（层高/墙厚/保温系数…），公式可直接引用参数名；
+    /// 旧文件无此字段时默认空表（serde 兼容），见 params 模块
+    #[serde(default)]
+    pub parameters: Vec<ProjectParameter>,
 }
 
 impl ProjectDoc {
@@ -573,6 +610,56 @@ impl ProjectDoc {
     pub fn find_mapping(&self, layer: &str, block_name: Option<&str>) -> Option<&MappingRule> {
         self.mappings.iter().find(|m| m.matches(layer, block_name))
     }
+
+    /// 按名取工程参数值（公式变量），无此参数返回 None。
+    pub fn parameter_value(&self, name: &str) -> Option<f64> {
+        self.parameters.iter().find(|p| p.name.trim() == name.trim()).map(|p| p.value)
+    }
+
+    /// 设置已有参数的值；参数不存在或值非有限时报错（不自动新建，避免拼写错误静默建参）。
+    pub fn set_parameter(&mut self, name: &str, value: f64) -> Result<(), String> {
+        if !value.is_finite() {
+            return Err(format!("参数「{name}」的值必须为有限数"));
+        }
+        match self.parameters.iter_mut().find(|p| p.name.trim() == name.trim()) {
+            Some(p) => { p.value = value; Ok(()) }
+            None => Err(format!("工程参数「{name}」不存在")),
+        }
+    }
+
+    /// 新增或更新一条参数（按名匹配）；校验名称合法性与值有限性。
+    pub fn upsert_parameter(&mut self, param: ProjectParameter) -> Result<(), String> {
+        param.validate()?;
+        let name = param.name.trim().to_string();
+        match self.parameters.iter_mut().find(|p| p.name.trim() == name) {
+            Some(existing) => *existing = param,
+            None => self.parameters.push(param),
+        }
+        Ok(())
+    }
+
+    /// 删除参数，返回是否删到。
+    pub fn remove_parameter(&mut self, name: &str) -> bool {
+        let before = self.parameters.len();
+        self.parameters.retain(|p| p.name.trim() != name.trim());
+        self.parameters.len() != before
+    }
+
+    /// 参数表为空时填入默认参数（层高/墙厚/保温系数…），返回是否填充。
+    /// 旧工程打开后由界面决定是否调用，加载本身不自动改数据。
+    pub fn ensure_default_parameters(&mut self) -> bool {
+        if self.parameters.is_empty() {
+            self.parameters = default_parameters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 校验参数表（重名/非法名/非有限值），返回全部问题。
+    pub fn validate_parameters(&self) -> Vec<String> {
+        validate_parameters(&self.parameters)
+    }
 }
 
 impl Default for ProjectDoc {
@@ -586,6 +673,7 @@ impl Default for ProjectDoc {
             measurements: Vec::new(),
             mappings: Vec::new(),
             custom_templates: Vec::new(),
+            parameters: default_parameters(),
             rows: vec![
                 CalcRow::group(0, Specialty::Civil, "土建工程"),
                 CalcRow::group(1, Specialty::Civil, "基础与砌体工程"),
@@ -628,6 +716,11 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
     let mut vars: HashMap<String, f64> = HashMap::new();
     for (k, v, _) in builtin_constants() {
         vars.insert(k.to_string(), v);
+    }
+    // 注入工程级参数（层高/墙厚/保温系数…），公式可直接引用参数名；
+    // 优先级：内置常量 < 工程参数 < 图纸量测 < 计算行变量（后注入者覆盖）
+    for (k, v) in parameter_vars(&doc.parameters) {
+        vars.insert(k, v);
     }
     // 注入所有持久化的图纸量测变量（如 D01_M001），使计算表真正引用图纸来源！
     for m in &doc.measurements {
@@ -760,6 +853,10 @@ mod tests {
         assert_eq!(doc.rows[1].review_status, ReviewStatus::ManualOverride, "manual_override 应提升状态");
         assert!(!doc.rows[1].locked);
         assert!(doc.mappings.is_empty() && doc.custom_templates.is_empty());
+        assert!(doc.parameters.is_empty(), "旧文件无参数表默认空");
+        assert_eq!(doc.rows[1].floor, "");
+        assert_eq!(doc.rows[1].item_code, "");
+        assert_eq!(doc.rows[1].item_feature, "");
         assert_eq!(doc.drawings[0].building, "");
         assert_eq!(doc.drawings[0].meta_label(), "一层平面");
     }
@@ -769,6 +866,10 @@ mod tests {
         let mut doc = ProjectDoc::default();
         doc.rows[2].review_status = ReviewStatus::Verified;
         doc.rows[2].locked = true;
+        doc.rows[2].floor = "一层".into();
+        doc.rows[2].item_code = "010501001001".into();
+        doc.rows[2].item_feature = "C30商砼".into();
+        doc.set_parameter("层高", 3.3).unwrap();
         doc.mappings.push(MappingRule {
             id: "M1".into(), layer_pattern: "WALL*".into(), block_pattern: String::new(),
             category: "墙".into(), specialty: Specialty::Civil, item_name: "砌体墙".into(),
@@ -794,6 +895,11 @@ mod tests {
         let txt = serde_json::to_string(&doc).unwrap();
         let back = ProjectDoc::from_json_str(&txt).unwrap();
         assert_eq!(back.rows[2].review_status, ReviewStatus::Verified);
+        assert_eq!(back.rows[2].floor, "一层");
+        assert_eq!(back.rows[2].item_code, "010501001001");
+        assert_eq!(back.rows[2].item_feature, "C30商砼");
+        assert_eq!(back.parameter_value("层高"), Some(3.3));
+        assert_eq!(back.parameter_value("墙厚"), Some(0.24));
         assert!(back.rows[2].locked);
         assert_eq!(back.mappings[0].category, "墙");
         assert_eq!(back.custom_templates[0].params[2].name, "厚");

@@ -91,7 +91,8 @@ fn def_true() -> bool {
     true
 }
 fn def_row_h() -> f64 {
-    34.0
+    // 与 main.rs MIN_ROW_H/标准档一致：低于 34 行内容会压缩溢出重叠
+    36.0
 }
 fn def_cols() -> [f64; 6] {
     [78.0, 188.0, 320.0, 86.0, 104.0, 82.0]
@@ -155,7 +156,8 @@ pub fn load_settings() -> AppSettings {
     cfg.right_width = cfg.right_width.clamp(200.0, 480.0);
     cfg.left_tree_pct = cfg.left_tree_pct.clamp(22.0, 82.0);
     cfg.detail_height = cfg.detail_height.clamp(86.0, 380.0);
-    cfg.row_height = cfg.row_height.clamp(28.0, 56.0);
+    // 行高下限 34（main.rs MIN_ROW_H）：旧设置存的 28/30 在此钳回，避免行内容重叠
+    cfg.row_height = cfg.row_height.clamp(34.0, 56.0);
     // beta.4 小屏列宽下限/上限保护
     let col_mins = [56.0, 110.0, 180.0, 86.0, 78.0, 64.0];
     let col_maxs = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];

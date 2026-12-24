@@ -1,4 +1,5 @@
 use dxf::entities::EntityType;
+use dxf::objects::ObjectType;
 use dxf::Drawing;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -205,6 +206,156 @@ pub struct ImportDiagnostics {
     pub text_count: usize,
     pub ignored_layer_count: usize,
     pub unsupported_count: usize,
+    /// ACAD_PROXY_ENTITY 代理实体数（天正等自定义实体在无插件时的代理图形），
+    /// 这类实体不产生可计量几何，旧文件默认 0
+    #[serde(default)]
+    pub proxy_entity_count: usize,
+    /// ACAD_PROXY_OBJECT 代理对象数，旧文件默认 0
+    #[serde(default)]
+    pub proxy_object_count: usize,
+    /// DXF CLASSES 段登记的自定义类（天正/专业软件对象类），旧文件默认空
+    #[serde(default)]
+    pub custom_classes: Vec<CustomClassInfo>,
+    /// 代理/自定义对象警告文案（含 LCZH 处理指引），无则 None；旧文件默认 None
+    #[serde(default)]
+    pub proxy_warning: Option<String>,
+}
+
+/// DXF CLASSES 段一条自定义类登记。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct CustomClassInfo {
+    /// DXF 记录名，如 "TCH_WALL" 类天正实体名
+    pub record_name: String,
+    /// C++ 类名
+    pub class_name: String,
+    /// 应用名，如 "Tangent" / "TArch"
+    pub application_name: String,
+    /// 该类实例数（CLASSES 段登记值）
+    pub instance_count: usize,
+    /// 是否实体类（派生自 AcDbEntity）
+    pub is_entity: bool,
+    /// 是否疑似天正类（名称含 TANGENT/天正/TARCH/TCH_/TDB 等标记）
+    pub is_tangent_like: bool,
+}
+
+/// 代理/自定义对象检测结果（导入诊断的聚合视图，界面提示用）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ProxyDetection {
+    pub proxy_entity_count: usize,
+    pub proxy_object_count: usize,
+    pub custom_classes: Vec<CustomClassInfo>,
+    /// 是否疑似天正图纸（天正类登记或代理对象）
+    pub tangent_like: bool,
+    /// 警告文案（含 LCZH 指引），无代理/自定义对象时为 None
+    pub warning: Option<String>,
+}
+
+impl ProxyDetection {
+    pub fn total_proxy_count(&self) -> usize {
+        self.proxy_entity_count + self.proxy_object_count
+    }
+    pub fn has_proxy(&self) -> bool {
+        self.total_proxy_count() > 0
+    }
+    /// 是否需要提示用户处理（有代理对象，或有带实例的自定义实体类）
+    pub fn needs_attention(&self) -> bool {
+        self.warning.is_some()
+    }
+}
+
+/// 类名/应用名是否疑似天正（Tangent/TArch）自定义对象。
+/// 标记：TANGENT、TARCH、天正，或记录名以 TCH_/TDB 开头（天正实体/对象类前缀）。
+pub fn is_tangent_like_class(record_name: &str, class_name: &str, application_name: &str) -> bool {
+    let hay = format!("{record_name} {class_name} {application_name}").to_ascii_uppercase();
+    if hay.contains("TANGENT") || hay.contains("TARCH") || application_name.contains("天正")
+        || record_name.contains("天正") || class_name.contains("天正")
+    {
+        return true;
+    }
+    let rec = record_name.trim().to_ascii_uppercase();
+    let cls = class_name.trim().to_ascii_uppercase();
+    rec.starts_with("TCH_") || rec.starts_with("TCH") && rec.len() > 3 && rec[3..].starts_with('_')
+        || cls.starts_with("TDB") || rec.starts_with("TDB")
+}
+
+/// 生成代理/自定义对象警告文案；无代理且无带实例的自定义类时返回 None。
+/// 天正类/代理对象给出 LCZH 转 T3 的明确处理指引。
+pub fn proxy_warning_text(
+    proxy_entity_count: usize,
+    proxy_object_count: usize,
+    custom_classes: &[CustomClassInfo],
+) -> Option<String> {
+    let tangent_classes: Vec<&CustomClassInfo> =
+        custom_classes.iter().filter(|c| c.is_tangent_like).collect();
+    let custom_with_instances: Vec<&CustomClassInfo> =
+        custom_classes.iter().filter(|c| c.instance_count > 0).collect();
+    let total_proxy = proxy_entity_count + proxy_object_count;
+    if total_proxy == 0 && custom_with_instances.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if proxy_entity_count > 0 {
+        parts.push(format!("{proxy_entity_count} 个代理实体(ACAD_PROXY_ENTITY)"));
+    }
+    if proxy_object_count > 0 {
+        parts.push(format!("{proxy_object_count} 个代理对象(ACAD_PROXY_OBJECT)"));
+    }
+    if !custom_with_instances.is_empty() {
+        let names: Vec<String> = custom_with_instances.iter()
+            .take(5)
+            .map(|c| format!("{}×{}", c.record_name, c.instance_count))
+            .collect();
+        parts.push(format!("{} 类自定义对象（{}）", custom_with_instances.len(), names.join("、")));
+    }
+    let head = format!("检测到{}，这类对象不产生可计量几何，可能漏量（墙/门窗等可能缺失）", parts.join("、"));
+    if !tangent_classes.is_empty() || total_proxy > 0 {
+        Some(format!(
+            "{head}。处理办法：在天正建筑中打开该图纸，输入 LCZH（另存旧版/图形导出）转成 T3 格式 DXF 后重新导入；或在 AutoCAD 中加载天正插件后另存 DXF。"
+        ))
+    } else {
+        Some(format!(
+            "{head}。处理办法：在原专业软件中将其分解/导出为标准几何（DXF）后重新导入。"
+        ))
+    }
+}
+
+/// 文本扫描 DXF 中的代理标记（解析器可能丢弃代理实体时的兜底计数）：
+/// 返回 (ACAD_PROXY_ENTITY 行数, ACAD_PROXY_OBJECT 行数)，按整行精确匹配。
+pub fn scan_dxf_text_for_proxy(text: &str) -> (usize, usize) {
+    let mut entity = 0usize;
+    let mut object = 0usize;
+    for line in text.lines() {
+        match line.trim() {
+            "ACAD_PROXY_ENTITY" => entity += 1,
+            "ACAD_PROXY_OBJECT" => object += 1,
+            _ => {}
+        }
+    }
+    (entity, object)
+}
+
+/// 从已解析 DXF 汇总代理检测：代理实体/对象计数 + CLASSES 自定义类登记。
+fn detect_proxy_objects(drawing: &Drawing) -> ProxyDetection {
+    let proxy_entity_count = drawing.entities()
+        .filter(|e| matches!(e.specific, EntityType::ProxyEntity(_)))
+        .count();
+    let proxy_object_count = drawing.objects()
+        .filter(|o| matches!(o.specific, ObjectType::AcadProxyObject(_)))
+        .count();
+    let custom_classes: Vec<CustomClassInfo> = drawing.classes.iter()
+        .map(|c| CustomClassInfo {
+            record_name: c.record_name.clone(),
+            class_name: c.class_name.clone(),
+            application_name: c.application_name.clone(),
+            instance_count: c.instance_count,
+            is_entity: c.is_entity,
+            is_tangent_like: is_tangent_like_class(&c.record_name, &c.class_name, &c.application_name),
+        })
+        .collect();
+    let tangent_like = custom_classes.iter().any(|c| c.is_tangent_like)
+        || proxy_entity_count + proxy_object_count > 0;
+    let warning = proxy_warning_text(proxy_entity_count, proxy_object_count, &custom_classes);
+    ProxyDetection { proxy_entity_count, proxy_object_count, custom_classes, tangent_like, warning }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +464,19 @@ impl CadDocument {
     /// 待确认队列（低置信/未分类/未闭合等），等价于自由函数 uncertain_items(self)
     pub fn uncertain_items(&self) -> Vec<UncertainItem> {
         uncertain_items(self)
+    }
+
+    /// 代理/自定义对象（天正等）检测结果，来自导入诊断。
+    pub fn proxy_detection(&self) -> ProxyDetection {
+        let d = &self.diagnostics;
+        ProxyDetection {
+            proxy_entity_count: d.proxy_entity_count,
+            proxy_object_count: d.proxy_object_count,
+            custom_classes: d.custom_classes.clone(),
+            tangent_like: d.custom_classes.iter().any(|c| c.is_tangent_like)
+                || d.proxy_entity_count + d.proxy_object_count > 0,
+            warning: d.proxy_warning.clone(),
+        }
     }
 }
 
@@ -801,6 +965,8 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                 diag.text_count += 1;
                 stat.text_count += 1;
             }
+            // 天正等自定义实体的代理图形：单独计数并警告，不产生可计量几何
+            EntityType::ProxyEntity(_) => { diag.proxy_entity_count += 1; }
             _ => { diag.unsupported_count += 1; }
         }
     }
@@ -825,7 +991,24 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         UnitSource::Insunits => format!("单位 {unit_label}（$INSUNITS）"),
         _ => format!("单位 {unit_label}（按图幅推断，请确认）"),
     };
-    let final_note = if primitives.is_empty() && raw_count > 0 {
+    // 天正/代理对象检测：解析计数 + CLASSES 自定义类；解析器若丢弃代理实体，
+    // 用 DXF 文本扫描兜底（取较大值，避免漏报）。
+    let mut proxy = detect_proxy_objects(&drawing);
+    if let Ok(text) = std::fs::read_to_string(&dxf_path) {
+        let (text_entity, text_object) = scan_dxf_text_for_proxy(&text);
+        proxy.proxy_entity_count = proxy.proxy_entity_count.max(text_entity);
+        proxy.proxy_object_count = proxy.proxy_object_count.max(text_object);
+        proxy.tangent_like = proxy.tangent_like || proxy.has_proxy();
+        proxy.warning = proxy_warning_text(proxy.proxy_entity_count, proxy.proxy_object_count, &proxy.custom_classes);
+    }
+    diag.proxy_entity_count = proxy.proxy_entity_count;
+    diag.proxy_object_count = proxy.proxy_object_count;
+    diag.custom_classes = proxy.custom_classes.clone();
+    diag.proxy_warning = proxy.warning.clone();
+
+    let final_note = if let Some(warning) = &proxy.warning {
+        format!("{note}；{unit_note}（警告：{warning}）")
+    } else if primitives.is_empty() && raw_count > 0 {
         format!("{note}；{unit_note}（提示：未识别出标准几何线，若含天正代理实体，请在天正执行 LCZH 转 T3 后导入）")
     } else { format!("{note}；{unit_note}") };
 
@@ -888,7 +1071,7 @@ pub fn build_demo_drawing() -> CadDocument {
         bounds: (0.0, 0.0, 9000.0, 4200.0),
         view_bounds: Some((0.0, 0.0, 9000.0, 4200.0)),
         raw_entity_count: 15,
-        diagnostics: ImportDiagnostics { geometry_count: 9, closed_count: 4, block_count: 2, text_count: 4, ignored_layer_count: 1, unsupported_count: 0 },
+        diagnostics: ImportDiagnostics { geometry_count: 9, closed_count: 4, block_count: 2, text_count: 4, ignored_layer_count: 1, unsupported_count: 0, ..Default::default() },
         note: "内置示例图纸（单位 mm）".into(),
         scale: 0.001, unit_source: UnitSource::Manual, unit_label: "mm".into(),
         insunits_code: None,
@@ -1987,8 +2170,10 @@ pub enum UncertainKind {
     UnitInferred,
     /// 未识别出任何几何图元
     NoGeometry,
-    /// 含不支持实体（天正代理等），可能漏量
+    /// 含不支持实体，可能漏量
     UnsupportedEntities,
+    /// 含代理/自定义对象（天正等），须 LCZH 转 T3 后重导
+    ProxyObjects,
     /// 近闭合但未闭合的多段线（首尾间隙 <= 1cm），面积未计入
     UnclosedRing,
     /// 被判非计量图层却含闭合环/图块，可能误排除
@@ -2006,6 +2191,7 @@ impl UncertainKind {
             Self::UnitInferred => "单位待确认",
             Self::NoGeometry => "无几何",
             Self::UnsupportedEntities => "不支持实体",
+            Self::ProxyObjects => "代理/自定义对象",
             Self::UnclosedRing => "未闭合",
             Self::NonQuantifiableWithGeometry => "非计量层含几何",
             Self::UnclassifiedLayer => "未分类图层",
@@ -2059,8 +2245,14 @@ pub fn uncertain_items(doc: &CadDocument) -> Vec<UncertainItem> {
     }
     if doc.diagnostics.unsupported_count > 0 {
         push(UnsupportedEntities, Warning, None,
-            format!("{} 个实体不支持解析（代理实体/曲面等），可能漏量", doc.diagnostics.unsupported_count),
+            format!("{} 个实体不支持解析（曲面等），可能漏量", doc.diagnostics.unsupported_count),
             doc.diagnostics.unsupported_count, None, None);
+    }
+    let proxy = doc.proxy_detection();
+    if let Some(warning) = &proxy.warning {
+        push(ProxyObjects, Warning, None,
+            warning.clone(),
+            proxy.total_proxy_count().max(1), None, None);
     }
 
     // 未闭合：首尾间隙 <= 1cm 的开放多段线，疑似漏闭合的环（面积未计入）
@@ -2680,6 +2872,97 @@ mod tests {
         assert!(!has_pixel(&pm, b0, is_red));
         assert!(!has_pixel(&pm, b1, is_teal));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn proxy_class_classify_and_warning_text() {
+        assert!(is_tangent_like_class("TCH_WALL", "TDbWall", "Tangent"));
+        assert!(is_tangent_like_class("TCH_DIMENSION2", "", ""));
+        assert!(is_tangent_like_class("SOME", "TDbDoor", ""));
+        assert!(is_tangent_like_class("X", "Y", "TArch2014"));
+        assert!(!is_tangent_like_class("ACDBDICTIONARYWDFLT", "AcDbDictionaryWithDefault", "ObjectDBX Classes"));
+        assert!(!is_tangent_like_class("WALL", "AcDbLine", ""));
+
+        // 无代理/无实例自定义类 -> 无警告
+        assert!(proxy_warning_text(0, 0, &[]).is_none());
+        let no_instance = vec![CustomClassInfo {
+            record_name: "TCH_WALL".into(), instance_count: 0, is_tangent_like: true,
+            ..Default::default()
+        }];
+        assert!(proxy_warning_text(0, 0, &no_instance).is_none());
+        // 天正类带实例 -> LCZH 警告
+        let tangent = vec![CustomClassInfo {
+            record_name: "TCH_WALL".into(), class_name: "TDbWall".into(),
+            application_name: "Tangent".into(), instance_count: 36,
+            is_entity: true, is_tangent_like: true,
+        }];
+        let w = proxy_warning_text(2, 1, &tangent).unwrap();
+        assert!(w.contains("2 个代理实体"), "{w}");
+        assert!(w.contains("TCH_WALL×36"), "{w}");
+        assert!(w.contains("LCZH") && w.contains("T3"), "{w}");
+        // 非天正自定义类 -> 通用指引，不提 LCZH
+        let other = vec![CustomClassInfo {
+            record_name: "MY_CUSTOM".into(), instance_count: 3, ..Default::default()
+        }];
+        let w = proxy_warning_text(0, 0, &other).unwrap();
+        assert!(!w.contains("LCZH"), "{w}");
+
+        // 文本扫描整行匹配
+        let text = "  0\nACAD_PROXY_ENTITY\n  8\nWALL\n  0\nACAD_PROXY_OBJECT\nACAD_PROXY_ENTITY_X\n";
+        assert_eq!(scan_dxf_text_for_proxy(text), (1, 1));
+    }
+
+    #[test]
+    fn load_dxf_with_proxy_entity_and_tangent_class() {
+        // 最小 DXF：CLASSES 登记天正墙类 + ENTITIES 一条线 + 一个代理实体
+        let text = concat!(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nCLASSES\n",
+            "  0\nCLASS\n  1\nTCH_WALL\n  2\nTDbWall\n  3\nTangent\n 90\n     0\n 91\n    36\n280\n     0\n281\n     1\n",
+            "  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nTABLES\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nBLOCKS\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nENTITIES\n",
+            "  0\nLINE\n  8\nWALL\n 10\n0.0\n 20\n0.0\n 11\n9000.0\n 21\n0.0\n",
+            "  0\nACAD_PROXY_ENTITY\n  5\n2A\n330\n1F\n100\nAcDbEntity\n  8\nWALL\n100\nAcDbProxyEntity\n 90\n   498\n 91\n   500\n 92\n     0\n 93\n     0\n 94\n     0\n",
+            "  0\nENDSEC\n  0\nEOF\n",
+        );
+        let path = std::env::temp_dir().join("gcsp_proxy_test.dxf");
+        std::fs::write(&path, text).unwrap();
+        let doc = load_cad_file(&path).expect("load proxy dxf");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(doc.diagnostics.proxy_entity_count, 1, "{:?}", doc.diagnostics);
+        assert_eq!(doc.diagnostics.unsupported_count, 0, "代理实体单独计数不算 unsupported");
+        assert_eq!(doc.diagnostics.custom_classes.len(), 1);
+        assert_eq!(doc.diagnostics.custom_classes[0].record_name, "TCH_WALL");
+        assert!(doc.diagnostics.custom_classes[0].is_tangent_like);
+        let warning = doc.diagnostics.proxy_warning.clone().expect("proxy warning");
+        assert!(warning.contains("LCZH"), "{warning}");
+        assert!(doc.note.contains("LCZH"), "{}", doc.note);
+        let det = doc.proxy_detection();
+        assert!(det.has_proxy() && det.tangent_like && det.needs_attention());
+        // 待确认队列含代理项
+        assert!(uncertain_items(&doc).iter().any(|i| i.kind == UncertainKind::ProxyObjects));
+        // 诊断可序列化往返（存入 .gcsp 图纸快照）
+        let restored = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(restored.diagnostics.proxy_entity_count, 1);
+        assert!(restored.diagnostics.proxy_warning.is_some());
+    }
+
+    #[test]
+    fn old_json_diagnostics_proxy_defaults() {
+        // 旧 .gcsp 诊断无代理字段 -> 默认 0/空/None，不误报
+        let doc = build_demo_drawing();
+        let mut v: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        let diag = v["diagnostics"].as_object_mut().unwrap();
+        for k in ["proxy_entity_count", "proxy_object_count", "custom_classes", "proxy_warning"] {
+            diag.remove(k);
+        }
+        let restored = CadDocument::from_json(&v.to_string()).unwrap();
+        assert_eq!(restored.diagnostics.proxy_entity_count, 0);
+        assert!(restored.diagnostics.custom_classes.is_empty());
+        assert!(restored.diagnostics.proxy_warning.is_none());
+        assert!(!restored.proxy_detection().needs_attention());
     }
 
     #[test]

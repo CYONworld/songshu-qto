@@ -374,7 +374,7 @@ pub fn build_custom_project(name: String, selected: [bool; 9], expr_d: u8, total
         rows.push(CalcRow::group(0, Specialty::Civil, "分部工程一"));
         rows.push(CalcRow::item(1, Specialty::Civil, "", "新算量项目", "1.0*1.0", "1", "m³", ""));
     }
-    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new(), mappings: Vec::new(), custom_templates: Vec::new() }
+    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new(), mappings: Vec::new(), custom_templates: Vec::new(), parameters: crate::default_parameters() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

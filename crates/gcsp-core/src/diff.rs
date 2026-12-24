@@ -240,6 +240,7 @@ mod tests {
             measurements: vec![m1, m2],
             mappings: Vec::new(),
             custom_templates: Vec::new(),
+            parameters: Vec::new(),
         }
     }
 

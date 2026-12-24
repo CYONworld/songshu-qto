@@ -3,7 +3,7 @@
 //! 单位冲突（明显不一致时）、负数异常，以及求值错误/前向引用。
 
 use crate::formula::{collect_vars, parse_formula, BinOp, Expr};
-use crate::{builtin_constants, evaluate_tree, ProjectDoc, RowKind};
+use crate::{builtin_constants, evaluate_tree, validate_parameters, ProjectDoc, RowKind};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +328,43 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
         }
     }
 
+    // ---- 工程参数表：校验 + 与内置常量/量测 id 冲突 ----
+    for problem in validate_parameters(&doc.parameters) {
+        issues.push(Issue::new(
+            IssueSeverity::Error,
+            IssueKind::DuplicateVarName,
+            None,
+            "",
+            format!("工程参数表: {problem}"),
+        ));
+    }
+    let mut param_names: HashSet<String> = HashSet::new();
+    for param in &doc.parameters {
+        let name = param.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        param_names.insert(name.to_string());
+        if builtin_names.contains(name) || meas_ids.contains(name) {
+            issues.push(Issue::new(
+                IssueSeverity::Error,
+                IssueKind::DuplicateVarName,
+                None,
+                name,
+                format!("工程参数 '{name}' 与内置常量/量测 id 同名，公式引用将不确定"),
+            ));
+        }
+        if param.value < -1e-9 {
+            issues.push(Issue::new(
+                IssueSeverity::Warning,
+                IssueKind::NegativeValue,
+                None,
+                name,
+                format!("工程参数 '{name}' 数值为负: {}", param.value),
+            ));
+        }
+    }
+
     // 引用代码与保留名冲突
     for (idx, row) in doc.rows.iter().enumerate() {
         if row.kind != RowKind::Item {
@@ -340,13 +377,13 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
         let is_rtag = vn.len() > 1
             && (vn.starts_with('R') || vn.starts_with('r'))
             && vn[1..].chars().all(|c| c.is_ascii_digit());
-        if meas_ids.contains(vn) || builtin_names.contains(vn) || is_rtag || vn.eq_ignore_ascii_case("PI") {
+        if meas_ids.contains(vn) || builtin_names.contains(vn) || param_names.contains(vn) || is_rtag || vn.eq_ignore_ascii_case("PI") {
             issues.push(Issue::new(
                 IssueSeverity::Error,
                 IssueKind::DuplicateVarName,
                 Some(idx),
                 vn,
-                format!("{} 的引用代码 '{vn}' 与量测 id/内置常量/行号保留名冲突", row_display(doc, idx)),
+                format!("{} 的引用代码 '{vn}' 与量测 id/内置常量/工程参数/行号保留名冲突", row_display(doc, idx)),
             ));
         }
     }
@@ -355,6 +392,17 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
     let mut var_dims: HashMap<String, Option<Dim>> = HashMap::new();
     for (k, _, u) in builtin_constants() {
         var_dims.insert(k.to_string(), unit_dim(u));
+    }
+    for param in &doc.parameters {
+        let name = param.name.trim();
+        if !name.is_empty() {
+            let dim = if param.unit.trim().is_empty() || param.unit.trim() == "-" {
+                Some(DIMLESS)
+            } else {
+                unit_dim(&param.unit)
+            };
+            var_dims.insert(name.to_string(), dim);
+        }
     }
     for m in &doc.measurements {
         var_dims.insert(m.id.clone(), unit_dim(&m.unit));
@@ -423,7 +471,7 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                         if !seen.insert(r.clone()) {
                             continue;
                         }
-                        if r.eq_ignore_ascii_case("PI") || builtin_names.contains(&r) || meas_ids.contains(&r) {
+                        if r.eq_ignore_ascii_case("PI") || builtin_names.contains(&r) || meas_ids.contains(&r) || param_names.contains(&r) {
                             continue;
                         }
                         if let Some(&owner) = var_owner.get(&r) {
@@ -643,7 +691,27 @@ mod tests {
             measurements: Vec::new(),
             mappings: Vec::new(),
             custom_templates: Vec::new(),
+            parameters: Vec::new(),
         }
+    }
+
+    #[test]
+    fn parameter_refs_are_known_and_conflicts_flagged() {
+        use crate::{default_parameters, ProjectParameter, Specialty};
+        let mut doc = doc_with(vec![CalcRow::item(
+            1, Specialty::Civil, "", "墙", "42*层高*墙厚*保温系数", "1", "m³", "",
+        )]);
+        doc.parameters = default_parameters();
+        let issues = check_project(&doc);
+        assert!(
+            !issues.iter().any(|i| i.kind == IssueKind::UnknownVariable),
+            "参数引用不应报未知变量: {issues:?}"
+        );
+        // 参数与内置常量同名 + 重名 -> 报错
+        doc.parameters.push(ProjectParameter::new("Φ20", 1.0, "kg/m"));
+        doc.parameters.push(ProjectParameter::new("层高", 3.3, "m"));
+        let issues = check_project(&doc);
+        assert!(issues.iter().filter(|i| i.kind == IssueKind::DuplicateVarName).count() >= 2, "{issues:?}");
     }
 
     fn kinds(issues: &[Issue]) -> Vec<IssueKind> {
