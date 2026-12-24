@@ -8,6 +8,7 @@ use gcsp_cad::{
     screen_to_world, view_transform, CadDocument, CadRenderOptions, ComponentCategory,
     LayerSemantic,
 };
+use gcsp_core::takeoff;
 use gcsp_core::templates::{build_custom_project, WizardKind, DIVISION_OPTIONS};
 use gcsp_core::{
     builtin_constants, evaluate_tree, CalcRow, EvalRowOutput, MeasureKind, MeasurementRecord,
@@ -462,6 +463,8 @@ impl GcspApp {
                     source_measurement_id: existing.source_measurement_id,
                     source_label: existing.source_label,
                     manual_override,
+                    gen_key: existing.gen_key,
+                    gen_hash: existing.gen_hash,
                 };
                 self.is_dirty = true;
                 self.recalc_cache();
@@ -661,8 +664,12 @@ impl GcspApp {
         if sums.is_empty() {
             self.status_text = "未识别到可计量构件（墙/柱/梁/门窗图层为空或被忽略）".into(); return;
         }
+        if takeoff::has_legacy_rows(&self.doc.rows, MARK) {
+            self.status_text = "表中有旧版自动生成行（可能含默认墙高/墙厚）。为避免误删手改内容和重复计量，请核对后手动删除这些行，再重新生成".into();
+            return;
+        }
         self.push_undo();
-        self.doc.rows.retain(|r| !r.note.contains(MARK));
+        let key = |tail: &str| format!("gen:{d_id}:{tail}");
         // 复用或新建汇总量测：同标签更新数值，避免重复堆叠
         let mut mk_meas = |doc: &mut ProjectDoc, layer: &str, kind: MeasureKind, val: f64, unit: &str, label: String| -> MeasurementRecord {
             if let Some(m) = doc.measurements.iter_mut().find(|m| m.label == label) {
@@ -686,6 +693,7 @@ impl GcspApp {
         let mut rows: Vec<CalcRow> = Vec::new();
         let mut grp = CalcRow::group(0, Specialty::Civil, "图纸构件算量（自动生成）");
         grp.note = format!("{MARK} 来源图纸 {d_id}；参数占位请按实际修改，改公式后标人工覆盖");
+        takeoff::stamp(&mut grp, key("root"));
         rows.push(grp);
         let mut item_cnt = 0usize;
         for sum in &sums {
@@ -694,61 +702,60 @@ impl GcspApp {
             let layer_list = sum.layers.join("/");
             let mut g = CalcRow::group(1, Specialty::Civil, format!("{}工程（图层 {}）", cat.label(), layer_list));
             g.note = MARK.into();
+            let cat_key = key(&format!("root:{cat:?}"));
+            takeoff::stamp(&mut g, cat_key.clone());
             rows.push(g);
-            let mut add = |rows: &mut Vec<CalcRow>, name: String, formula: String, unit: &str, note: &str, meas: &MeasurementRecord| {
+            let mut add = |rows: &mut Vec<CalcRow>, item: &str, name: String, formula: String, unit: &str, note: &str, meas: &MeasurementRecord| {
                 let mut r = CalcRow::item_from_measurement(2, Specialty::Civil, name, formula, unit,
                     format!("{MARK} {note}"), meas);
                 r.source_label = Some(meas.label.clone());
+                takeoff::stamp(&mut r, format!("{cat_key}:{item}"));
                 rows.push(r);
             };
             match cat {
                 ComponentCategory::Wall => {
                     if sum.total_length_m > 1e-6 {
+                        // 图线总长含双线墙两侧边线和端头，不是墙长：只用于回图定位，不进公式
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.total_length_m, "m",
-                            format!("{d_id} / 墙体汇总[{layer_list}] / 总长"));
-                        add(&mut rows, "墙体砌筑体积".into(),
-                            format!("{}[墙体总长]*2.8[墙高,请按实际改]*0.24[墙厚,请按实际改]", m.id),
-                            "m³", "墙长×墙高×墙厚；门窗洞口另行扣除", &m); item_cnt += 1;
-                        add(&mut rows, "墙体抹灰面积（双面）".into(),
-                            format!("{}[墙体总长]*2.8[墙高,请按实际改]*2[双面]", m.id),
-                            "m²", "双面抹灰，洞口另扣", &m); item_cnt += 1;
+                            format!("{d_id} / 墙体汇总[{layer_list}] / 图线总长(非墙长)"));
+                        add(&mut rows, "volume", "墙体砌筑体积".into(), takeoff::WALL_VOLUME.into(),
+                            "m³", "待填墙中线长/墙高/墙厚；门窗洞口另行扣除", &m); item_cnt += 1;
+                        add(&mut rows, "plaster", "墙体抹灰面积（双面）".into(), takeoff::WALL_PLASTER.into(),
+                            "m²", "待填墙中线长/墙高；洞口另扣", &m); item_cnt += 1;
                     }
                     if sum.closed_area_m2 > 1e-6 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
-                            format!("{d_id} / 墙体汇总[{layer_list}] / 闭合面积({}环)", sum.region_count));
-                        add(&mut rows, format!("墙体闭合面积（{}环）", sum.region_count),
+                            format!("{d_id} / 墙体汇总[{layer_list}] / 闭合面积"));
+                        add(&mut rows, "area", "墙体闭合面积".into(),
                             format!("{}[闭合面积合计]", m.id), "m²", "墙体轮廓闭合环面积合计", &m); item_cnt += 1;
                     }
                 }
                 ComponentCategory::Column => {
                     if sum.closed_area_m2 > 1e-6 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
-                            format!("{d_id} / 柱子汇总[{layer_list}] / 截面合计({}根)", sum.region_count));
-                        add(&mut rows, format!("柱混凝土体积（{}根）", sum.region_count),
-                            format!("{}[柱截面合计]*3.0[柱高,请按实际改]", m.id),
-                            "m³", "截面合计×柱高", &m); item_cnt += 1;
+                            format!("{d_id} / 柱子汇总[{layer_list}] / 截面合计"));
+                        add(&mut rows, "volume", "柱混凝土体积".into(),
+                            takeoff::column_volume(&m.id), "m³", "截面合计×待填柱高", &m); item_cnt += 1;
                         if sum.closed_perimeter_m > 1e-6 {
                             let mp = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.closed_perimeter_m, "m",
                                 format!("{d_id} / 柱子汇总[{layer_list}] / 周长合计"));
-                            add(&mut rows, "柱模板面积".into(),
-                                format!("{}[柱周长合计]*3.0[柱高,请按实际改]", mp.id),
-                                "m²", "周长合计×柱高", &mp); item_cnt += 1;
+                            add(&mut rows, "formwork", "柱模板面积".into(),
+                                takeoff::column_formwork(&mp.id), "m²", "周长合计×待填柱高", &mp); item_cnt += 1;
                         }
                     }
                     let cnt = sum.region_count + sum.block_count;
                     if cnt > 0 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Count, cnt as f64, "根",
                             format!("{d_id} / 柱子汇总[{layer_list}] / 个数"));
-                        add(&mut rows, "柱子个数".into(), format!("{}[柱个数]", m.id), "根", "闭合环+图块计数", &m); item_cnt += 1;
+                        add(&mut rows, "count", "柱子个数".into(), format!("{}[柱个数]", m.id), "根", "闭合环+图块计数", &m); item_cnt += 1;
                     }
                 }
                 ComponentCategory::Beam => {
                     if sum.total_length_m > 1e-6 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.total_length_m, "m",
-                            format!("{d_id} / 梁汇总[{layer_list}] / 总长"));
-                        add(&mut rows, "梁混凝土体积".into(),
-                            format!("{}[梁总长]*0.25[梁宽,请按实际改]*0.5[梁高,请按实际改]", m.id),
-                            "m³", "梁长×宽×高", &m); item_cnt += 1;
+                            format!("{d_id} / 梁汇总[{layer_list}] / 图线总长(非梁长)"));
+                        add(&mut rows, "volume", "梁混凝土体积".into(), takeoff::BEAM_VOLUME.into(),
+                            "m³", "待填梁长/宽/高（图线总长不是梁长）", &m); item_cnt += 1;
                     }
                 }
                 ComponentCategory::DoorWindow => {
@@ -756,35 +763,36 @@ impl GcspApp {
                     if cnt > 0 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Count, cnt as f64, "樘",
                             format!("{d_id} / 门窗汇总[{layer_list}] / 个数"));
-                        add(&mut rows, "门窗个数".into(), format!("{}[门窗个数]", m.id), "樘", "图块+闭合环计数", &m); item_cnt += 1;
+                        add(&mut rows, "count", "门窗个数".into(), format!("{}[门窗个数]", m.id), "樘", "图块+闭合环计数", &m); item_cnt += 1;
                     }
                     if sum.closed_area_m2 > 1e-6 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
                             format!("{d_id} / 门窗汇总[{layer_list}] / 面积合计"));
-                        add(&mut rows, "门窗面积".into(), format!("{}[门窗面积合计]", m.id), "m²", "闭合环面积合计", &m); item_cnt += 1;
+                        add(&mut rows, "area", "门窗面积".into(), format!("{}[门窗面积合计]", m.id), "m²", "闭合环面积合计", &m); item_cnt += 1;
                     }
                 }
                 _ => {
                     if sum.total_length_m > 1e-6 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Length, sum.total_length_m, "m",
                             format!("{d_id} / {}汇总[{layer_list}] / 总长", cat.label()));
-                        add(&mut rows, format!("{}总长", cat.label()), format!("{}[总长]", m.id), "m", "图层线长合计", &m); item_cnt += 1;
+                        add(&mut rows, "length", format!("{}总长", cat.label()), format!("{}[总长]", m.id), "m", "图层线长合计", &m); item_cnt += 1;
                     }
                     if sum.closed_area_m2 > 1e-6 {
                         let m = mk_meas(&mut self.doc, &first_layer, MeasureKind::Area, sum.closed_area_m2, "m²",
-                            format!("{d_id} / {}汇总[{layer_list}] / 闭合面积({}环)", cat.label(), sum.region_count));
-                        add(&mut rows, format!("{}闭合面积（{}环）", cat.label(), sum.region_count),
+                            format!("{d_id} / {}汇总[{layer_list}] / 闭合面积", cat.label()));
+                        add(&mut rows, "area", format!("{}闭合面积", cat.label()),
                             format!("{}[闭合面积合计]", m.id), "m²", "闭合环面积合计", &m); item_cnt += 1;
                     }
                 }
             }
         }
-        let start = self.doc.rows.len();
-        self.doc.rows.extend(rows);
-        self.selected_row_idx = Some(start);
+        let report = takeoff::merge_generated(&mut self.doc.rows, rows, &key("root"));
+        let root = key("root");
+        self.selected_row_idx = self.doc.rows.iter().position(|r| r.gen_key.as_deref() == Some(root.as_str()));
+        let start = self.selected_row_idx.unwrap_or(0);
         self.tab = WorkspaceTab::TreeTable;
         self.recalc_cache(); self.load_row_into_draft(start);
-        self.status_text = format!("已按构件生成计算式 {item_cnt} 项（墙/柱/梁/门窗分组，参数占位请按实际改；重复生成自动替换旧行）");
+        self.status_text = format!("已按构件生成 {item_cnt} 项：新增 {}、更新 {}、保留手改 {}。含“待填_”的行请换成实际数值后才计量", report.added, report.updated, report.kept_edited);
     }
     fn cad_scale_len(&self) -> f64 { if self.cad_mm_to_m { 0.001 } else { 1.0 } }
 }
@@ -1226,12 +1234,12 @@ impl Component for GcspApp {
                     let meas = MeasurementRecord {
                         id: m_id.clone(), drawing_id: d_id.clone(), layer: lname.clone(),
                         kind: MeasureKind::Length, raw_value: len_m, unit: "m".into(),
-                        label: format!("{d_id} / {lname} / 线长({cnt}根)"),
+                        label: format!("{d_id} / {lname} / 图线总长({cnt}根,非构件长)"),
                     };
                     self.doc.measurements.push(meas.clone());
                     let (pos, lvl, spec) = self.target_insert_pos_and_level();
                     self.doc.rows.insert(pos, CalcRow::item_from_measurement(
-                        lvl, spec, format!("{}图层[{lname}]线长", classify_layer_category(&lname).label()), format!("{m_id}[{}]", meas.label), "m", "图纸关联-可定位", &meas,
+                        lvl, spec, format!("{}图层[{lname}]线长", classify_layer_category(&lname).label()), format!("{m_id}[图线总长]"), "m", "图纸关联-可定位", &meas,
                     ));
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
                     self.focus_cad_layer(&lname.clone()); self.rerender_cad_preview();
@@ -1261,8 +1269,8 @@ impl Component for GcspApp {
                         };
                         self.doc.measurements.push(meas_peri.clone());
                         self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间地面({lname}#{gno})"), format!("{m_area_id}[面积]"), "m²", "图纸关联-可定位", &meas_area)); pos += 1;
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间踢脚线({lname}#{gno})"), format!("({m_peri_id}[周长]-0.9[门])*0.15[高]"), "m²", "图纸关联-可定位", &meas_peri)); pos += 1;
-                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间墙面涂料({lname}#{gno})"), format!("{m_peri_id}[周长]*2.8[净高]-0.9*2.1[门]-1.8*1.5[窗]"), "m²", "图纸关联-可定位", &meas_peri));
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间踢脚线({lname}#{gno})"), takeoff::room_skirting(&m_peri_id), "m²", "图纸关联-可定位", &meas_peri)); pos += 1;
+                        self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, Specialty::Decoration, format!("房间墙面涂料({lname}#{gno})"), takeoff::room_paint(&m_peri_id), "m²", "图纸关联-可定位", &meas_peri));
                     } else {
                         self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("{}闭合面积({lname}#{gno})", classify_layer_category(&lname).label()), format!("{m_area_id}[{}]", meas_area.label), "m²", "图纸关联-可定位", &meas_area));
                     }
@@ -1283,7 +1291,7 @@ impl Component for GcspApp {
                     };
                     self.doc.measurements.push(meas.clone());
                     let (pos, lvl, spec) = self.target_insert_pos_and_level();
-                    self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("{}图块[{bname}]", classify_layer_category(&lname).label()), format!("{m_id}[{}]", meas.label), "个", "图纸关联-可定位", &meas));
+                    self.doc.rows.insert(pos, CalcRow::item_from_measurement(lvl, spec, format!("{}图块[{bname}]", classify_layer_category(&lname).label()), format!("{m_id}[图块数]"), "个", "图纸关联-可定位", &meas));
                     self.selected_row_idx = Some(pos); self.recalc_cache(); self.load_row_into_draft(pos);
                     self.focus_cad_layer(&lname.clone()); self.rerender_cad_preview();
                     self.status_text = format!("已入表并建立来源追溯: {}", meas.label);

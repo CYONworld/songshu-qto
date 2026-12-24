@@ -9,7 +9,13 @@ use std::process::Command;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CadPrimitive {
     Line { layer: String, x1: f64, y1: f64, x2: f64, y2: f64, color_idx: i16 },
-    Polyline { layer: String, pts: Vec<(f64, f64)>, closed: bool, color_idx: i16 },
+    Polyline {
+        layer: String, pts: Vec<(f64, f64)>, closed: bool, color_idx: i16,
+        /// DXF 凸度：bulges[i] 作用于 pts[i] -> pts[i+1]（闭合时末点 -> 首点）。
+        /// tan(圆心角/4)，正值逆时针；0 为直线。旧工程文件无此字段。
+        #[serde(default)]
+        bulges: Vec<f64>,
+    },
     Circle { layer: String, cx: f64, cy: f64, r: f64, color_idx: i16 },
     Arc { layer: String, cx: f64, cy: f64, r: f64, start_deg: f64, end_deg: f64, color_idx: i16 },
 }
@@ -176,8 +182,9 @@ impl CadDocument {
         let mut geom_by_layer: BTreeMap<String, Vec<((f64, f64), (f64, f64, f64, f64))>> = BTreeMap::new();
         for prim in &self.primitives {
             match prim {
-                CadPrimitive::Polyline { layer, pts, closed: true, .. } if pts.len() >= 3 => {
-                    geom_by_layer.entry(layer.clone()).or_default().push((polygon_centroid(pts), points_bounds(pts)));
+                CadPrimitive::Polyline { layer, pts, closed: true, bulges, .. } if calc_poly_metrics(pts, bulges, true).1 > 1e-6 => {
+                    let path = tessellate(pts, bulges, true);
+                    geom_by_layer.entry(layer.clone()).or_default().push((polygon_centroid(&path), points_bounds(&path)));
                 }
                 CadPrimitive::Circle { layer, cx, cy, r, .. } => {
                     geom_by_layer.entry(layer.clone()).or_default()
@@ -630,31 +637,35 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
             EntityType::LwPolyline(poly) => {
                 diag.geometry_count += 1;
                 let pts: Vec<(f64, f64)> = poly.vertices.iter().map(|v| (v.x, v.y)).collect();
+                let bulges: Vec<f64> = poly.vertices.iter().map(|v| v.bulge).collect();
                 if pts.len() >= 2 {
-                    for &(x, y) in &pts { expand_pt(x, y); }
                     let closed = poly.is_closed();
-                    let (peri, area) = calc_poly_metrics(&pts, closed);
+                    let path = tessellate(&pts, &bulges, closed);
+                    for &(x, y) in &path { expand_pt(x, y); }
+                    let (peri, area) = calc_poly_metrics(&pts, &bulges, closed);
                     stat.total_length_raw += peri;
                     if closed && area > 1e-6 {
                         diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&pts), points_bounds(&pts)));
+                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&path), points_bounds(&path)));
                     }
-                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx });
+                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx, bulges });
                 }
             }
             EntityType::Polyline(poly) => {
                 diag.geometry_count += 1;
                 let pts: Vec<(f64, f64)> = poly.vertices().map(|v| (v.location.x, v.location.y)).collect();
+                let bulges: Vec<f64> = poly.vertices().map(|v| v.bulge).collect();
                 if pts.len() >= 2 {
-                    for &(x, y) in &pts { expand_pt(x, y); }
                     let closed = poly.is_closed();
-                    let (peri, area) = calc_poly_metrics(&pts, closed);
+                    let path = tessellate(&pts, &bulges, closed);
+                    for &(x, y) in &path { expand_pt(x, y); }
+                    let (peri, area) = calc_poly_metrics(&pts, &bulges, closed);
                     stat.total_length_raw += peri;
                     if closed && area > 1e-6 {
                         diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&pts), points_bounds(&pts)));
+                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&path), points_bounds(&path)));
                     }
-                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx });
+                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx, bulges });
                 }
             }
             EntityType::Circle(c) => {
@@ -716,8 +727,8 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
 pub fn build_demo_drawing() -> CadDocument {
     let mut layers = BTreeMap::new();
     let primitives = vec![
-        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(0.0, 0.0), (5400.0, 0.0), (5400.0, 4200.0), (0.0, 4200.0)], closed: true, color_idx: 4 },
-        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(5400.0, 0.0), (9000.0, 0.0), (9000.0, 4200.0), (5400.0, 4200.0)], closed: true, color_idx: 4 },
+        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(0.0, 0.0), (5400.0, 0.0), (5400.0, 4200.0), (0.0, 4200.0)], closed: true, color_idx: 4, bulges: vec![] },
+        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(5400.0, 0.0), (9000.0, 0.0), (9000.0, 4200.0), (5400.0, 4200.0)], closed: true, color_idx: 4, bulges: vec![] },
         CadPrimitive::Line { layer: "WALL".into(), x1: 0.0, y1: 0.0, x2: 9000.0, y2: 0.0, color_idx: 7 },
         CadPrimitive::Line { layer: "WALL".into(), x1: 0.0, y1: 4200.0, x2: 9000.0, y2: 4200.0, color_idx: 7 },
         CadPrimitive::Line { layer: "WALL".into(), x1: 0.0, y1: 0.0, x2: 0.0, y2: 4200.0, color_idx: 7 },
@@ -768,18 +779,53 @@ pub fn build_demo_drawing() -> CadDocument {
     }
 }
 
-fn calc_poly_metrics(pts: &[(f64, f64)], closed: bool) -> (f64, f64) {
-    let mut peri = 0.0;
-    for w in pts.windows(2) { peri += ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt(); }
-    let mut area = 0.0;
-    if closed && pts.len() >= 3 {
-        let first = pts[0]; let last = *pts.last().unwrap();
-        peri += ((first.0 - last.0).powi(2) + (first.1 - last.1).powi(2)).sqrt();
-        let mut s = 0.0;
-        for i in 0..pts.len() { let j = (i + 1) % pts.len(); s += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1; }
-        area = s.abs() * 0.5;
+/// 返回 (周长, 面积)。圆弧段按解析公式计算（弧长 + 弓形面积），不做折线近似。
+pub fn calc_poly_metrics(pts: &[(f64, f64)], bulges: &[f64], closed: bool) -> (f64, f64) {
+    let n = pts.len();
+    if n < 2 { return (0.0, 0.0); }
+    let segs = if closed { n } else { n - 1 };
+    let (mut peri, mut twice_chord_area, mut arc_area) = (0.0, 0.0, 0.0);
+    for i in 0..segs {
+        let (p, q) = (pts[i], pts[(i + 1) % n]);
+        let chord = (q.0 - p.0).hypot(q.1 - p.1);
+        twice_chord_area += p.0 * q.1 - q.0 * p.1;
+        let b = bulges.get(i).copied().unwrap_or(0.0);
+        if b.abs() < 1e-12 || chord < 1e-12 { peri += chord; continue; }
+        let theta = 4.0 * b.atan(); // 带符号圆心角
+        let r = chord * (1.0 + b * b) / (4.0 * b.abs());
+        peri += r * theta.abs();
+        arc_area += 0.5 * r * r * (theta - theta.sin());
     }
+    let area = if closed { (0.5 * twice_chord_area + arc_area).abs() } else { 0.0 };
     (peri, area)
+}
+
+/// 把带凸度的多段线离散为折线（每段圆心角不超过 2°）。
+/// 只用于显示、范围和标注位置，算量一律用 calc_poly_metrics。
+pub fn tessellate(pts: &[(f64, f64)], bulges: &[f64], closed: bool) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    if n < 2 { return pts.to_vec(); }
+    let segs = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..segs {
+        let (p, q) = (pts[i], pts[(i + 1) % n]);
+        out.push(p);
+        let b = bulges.get(i).copied().unwrap_or(0.0);
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+        if b.abs() < 1e-12 || dx.hypot(dy) < 1e-12 { continue; }
+        // 圆心 = 弦中点沿左法向偏移 (1-b²)/(4b) 倍弦长
+        let k = (1.0 - b * b) / (4.0 * b);
+        let (cx, cy) = ((p.0 + q.0) * 0.5 - dy * k, (p.1 + q.1) * 0.5 + dx * k);
+        let (a0, r) = ((p.1 - cy).atan2(p.0 - cx), (p.0 - cx).hypot(p.1 - cy));
+        let theta = 4.0 * b.atan();
+        let steps = (theta.abs() / 2.0_f64.to_radians()).ceil().max(1.0) as usize;
+        for s in 1..steps {
+            let a = a0 + theta * s as f64 / steps as f64;
+            out.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    if !closed { out.push(pts[n - 1]); }
+    out
 }
 
 
@@ -819,7 +865,8 @@ fn primitive_sample_points(prim: &CadPrimitive, out: &mut Vec<(f64, f64)>) {
         CadPrimitive::Line { x1, y1, x2, y2, .. } => {
             out.push((*x1, *y1)); out.push((*x2, *y2)); out.push(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
         }
-        CadPrimitive::Polyline { pts, .. } => {
+        CadPrimitive::Polyline { pts, bulges, closed, .. } => {
+            let pts = tessellate(pts, bulges, *closed);
             // 长多段线抽样，避免单条线主导分位数
             let step = (pts.len() / 16).max(1);
             for p in pts.iter().step_by(step) { out.push(*p); }
@@ -1060,7 +1107,8 @@ pub fn render_cad_preview_png_ex(
         let mut pb = tiny_skia::PathBuilder::new();
         match prim {
             CadPrimitive::Line { x1, y1, x2, y2, .. } => { let p1 = to_s(*x1, *y1); let p2 = to_s(*x2, *y2); pb.move_to(p1.0, p1.1); pb.line_to(p2.0, p2.1); }
-            CadPrimitive::Polyline { pts, closed, .. } => {
+            CadPrimitive::Polyline { pts, closed, bulges, .. } => {
+                let pts = tessellate(pts, bulges, *closed);
                 if let Some((x0, y0)) = pts.first() {
                     let p0 = to_s(*x0, *y0); pb.move_to(p0.0, p0.1);
                     for &(x, y) in pts.iter().skip(1) { let p = to_s(x, y); pb.line_to(p.0, p.1); }
@@ -1394,5 +1442,69 @@ mod tests {
         assert_eq!(door.block_count, 2);
         // NOTE 标注层不参与
         assert!(sums.iter().all(|c| c.category != ComponentCategory::Annotation));
+    }
+}
+
+#[cfg(test)]
+mod bulge_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    const SQ: [(f64, f64); 4] = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+    fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 }
+
+    #[test]
+    fn outward_and_inward_semicircle() {
+        let (p, a) = calc_poly_metrics(&SQ, &[0.0, 1.0, 0.0, 0.0], true);
+        assert!(close(p, 6.0 + PI) && close(a, 4.0 + PI / 2.0), "{p} {a}");
+        let (p, a) = calc_poly_metrics(&SQ, &[0.0, -1.0, 0.0, 0.0], true);
+        assert!(close(p, 6.0 + PI) && close(a, 4.0 - PI / 2.0), "{p} {a}");
+    }
+
+    #[test]
+    fn clockwise_ring_gives_same_area() {
+        let cw = [(0.0, 0.0), (0.0, 2.0), (2.0, 2.0), (2.0, 0.0)];
+        // 右边仍向外鼓：顺时针走向时凸度为负
+        let (_, a) = calc_poly_metrics(&cw, &[0.0, 0.0, -1.0, 0.0], true);
+        assert!(close(a, 4.0 + PI / 2.0), "{a}");
+    }
+
+    #[test]
+    fn two_vertex_circle_closing_bulge_and_open_path() {
+        let (p, a) = calc_poly_metrics(&[(0.0, 0.0), (2.0, 0.0)], &[1.0, 1.0], true);
+        assert!(close(p, 2.0 * PI) && close(a, PI), "{p} {a}");
+        let (p, a) = calc_poly_metrics(&[(0.0, 0.0), (2.0, 0.0)], &[1.0, 1.0], false);
+        assert!(close(p, PI) && close(a, 0.0), "{p} {a}");
+    }
+
+    #[test]
+    fn tessellation_matches_exact_geometry() {
+        for b in [1.0, -1.0, 0.4142135623730951, 2.0] {
+            let bulges = [0.0, b, 0.0, 0.0];
+            let path = tessellate(&SQ, &bulges, true);
+            let (p0, a0) = calc_poly_metrics(&SQ, &bulges, true);
+            let (p1, a1) = calc_poly_metrics(&path, &[], true);
+            assert!((p0 - p1).abs() / p0 < 1e-3 && (a0 - a1).abs() / a0 < 1e-3, "b={b}: {a0} {a1}");
+        }
+    }
+
+    #[test]
+    fn dxf_import_keeps_arcs() {
+        let mut d = Drawing::new();
+        d.header.version = dxf::enums::AcadVersion::R2013;
+        let mut poly = dxf::entities::LwPolyline::default();
+        poly.vertices = [(0.0, 0.0, 0.0), (2000.0, 0.0, 1.0), (2000.0, 2000.0, 0.0), (0.0, 2000.0, 0.0)]
+            .iter().map(|&(x, y, bulge)| dxf::LwPolylineVertex { x, y, bulge, ..Default::default() }).collect();
+        poly.set_is_closed(true);
+        d.add_entity(dxf::entities::Entity::new(EntityType::LwPolyline(poly)));
+        let path = std::env::temp_dir().join("gcsp_bulge_test.dxf");
+        d.save_file(&path).unwrap();
+        let doc = load_cad_file(&path).unwrap();
+        let reg = &doc.layers.values().find(|l| !l.closed_regions.is_empty()).unwrap().closed_regions[0];
+        assert!((reg.area_raw - (4.0e6 + PI * 1.0e6 / 2.0)).abs() < 1e-3, "{}", reg.area_raw);
+        assert!((reg.bounds.2 - 3000.0).abs() < 1.0, "{:?}", reg.bounds);
+        let back = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
+        assert!(matches!(&back.primitives[0], CadPrimitive::Polyline { bulges, .. } if bulges[1] == 1.0));
+        let _ = std::fs::remove_file(&path);
     }
 }

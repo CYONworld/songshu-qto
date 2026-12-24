@@ -1,4 +1,5 @@
 pub mod formula;
+pub mod takeoff;
 pub mod templates;
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,11 @@ pub struct CalcRow {
     pub source_label: Option<String>,
     #[serde(default)]
     pub manual_override: bool,
+    /// 自动生成行的稳定键与生成时内容指纹；两者用于判断用户是否改过
+    #[serde(default)]
+    pub gen_key: Option<String>,
+    #[serde(default)]
+    pub gen_hash: Option<String>,
 }
 
 fn default_count() -> String { "1".into() }
@@ -86,7 +92,7 @@ impl CalcRow {
             kind: RowKind::Group, level: level.min(3), collapsed: false, specialty,
             var_name: String::new(), name: name.into(), formula: String::new(),
             count_expr: String::new(), unit: String::new(), note: String::new(),
-            source_measurement_id: None, source_label: None, manual_override: false,
+            source_measurement_id: None, source_label: None, manual_override: false, gen_key: None, gen_hash: None,
         }
     }
 
@@ -98,7 +104,7 @@ impl CalcRow {
             kind: RowKind::Item, level: level.min(3), collapsed: false, specialty,
             var_name: var_name.into(), name: name.into(), formula: formula.into(),
             count_expr: count_expr.into(), unit: unit.into(), note: note.into(),
-            source_measurement_id: None, source_label: None, manual_override: false,
+            source_measurement_id: None, source_label: None, manual_override: false, gen_key: None, gen_hash: None,
         }
     }
 
@@ -113,7 +119,7 @@ impl CalcRow {
             count_expr: "1".into(), unit: unit.into(), note: note.into(),
             source_measurement_id: Some(meas.id.clone()),
             source_label: Some(meas.label.clone()),
-            manual_override: false,
+            manual_override: false, gen_key: None, gen_hash: None,
         }
     }
 }

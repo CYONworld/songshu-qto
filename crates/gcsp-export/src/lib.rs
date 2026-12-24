@@ -96,12 +96,18 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
                 .unwrap_or_else(|_| ev.subtotal.as_ref().map(|v| format!("{v}")).unwrap_or_else(|_| "0".into())),
             _ => "0".into(),
         };
+        // 算不出的行（缺参数等）写明原因，不能导出成 0
+        if let Err(ref e) = ev.subtotal {
+            ws_detail.write_with_format(excel_row, 4, format!("未计量：{e}"), &left_fmt).map_err(|e| e.to_string())?;
+        }
         let mut f_qty = Formula::new(&formula_str);
         if let Ok(v) = ev.subtotal {
             f_qty = f_qty.set_result(format!("{v}"));
             *summary_items.entry((row.specialty.label().to_string(), row.name.clone(), row.unit.clone())).or_insert(0.0) += v;
         }
-        ws_detail.write_with_format(excel_row, 4, f_qty, &qty_fmt).map_err(|e| e.to_string())?;
+        if ev.subtotal.is_ok() {
+            ws_detail.write_with_format(excel_row, 4, f_qty, &qty_fmt).map_err(|e| e.to_string())?;
+        }
         ws_detail.write_with_format(excel_row, 5, row.var_name.as_str(), &center_fmt).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(excel_row, 6, row.note.as_str(), &left_fmt).map_err(|e| e.to_string())?;
         // v1.2.0: 来源追溯列（优先可读标签，其次量测 ID 对应标签）+ 人工覆盖列
