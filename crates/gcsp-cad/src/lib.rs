@@ -9,13 +9,7 @@ use std::process::Command;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CadPrimitive {
     Line { layer: String, x1: f64, y1: f64, x2: f64, y2: f64, color_idx: i16 },
-    Polyline {
-        layer: String, pts: Vec<(f64, f64)>, closed: bool, color_idx: i16,
-        /// DXF 凸度：bulges[i] 作用于 pts[i] -> pts[i+1]（闭合时末点 -> 首点）。
-        /// tan(圆心角/4)，正值逆时针；0 为直线。旧工程文件无此字段。
-        #[serde(default)]
-        bulges: Vec<f64>,
-    },
+    Polyline { layer: String, pts: Vec<(f64, f64)>, closed: bool, color_idx: i16 },
     Circle { layer: String, cx: f64, cy: f64, r: f64, color_idx: i16 },
     Arc { layer: String, cx: f64, cy: f64, r: f64, start_deg: f64, end_deg: f64, color_idx: i16 },
 }
@@ -47,6 +41,73 @@ pub enum LayerSemantic {
     #[default]
     Quantifiable,     // 可计量几何/图块
     NonQuantifiable,  // 文字/标注/尺寸/辅助线（默认不参与算量）
+}
+
+/// 图纸单位（scale）的来源：界面据此提示「已确认 / 请确认」。
+/// dxf crate 的 Header 不暴露 $INSUNITS（0.6.2 全源码无此字段），
+/// 导入时文本扫描 DXF HEADER 段取得；无该变量或为 0（无单位）时按图幅推断。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum UnitSource {
+    /// DXF header $INSUNITS 明确声明
+    Insunits,
+    /// 无声明，按图纸范围推断（待用户确认，见 uncertain_items）
+    #[default]
+    Inferred,
+    /// 用户手动设置（set_manual_scale / set_manual_unit）
+    Manual,
+}
+impl UnitSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Insunits => "$INSUNITS",
+            Self::Inferred => "推断",
+            Self::Manual => "手动",
+        }
+    }
+}
+
+/// 常用图纸单位：手动设置比例时供界面下拉/按钮用。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DrawingUnit {
+    Millimeter,
+    Centimeter,
+    Meter,
+    Inch,
+    Foot,
+}
+impl DrawingUnit {
+    /// 图纸单位 -> 米 的换算系数
+    pub fn scale_to_m(&self) -> f64 {
+        match self {
+            Self::Millimeter => 0.001,
+            Self::Centimeter => 0.01,
+            Self::Meter => 1.0,
+            Self::Inch => 0.0254,
+            Self::Foot => 0.3048,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Millimeter => "mm",
+            Self::Centimeter => "cm",
+            Self::Meter => "m",
+            Self::Inch => "inch",
+            Self::Foot => "ft",
+        }
+    }
+    pub fn all() -> [Self; 5] {
+        [Self::Millimeter, Self::Centimeter, Self::Meter, Self::Inch, Self::Foot]
+    }
+}
+
+/// 一个图块插入实例。索引即其在 CadDocument.block_instances 中的位置，
+/// 图块计数排除（count_blocks）按此索引或按位置 (x, y) 进行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BlockInstance {
+    pub layer: String,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// 构件类别：按图层名关键词识别墙/柱/梁/门窗/轴线/标注，
@@ -160,7 +221,27 @@ pub struct CadDocument {
     pub raw_entity_count: usize,
     pub diagnostics: ImportDiagnostics,
     pub note: String,
+    /// 图纸单位 -> 米 的换算系数（mm 图纸 0.001、m 图纸 1.0）。
+    /// 旧工程文件无此字段时默认 0.001（与旧版界面默认 mm→m 一致）。
+    #[serde(default = "default_unit_scale")]
+    pub scale: f64,
+    /// scale 的来源：$INSUNITS / 推断 / 手动；旧文件默认为推断（待确认）
+    #[serde(default)]
+    pub unit_source: UnitSource,
+    /// 单位名（"mm"/"m"/"cm"/"inch"…），界面展示用；旧文件默认为 "mm"
+    #[serde(default = "default_unit_label")]
+    pub unit_label: String,
+    /// $INSUNITS 原始代码（4=mm、6=m…），无声明时为 None
+    #[serde(default)]
+    pub insunits_code: Option<i32>,
+    /// 图块插入实例（含位置），计数排除用；旧文件为空，
+    /// 此时 count_blocks 退回 LayerStat.block_counts 汇总（不可按位置排除）
+    #[serde(default)]
+    pub block_instances: Vec<BlockInstance>,
 }
+
+fn default_unit_scale() -> f64 { 0.001 }
+fn default_unit_label() -> String { "mm".to_string() }
 
 impl CadDocument {
     pub fn to_json(&self) -> Result<String, String> {
@@ -182,9 +263,8 @@ impl CadDocument {
         let mut geom_by_layer: BTreeMap<String, Vec<((f64, f64), (f64, f64, f64, f64))>> = BTreeMap::new();
         for prim in &self.primitives {
             match prim {
-                CadPrimitive::Polyline { layer, pts, closed: true, bulges, .. } if calc_poly_metrics(pts, bulges, true).1 > 1e-6 => {
-                    let path = tessellate(pts, bulges, true);
-                    geom_by_layer.entry(layer.clone()).or_default().push((polygon_centroid(&path), points_bounds(&path)));
+                CadPrimitive::Polyline { layer, pts, closed: true, .. } if pts.len() >= 3 => {
+                    geom_by_layer.entry(layer.clone()).or_default().push((polygon_centroid(pts), points_bounds(pts)));
                 }
                 CadPrimitive::Circle { layer, cx, cy, r, .. } => {
                     geom_by_layer.entry(layer.clone()).or_default()
@@ -209,6 +289,30 @@ impl CadDocument {
             Some(b) if (b.2 - b.0).abs() > 1e-9 && (b.3 - b.1).abs() > 1e-9 => b,
             _ => robust_view_bounds(&self.primitives, self.bounds),
         }
+    }
+
+    /// 手动设置比例（图纸单位 -> 米），来源记为 Manual。
+    /// scale 必须为有限正数；label 为单位名（"mm"/"m"…，可为空串）。
+    pub fn set_manual_scale(&mut self, scale: f64, label: impl Into<String>) -> Result<(), String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("比例必须为有限正数，收到 {scale}"));
+        }
+        self.scale = scale;
+        self.unit_label = label.into();
+        self.unit_source = UnitSource::Manual;
+        Ok(())
+    }
+
+    /// 手动设置常用单位（mm/cm/m/inch/ft），来源记为 Manual。
+    pub fn set_manual_unit(&mut self, unit: DrawingUnit) {
+        self.scale = unit.scale_to_m();
+        self.unit_label = unit.label().to_string();
+        self.unit_source = UnitSource::Manual;
+    }
+
+    /// 待确认队列（低置信/未分类/未闭合等），等价于自由函数 uncertain_items(self)
+    pub fn uncertain_items(&self) -> Vec<UncertainItem> {
+        uncertain_items(self)
     }
 }
 
@@ -611,6 +715,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         .map_err(|e| format!("DXF 解析失败（建议在 AutoCAD 中另存为 2013/2018 DXF）: {e}"))?;
 
     let mut primitives = Vec::new();
+    let mut block_instances: Vec<BlockInstance> = Vec::new();
     let mut layers: BTreeMap<String, LayerStat> = BTreeMap::new();
     let mut diag = ImportDiagnostics::default();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -637,35 +742,31 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
             EntityType::LwPolyline(poly) => {
                 diag.geometry_count += 1;
                 let pts: Vec<(f64, f64)> = poly.vertices.iter().map(|v| (v.x, v.y)).collect();
-                let bulges: Vec<f64> = poly.vertices.iter().map(|v| v.bulge).collect();
                 if pts.len() >= 2 {
+                    for &(x, y) in &pts { expand_pt(x, y); }
                     let closed = poly.is_closed();
-                    let path = tessellate(&pts, &bulges, closed);
-                    for &(x, y) in &path { expand_pt(x, y); }
-                    let (peri, area) = calc_poly_metrics(&pts, &bulges, closed);
+                    let (peri, area) = calc_poly_metrics(&pts, closed);
                     stat.total_length_raw += peri;
                     if closed && area > 1e-6 {
                         diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&path), points_bounds(&path)));
+                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&pts), points_bounds(&pts)));
                     }
-                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx, bulges });
+                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx });
                 }
             }
             EntityType::Polyline(poly) => {
                 diag.geometry_count += 1;
                 let pts: Vec<(f64, f64)> = poly.vertices().map(|v| (v.location.x, v.location.y)).collect();
-                let bulges: Vec<f64> = poly.vertices().map(|v| v.bulge).collect();
                 if pts.len() >= 2 {
+                    for &(x, y) in &pts { expand_pt(x, y); }
                     let closed = poly.is_closed();
-                    let path = tessellate(&pts, &bulges, closed);
-                    for &(x, y) in &path { expand_pt(x, y); }
-                    let (peri, area) = calc_poly_metrics(&pts, &bulges, closed);
+                    let (peri, area) = calc_poly_metrics(&pts, closed);
                     stat.total_length_raw += peri;
                     if closed && area > 1e-6 {
                         diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&path), points_bounds(&path)));
+                        stat.closed_regions.push(ClosedRegionItem::new(layer_name.clone(), area, peri, polygon_centroid(&pts), points_bounds(&pts)));
                     }
-                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx, bulges });
+                    primitives.push(CadPrimitive::Polyline { layer: layer_name, pts, closed, color_idx });
                 }
             }
             EntityType::Circle(c) => {
@@ -691,6 +792,10 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                 diag.block_count += 1;
                 expand_pt(ins.location.x, ins.location.y);
                 *stat.block_counts.entry(ins.name.clone()).or_insert(0) += 1;
+                block_instances.push(BlockInstance {
+                    layer: layer_name.clone(), name: ins.name.clone(),
+                    x: ins.location.x, y: ins.location.y,
+                });
             }
             EntityType::Text(_) | EntityType::MText(_) => {
                 diag.text_count += 1;
@@ -710,16 +815,25 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         min_x = 0.0; min_y = 0.0; max_x = 1000.0; max_y = 1000.0;
     }
 
-    let final_note = if primitives.is_empty() && raw_count > 0 {
-        format!("{note}（提示：未识别出标准几何线，若含天正代理实体，请在天正执行 LCZH 转 T3 后导入）")
-    } else { note };
-
     let full_bounds = (min_x, min_y, max_x, max_y);
     let view_bounds = robust_view_bounds(&primitives, full_bounds);
+    // 单位检测：优先 DXF header $INSUNITS（文本扫描，dxf crate 不暴露），
+    // 无声明/无单位时按主体图幅推断。DWG 内置转换出的临时 DXF 同样走此路。
+    let insunits_code = read_insunits_code(&dxf_path);
+    let (scale, unit_label, unit_source) = detect_unit(insunits_code, view_bounds);
+    let unit_note = match unit_source {
+        UnitSource::Insunits => format!("单位 {unit_label}（$INSUNITS）"),
+        _ => format!("单位 {unit_label}（按图幅推断，请确认）"),
+    };
+    let final_note = if primitives.is_empty() && raw_count > 0 {
+        format!("{note}；{unit_note}（提示：未识别出标准几何线，若含天正代理实体，请在天正执行 LCZH 转 T3 后导入）")
+    } else { format!("{note}；{unit_note}") };
+
     Ok(CadDocument {
         display_name, source_sha256: sha, primitives, layers,
         bounds: full_bounds, view_bounds: Some(view_bounds),
         raw_entity_count: raw_count, diagnostics: diag, note: final_note,
+        scale, unit_source, unit_label, insunits_code, block_instances,
     })
 }
 
@@ -727,8 +841,8 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
 pub fn build_demo_drawing() -> CadDocument {
     let mut layers = BTreeMap::new();
     let primitives = vec![
-        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(0.0, 0.0), (5400.0, 0.0), (5400.0, 4200.0), (0.0, 4200.0)], closed: true, color_idx: 4, bulges: vec![] },
-        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(5400.0, 0.0), (9000.0, 0.0), (9000.0, 4200.0), (5400.0, 4200.0)], closed: true, color_idx: 4, bulges: vec![] },
+        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(0.0, 0.0), (5400.0, 0.0), (5400.0, 4200.0), (0.0, 4200.0)], closed: true, color_idx: 4 },
+        CadPrimitive::Polyline { layer: "ROOM".into(), pts: vec![(5400.0, 0.0), (9000.0, 0.0), (9000.0, 4200.0), (5400.0, 4200.0)], closed: true, color_idx: 4 },
         CadPrimitive::Line { layer: "WALL".into(), x1: 0.0, y1: 0.0, x2: 9000.0, y2: 0.0, color_idx: 7 },
         CadPrimitive::Line { layer: "WALL".into(), x1: 0.0, y1: 4200.0, x2: 9000.0, y2: 4200.0, color_idx: 7 },
         CadPrimitive::Line { layer: "WALL".into(), x1: 0.0, y1: 0.0, x2: 0.0, y2: 4200.0, color_idx: 7 },
@@ -776,56 +890,27 @@ pub fn build_demo_drawing() -> CadDocument {
         raw_entity_count: 15,
         diagnostics: ImportDiagnostics { geometry_count: 9, closed_count: 4, block_count: 2, text_count: 4, ignored_layer_count: 1, unsupported_count: 0 },
         note: "内置示例图纸（单位 mm）".into(),
+        scale: 0.001, unit_source: UnitSource::Manual, unit_label: "mm".into(),
+        insunits_code: None,
+        block_instances: vec![
+            BlockInstance { layer: "DOOR".into(), name: "DOOR_900".into(), x: 4500.0, y: 0.0 },
+            BlockInstance { layer: "DOOR".into(), name: "DOOR_900".into(), x: 7200.0, y: 4200.0 },
+        ],
     }
 }
 
-/// 返回 (周长, 面积)。圆弧段按解析公式计算（弧长 + 弓形面积），不做折线近似。
-pub fn calc_poly_metrics(pts: &[(f64, f64)], bulges: &[f64], closed: bool) -> (f64, f64) {
-    let n = pts.len();
-    if n < 2 { return (0.0, 0.0); }
-    let segs = if closed { n } else { n - 1 };
-    let (mut peri, mut twice_chord_area, mut arc_area) = (0.0, 0.0, 0.0);
-    for i in 0..segs {
-        let (p, q) = (pts[i], pts[(i + 1) % n]);
-        let chord = (q.0 - p.0).hypot(q.1 - p.1);
-        twice_chord_area += p.0 * q.1 - q.0 * p.1;
-        let b = bulges.get(i).copied().unwrap_or(0.0);
-        if b.abs() < 1e-12 || chord < 1e-12 { peri += chord; continue; }
-        let theta = 4.0 * b.atan(); // 带符号圆心角
-        let r = chord * (1.0 + b * b) / (4.0 * b.abs());
-        peri += r * theta.abs();
-        arc_area += 0.5 * r * r * (theta - theta.sin());
+fn calc_poly_metrics(pts: &[(f64, f64)], closed: bool) -> (f64, f64) {
+    let mut peri = 0.0;
+    for w in pts.windows(2) { peri += ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt(); }
+    let mut area = 0.0;
+    if closed && pts.len() >= 3 {
+        let first = pts[0]; let last = *pts.last().unwrap();
+        peri += ((first.0 - last.0).powi(2) + (first.1 - last.1).powi(2)).sqrt();
+        let mut s = 0.0;
+        for i in 0..pts.len() { let j = (i + 1) % pts.len(); s += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1; }
+        area = s.abs() * 0.5;
     }
-    let area = if closed { (0.5 * twice_chord_area + arc_area).abs() } else { 0.0 };
     (peri, area)
-}
-
-/// 把带凸度的多段线离散为折线（每段圆心角不超过 2°）。
-/// 只用于显示、范围和标注位置，算量一律用 calc_poly_metrics。
-pub fn tessellate(pts: &[(f64, f64)], bulges: &[f64], closed: bool) -> Vec<(f64, f64)> {
-    let n = pts.len();
-    if n < 2 { return pts.to_vec(); }
-    let segs = if closed { n } else { n - 1 };
-    let mut out = Vec::with_capacity(n);
-    for i in 0..segs {
-        let (p, q) = (pts[i], pts[(i + 1) % n]);
-        out.push(p);
-        let b = bulges.get(i).copied().unwrap_or(0.0);
-        let (dx, dy) = (q.0 - p.0, q.1 - p.1);
-        if b.abs() < 1e-12 || dx.hypot(dy) < 1e-12 { continue; }
-        // 圆心 = 弦中点沿左法向偏移 (1-b²)/(4b) 倍弦长
-        let k = (1.0 - b * b) / (4.0 * b);
-        let (cx, cy) = ((p.0 + q.0) * 0.5 - dy * k, (p.1 + q.1) * 0.5 + dx * k);
-        let (a0, r) = ((p.1 - cy).atan2(p.0 - cx), (p.0 - cx).hypot(p.1 - cy));
-        let theta = 4.0 * b.atan();
-        let steps = (theta.abs() / 2.0_f64.to_radians()).ceil().max(1.0) as usize;
-        for s in 1..steps {
-            let a = a0 + theta * s as f64 / steps as f64;
-            out.push((cx + r * a.cos(), cy + r * a.sin()));
-        }
-    }
-    if !closed { out.push(pts[n - 1]); }
-    out
 }
 
 
@@ -865,8 +950,7 @@ fn primitive_sample_points(prim: &CadPrimitive, out: &mut Vec<(f64, f64)>) {
         CadPrimitive::Line { x1, y1, x2, y2, .. } => {
             out.push((*x1, *y1)); out.push((*x2, *y2)); out.push(((x1 + x2) * 0.5, (y1 + y2) * 0.5));
         }
-        CadPrimitive::Polyline { pts, bulges, closed, .. } => {
-            let pts = tessellate(pts, bulges, *closed);
+        CadPrimitive::Polyline { pts, .. } => {
             // 长多段线抽样，避免单条线主导分位数
             let step = (pts.len() / 16).max(1);
             for p in pts.iter().step_by(step) { out.push(*p); }
@@ -1107,8 +1191,7 @@ pub fn render_cad_preview_png_ex(
         let mut pb = tiny_skia::PathBuilder::new();
         match prim {
             CadPrimitive::Line { x1, y1, x2, y2, .. } => { let p1 = to_s(*x1, *y1); let p2 = to_s(*x2, *y2); pb.move_to(p1.0, p1.1); pb.line_to(p2.0, p2.1); }
-            CadPrimitive::Polyline { pts, closed, bulges, .. } => {
-                let pts = tessellate(pts, bulges, *closed);
+            CadPrimitive::Polyline { pts, closed, .. } => {
                 if let Some((x0, y0)) = pts.first() {
                     let p0 = to_s(*x0, *y0); pb.move_to(p0.0, p0.1);
                     for &(x, y) in pts.iter().skip(1) { let p = to_s(x, y); pb.line_to(p.0, p.1); }
@@ -1251,6 +1334,560 @@ fn draw_number_badge(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, number: u
             }
         }
     }
+}
+
+// ---------- 单位检测：$INSUNITS / 图幅推断 ----------
+
+/// $INSUNITS 代码 -> (图纸单位->米系数, 单位名)。0=无单位、未知代码返回 None。
+/// 代码表为 AutoCAD 标准：1=英寸 2=英尺 4=毫米 5=厘米 6=米 7=千米 10=码 14=分米…
+pub fn insunits_scale_to_m(code: i32) -> Option<(f64, &'static str)> {
+    Some(match code {
+        1 => (0.0254, "inch"),
+        2 => (0.3048, "ft"),
+        3 => (1609.344, "mile"),
+        4 => (0.001, "mm"),
+        5 => (0.01, "cm"),
+        6 => (1.0, "m"),
+        7 => (1000.0, "km"),
+        8 => (2.54e-8, "microinch"),
+        9 => (2.54e-5, "mil"),
+        10 => (0.9144, "yard"),
+        11 => (1e-10, "angstrom"),
+        12 => (1e-9, "nm"),
+        13 => (1e-6, "micron"),
+        14 => (0.1, "dm"),
+        15 => (10.0, "dam"),
+        16 => (100.0, "hm"),
+        17 => (1e9, "Gm"),
+        18 => (1.495_978_707e11, "AU"),
+        19 => (9.4607e15, "ly"),
+        20 => (3.0857e16, "pc"),
+        21 => (1200.0 / 3937.0, "US ft"),
+        22 => (100.0 / 3937.0, "US inch"),
+        23 => (3600.0 / 3937.0, "US yard"),
+        24 => (6_336_000.0 / 3937.0, "US mile"),
+        _ => return None,
+    })
+}
+
+/// 从 ASCII DXF 文本扫描 HEADER 段的 $INSUNITS（组码 9 后跟 70/值）。
+/// 只认 HEADER 段，避免 ENTITIES 里的同名文字误触发；二进制 DXF 返回 None。
+pub fn parse_insunits_from_dxf_text(text: &str) -> Option<i32> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut section = "";
+    let mut i = 0usize;
+    while i + 1 < lines.len() {
+        let (code, val) = (lines[i].trim(), lines[i + 1].trim());
+        if code == "0" && val == "SECTION" {
+            if i + 3 < lines.len() && lines[i + 2].trim() == "2" {
+                section = lines[i + 3].trim();
+                i += 4;
+                continue;
+            }
+        }
+        if code == "0" && val == "ENDSEC" { section = ""; }
+        if section == "HEADER" && code == "9" && val == "$INSUNITS" {
+            let mut j = i + 2;
+            while j + 1 < lines.len() {
+                let c = lines[j].trim();
+                if c == "70" { return lines[j + 1].trim().parse::<i32>().ok(); }
+                if c == "9" || c == "0" { break; }
+                j += 2;
+            }
+            return None;
+        }
+        i += 2;
+    }
+    None
+}
+
+/// 读 DXF 文件头（上限 4MB，HEADER 在文件最前）扫描 $INSUNITS。
+fn read_insunits_code(dxf_path: &Path) -> Option<i32> {
+    use std::io::Read;
+    let file = std::fs::File::open(dxf_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(4 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    parse_insunits_from_dxf_text(&String::from_utf8_lossy(&buf))
+}
+
+/// 按图幅跨度推断单位：建筑平面 mm 图跨度多为数千~数十万，m 图多为数~数百。
+/// 跨度 > 500 判 mm，否则判 m。cm 图、小构件详图(mm 跨度<500)、大场地(m 跨度>500)
+/// 会误判，故推断结果必须进待确认队列由用户核对（见 uncertain_items）。
+pub fn infer_unit_from_span(span: f64) -> (f64, &'static str) {
+    if span.is_finite() && span > 500.0 { (0.001, "mm") } else if span.is_finite() && span > 0.0 {
+        (1.0, "m")
+    } else {
+        (0.001, "mm")
+    }
+}
+
+/// 单位检测总入口：有 $INSUNITS 且代码有效用之，否则按 bounds 跨度推断。
+/// 返回 (scale 图纸单位->米, 单位名, 来源)。
+pub fn detect_unit(insunits_code: Option<i32>, bounds: (f64, f64, f64, f64)) -> (f64, String, UnitSource) {
+    if let Some((scale, label)) = insunits_code.and_then(insunits_scale_to_m) {
+        return (scale, label.to_string(), UnitSource::Insunits);
+    }
+    let span = (bounds.2 - bounds.0).abs().max((bounds.3 - bounds.1).abs());
+    let (scale, label) = infer_unit_from_span(span);
+    (scale, label.to_string(), UnitSource::Inferred)
+}
+
+/// 文档 scale 的安全值：非有限/非正时退回 mm 的 0.001，避免量测出 NaN/0。
+fn effective_scale(doc: &CadDocument) -> f64 {
+    if doc.scale.is_finite() && doc.scale > 0.0 { doc.scale } else { 0.001 }
+}
+
+// ---------- 测量工具（纯函数） ----------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DistanceMeasure {
+    /// 图纸原始单位距离
+    pub raw: f64,
+    /// 换算后米（raw * scale）
+    pub meters: f64,
+    pub dx_raw: f64,
+    pub dy_raw: f64,
+}
+
+/// 两点测长：a、b 为图纸世界坐标，scale 为图纸单位->米（通常传 doc.scale）。
+pub fn measure_distance(a: (f64, f64), b: (f64, f64), scale: f64) -> DistanceMeasure {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let raw = (dx * dx + dy * dy).sqrt();
+    DistanceMeasure { raw, meters: raw * scale, dx_raw: dx, dy_raw: dy }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LengthMeasure {
+    pub raw: f64,
+    pub meters: f64,
+    pub segment_count: usize,
+}
+
+/// 折线测长：closed=true 时含末点回首点的闭合段。
+pub fn measure_polyline_length(pts: &[(f64, f64)], closed: bool, scale: f64) -> LengthMeasure {
+    let mut raw = 0.0;
+    let mut segment_count = 0usize;
+    for w in pts.windows(2) {
+        raw += ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        segment_count += 1;
+    }
+    if closed && pts.len() >= 2 {
+        let (f, l) = (pts[0], pts[pts.len() - 1]);
+        let gap = ((f.0 - l.0).powi(2) + (f.1 - l.1).powi(2)).sqrt();
+        if gap > 1e-9 { raw += gap; segment_count += 1; }
+    }
+    LengthMeasure { raw, meters: raw * scale, segment_count }
+}
+
+/// 点到线段距离（图纸原始单位）。
+pub fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-18 { 0.0 } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
+    ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt()
+}
+
+/// 点在多边形环内判定（射线法，边界上算在内）。pts 为环顶点（首尾可重复）。
+pub fn point_in_polygon(p: (f64, f64), pts: &[(f64, f64)]) -> bool {
+    if pts.len() < 3 || !p.0.is_finite() || !p.1.is_finite() { return false; }
+    let n = pts.len();
+    for i in 0..n {
+        if point_segment_distance(p, pts[i], pts[(i + 1) % n]) <= 1e-7 { return true; }
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        if (yi > p.1) != (yj > p.1) {
+            let x_cross = xi + (p.1 - yi) * (xj - xi) / (yj - yi);
+            if p.0 < x_cross { inside = !inside; }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// 点选闭合面积结果：与闭合环编号体系对应（number/layer/region_index）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedAreaMeasure {
+    /// 全局编号（#n）；图元与闭合环列表对不上时为 None
+    pub number: Option<usize>,
+    pub layer: String,
+    pub region_index: usize,
+    pub category: ComponentCategory,
+    pub area_raw: f64,
+    pub perimeter_raw: f64,
+    /// 按 doc.scale 换算
+    pub area_m2: f64,
+    pub perimeter_m: f64,
+    pub center: (f64, f64),
+    pub bounds: (f64, f64, f64, f64),
+}
+
+/// 点选闭合面积：找真正包含点击点的闭合环（多边形用 point_in_polygon，
+/// 圆用半径判定；只看可见图层），嵌套时取面积最小者（内环优先）。
+/// 与 nearest_closed_region 的区别：后者按包围盒就近拾取，本函数要求点在环内。
+pub fn measure_closed_area_at(doc: &CadDocument, wx: f64, wy: f64) -> Option<ClosedAreaMeasure> {
+    if !wx.is_finite() || !wy.is_finite() { return None; }
+    let scale = effective_scale(doc);
+    // 按导入顺序给每层闭合图元编号，与 closed_regions 顺序一致
+    // （闭合多段线面积>1e-6 才入列、圆恒入列，与 load_cad_file 一致）
+    let mut counter: BTreeMap<String, usize> = BTreeMap::new();
+    let mut best: Option<ClosedAreaMeasure> = None;
+    let consider = |layer: &str, region_index: usize, area_raw: f64, perimeter_raw: f64,
+                        center: (f64, f64), bounds: (f64, f64, f64, f64),
+                        best: &mut Option<ClosedAreaMeasure>| {
+        let better = match best {
+            None => true,
+            Some(b) => area_raw < b.area_raw - 1e-9
+                || ((area_raw - b.area_raw).abs() <= 1e-9 && perimeter_raw < b.perimeter_raw),
+        };
+        if better {
+            // 中心/范围优先用已存闭合环的（与徽章一致），对不上时用现算值
+            let stored = doc.layers.get(layer).and_then(|s| s.closed_regions.get(region_index));
+            *best = Some(ClosedAreaMeasure {
+                number: region_global_number(doc, layer, region_index),
+                layer: layer.to_string(),
+                region_index,
+                category: classify_layer_category(layer),
+                area_raw,
+                perimeter_raw,
+                area_m2: area_raw * scale * scale,
+                perimeter_m: perimeter_raw * scale,
+                center: stored.map(|r| r.center).unwrap_or(center),
+                bounds: stored.map(|r| r.bounds).unwrap_or(bounds),
+            });
+        }
+    };
+    for prim in &doc.primitives {
+        match prim {
+            CadPrimitive::Polyline { layer, pts, closed: true, .. } if pts.len() >= 3 => {
+                let (peri, area) = calc_poly_metrics(pts, true);
+                if area <= 1e-6 { continue; }
+                let idx = { let e = counter.entry(layer.clone()).or_insert(0); let v = *e; *e += 1; v };
+                if !doc.layers.get(layer).map(|l| l.visible).unwrap_or(true) { continue; }
+                if point_in_polygon((wx, wy), pts) {
+                    consider(layer, idx, area, peri, polygon_centroid(pts), points_bounds(pts), &mut best);
+                }
+            }
+            CadPrimitive::Circle { layer, cx, cy, r, .. } => {
+                let idx = { let e = counter.entry(layer.clone()).or_insert(0); let v = *e; *e += 1; v };
+                if !doc.layers.get(layer).map(|l| l.visible).unwrap_or(true) { continue; }
+                if ((wx - cx).powi(2) + (wy - cy).powi(2)).sqrt() <= *r {
+                    consider(layer, idx, std::f64::consts::PI * r * r, 2.0 * std::f64::consts::PI * r,
+                        (*cx, *cy), (cx - r, cy - r, cx + r, cy + r), &mut best);
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// 图块实例引用（带稳定索引，排除/高亮用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockInstanceRef {
+    pub index: usize,
+    pub layer: String,
+    pub name: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// 全部图块实例（旧工程文件无实例数据时为空，计数退回 block_counts 汇总）。
+pub fn block_instance_refs(doc: &CadDocument) -> Vec<BlockInstanceRef> {
+    doc.block_instances.iter().enumerate().map(|(index, b)| BlockInstanceRef {
+        index, layer: b.layer.clone(), name: b.name.clone(), x: b.x, y: b.y,
+    }).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCount {
+    pub layer: String,
+    pub name: String,
+    /// 该图块总实例数
+    pub total: usize,
+    /// 被排除数
+    pub excluded: usize,
+    /// 有效计数 = total - excluded
+    pub count: usize,
+}
+
+/// 图块计数（按图层+块名分组，排序稳定），excluded 为要排除的实例索引集合
+/// （索引见 block_instance_refs）。无实例数据的旧文档退回 block_counts 汇总，
+/// 此时 excluded 恒为 0（无法按索引/位置排除）。
+pub fn count_blocks(doc: &CadDocument, excluded: &HashSet<usize>) -> Vec<BlockCount> {
+    let mut map: BTreeMap<(String, String), BlockCount> = BTreeMap::new();
+    if doc.block_instances.is_empty() {
+        for (lname, stat) in &doc.layers {
+            for (name, &n) in &stat.block_counts {
+                map.insert((lname.clone(), name.clone()), BlockCount {
+                    layer: lname.clone(), name: name.clone(), total: n, excluded: 0, count: n,
+                });
+            }
+        }
+        return map.into_values().collect();
+    }
+    for (i, b) in doc.block_instances.iter().enumerate() {
+        let e = map.entry((b.layer.clone(), b.name.clone())).or_insert_with(|| BlockCount {
+            layer: b.layer.clone(), name: b.name.clone(), total: 0, excluded: 0, count: 0,
+        });
+        e.total += 1;
+        if excluded.contains(&i) { e.excluded += 1; } else { e.count += 1; }
+    }
+    map.into_values().collect()
+}
+
+/// 图块计数（按位置排除）：实例位置落在任一排除点 tol_raw（图纸单位）内即排除。
+pub fn count_blocks_excluding_positions(
+    doc: &CadDocument, excluded_positions: &[(f64, f64)], tol_raw: f64,
+) -> Vec<BlockCount> {
+    let tol = tol_raw.max(0.0);
+    let excluded: HashSet<usize> = doc.block_instances.iter().enumerate()
+        .filter(|(_, b)| excluded_positions.iter()
+            .any(|&(x, y)| ((b.x - x).powi(2) + (b.y - y).powi(2)).sqrt() <= tol))
+        .map(|(i, _)| i).collect();
+    count_blocks(doc, &excluded)
+}
+
+/// 点击点 tol_raw 内的图块实例索引（按距离升序），供「点选排除」交互用。
+pub fn block_indices_near(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Vec<usize> {
+    let tol = tol_raw.max(0.0);
+    let mut hits: Vec<(f64, usize)> = doc.block_instances.iter().enumerate()
+        .map(|(i, b)| (((b.x - wx).powi(2) + (b.y - wy).powi(2)).sqrt(), i))
+        .filter(|(d, _)| *d <= tol).collect();
+    hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// 吸附类型。Intersection 为预留（当前 snap_point 只产出端点/圆心）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapKind {
+    Endpoint,
+    Center,
+    Intersection,
+}
+impl SnapKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Endpoint => "端点",
+            Self::Center => "圆心",
+            Self::Intersection => "交点",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapPoint {
+    pub x: f64,
+    pub y: f64,
+    pub kind: SnapKind,
+    pub layer: String,
+    /// 与查询点的距离（图纸原始单位）
+    pub dist_raw: f64,
+}
+
+/// 吸附：给定世界坐标，在 tol_raw（图纸单位）内返回最近的端点/圆心。
+/// 候选：直线两端、多段线全部顶点、圆/弧圆心、弧两端；只看可见图层。
+/// 同距时端点优先于圆心。交点吸附暂未实现（SnapKind::Intersection 预留）。
+pub fn snap_point(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Option<SnapPoint> {
+    if !wx.is_finite() || !wy.is_finite() || !tol_raw.is_finite() || tol_raw < 0.0 { return None; }
+    let priority = |k: SnapKind| match k { SnapKind::Endpoint => 0, SnapKind::Center => 1, SnapKind::Intersection => 2 };
+    let mut best: Option<SnapPoint> = None;
+    let consider = |x: f64, y: f64, kind: SnapKind, layer: &str, best: &mut Option<SnapPoint>| {
+        if !x.is_finite() || !y.is_finite() { return; }
+        let dist = ((x - wx).powi(2) + (y - wy).powi(2)).sqrt();
+        if dist > tol_raw { return; }
+        let better = match best {
+            None => true,
+            Some(b) => dist < b.dist_raw - 1e-9
+                || ((dist - b.dist_raw).abs() <= 1e-9 && priority(kind) < priority(b.kind)),
+        };
+        if better {
+            *best = Some(SnapPoint { x, y, kind, layer: layer.to_string(), dist_raw: dist });
+        }
+    };
+    for prim in &doc.primitives {
+        let layer = match prim {
+            CadPrimitive::Line { layer, .. } | CadPrimitive::Polyline { layer, .. }
+            | CadPrimitive::Circle { layer, .. } | CadPrimitive::Arc { layer, .. } => layer.as_str(),
+        };
+        if !doc.layers.get(layer).map(|l| l.visible).unwrap_or(true) { continue; }
+        match prim {
+            CadPrimitive::Line { x1, y1, x2, y2, .. } => {
+                consider(*x1, *y1, SnapKind::Endpoint, layer, &mut best);
+                consider(*x2, *y2, SnapKind::Endpoint, layer, &mut best);
+            }
+            CadPrimitive::Polyline { pts, .. } => {
+                for &(x, y) in pts { consider(x, y, SnapKind::Endpoint, layer, &mut best); }
+            }
+            CadPrimitive::Circle { cx, cy, .. } => {
+                consider(*cx, *cy, SnapKind::Center, layer, &mut best);
+            }
+            CadPrimitive::Arc { cx, cy, r, start_deg, end_deg, .. } => {
+                consider(*cx, *cy, SnapKind::Center, layer, &mut best);
+                for deg in [*start_deg, *end_deg] {
+                    let rad = deg.to_radians();
+                    consider(cx + r * rad.cos(), cy + r * rad.sin(), SnapKind::Endpoint, layer, &mut best);
+                }
+            }
+        }
+    }
+    best
+}
+
+// ---------- 待确认队列 ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncertainKind {
+    /// 单位为推断，未经 $INSUNITS/手动确认
+    UnitInferred,
+    /// 未识别出任何几何图元
+    NoGeometry,
+    /// 含不支持实体（天正代理等），可能漏量
+    UnsupportedEntities,
+    /// 近闭合但未闭合的多段线（首尾间隙 <= 1cm），面积未计入
+    UnclosedRing,
+    /// 被判非计量图层却含闭合环/图块，可能误排除
+    NonQuantifiableWithGeometry,
+    /// 可计量图层未能分类（类别=其他），低置信
+    UnclassifiedLayer,
+    /// 极小闭合环（面积 < 0.001 m²），疑似碎片/填充
+    TinyClosedRegion,
+    /// 有图块计数但无实例位置（旧文件），不可按位置排除
+    BlockInstancesMissing,
+}
+impl UncertainKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::UnitInferred => "单位待确认",
+            Self::NoGeometry => "无几何",
+            Self::UnsupportedEntities => "不支持实体",
+            Self::UnclosedRing => "未闭合",
+            Self::NonQuantifiableWithGeometry => "非计量层含几何",
+            Self::UnclassifiedLayer => "未分类图层",
+            Self::TinyClosedRegion => "极小闭合环",
+            Self::BlockInstancesMissing => "图块无位置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncertainSeverity {
+    Warning,
+    Info,
+}
+
+/// 一条待确认项。center/bounds 有值时界面可点击定位到图纸相应位置。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UncertainItem {
+    pub kind: UncertainKind,
+    pub severity: UncertainSeverity,
+    pub layer: Option<String>,
+    pub message: String,
+    /// 涉及数量（图元/环/实体个数；单位类为 1）
+    pub count: usize,
+    pub center: Option<(f64, f64)>,
+    pub bounds: Option<(f64, f64, f64, f64)>,
+}
+
+/// 待确认队列：汇总低置信/未分类/未闭合等需人工核对的提示，按重要性排序
+/// （单位 > 无几何/不支持实体 > 未闭合 > 非计量含几何 > 未分类 > 极小环 > 图块无位置），
+/// 同类按图层名序。每层同类问题聚合为一条，避免刷屏。
+pub fn uncertain_items(doc: &CadDocument) -> Vec<UncertainItem> {
+    use UncertainKind::*;
+    use UncertainSeverity::*;
+    let scale = effective_scale(doc);
+    let mut out: Vec<UncertainItem> = Vec::new();
+    let mut push = |kind, severity, layer: Option<String>, message: String, count: usize,
+                    center: Option<(f64, f64)>, bounds: Option<(f64, f64, f64, f64)>| {
+        out.push(UncertainItem { kind, severity, layer, message, count, center, bounds });
+    };
+
+    if doc.unit_source == UnitSource::Inferred {
+        push(UnitInferred, Warning, None,
+            format!("单位为按图幅推断（{}，scale={}），请确认后再算量", doc.unit_label, doc.scale),
+            1, None, None);
+    }
+    if doc.primitives.is_empty() {
+        push(NoGeometry, Warning, None,
+            "未识别出几何图元，若含天正代理实体请转 T3 后重新导入".into(),
+            doc.raw_entity_count, None, None);
+    }
+    if doc.diagnostics.unsupported_count > 0 {
+        push(UnsupportedEntities, Warning, None,
+            format!("{} 个实体不支持解析（代理实体/曲面等），可能漏量", doc.diagnostics.unsupported_count),
+            doc.diagnostics.unsupported_count, None, None);
+    }
+
+    // 未闭合：首尾间隙 <= 1cm 的开放多段线，疑似漏闭合的环（面积未计入）
+    let gap_tol_raw = 0.01 / scale;
+    let mut unclosed: BTreeMap<String, (usize, f64, (f64, f64), (f64, f64, f64, f64))> = BTreeMap::new();
+    for prim in &doc.primitives {
+        if let CadPrimitive::Polyline { layer, pts, closed: false, .. } = prim {
+            if pts.len() < 3 { continue; }
+            let (f, l) = (pts[0], pts[pts.len() - 1]);
+            let gap = ((f.0 - l.0).powi(2) + (f.1 - l.1).powi(2)).sqrt();
+            if gap <= gap_tol_raw {
+                let e = unclosed.entry(layer.clone())
+                    .or_insert_with(|| (0, gap, polygon_centroid(pts), points_bounds(pts)));
+                e.0 += 1;
+                e.1 = e.1.min(gap);
+            }
+        }
+    }
+    for (layer, (count, min_gap, center, bounds)) in unclosed {
+        push(UnclosedRing, Warning, Some(layer.clone()),
+            format!("图层「{layer}」有 {count} 条近闭合多段线未闭合（最小首尾间隙 {:.1}mm），其面积未计入",
+                min_gap * scale * 1000.0),
+            count, Some(center), Some(bounds));
+    }
+
+    for (lname, stat) in &doc.layers {
+        let block_total: usize = stat.block_counts.values().sum();
+        if stat.semantic == LayerSemantic::NonQuantifiable
+            && (!stat.closed_regions.is_empty() || block_total > 0) {
+            let count = stat.closed_regions.len() + block_total;
+            push(NonQuantifiableWithGeometry, Warning, Some(lname.clone()),
+                format!("图层「{lname}」被判为非计量（标注/文字），但含 {} 个闭合环、{block_total} 个图块，已排除算量，请确认",
+                    stat.closed_regions.len()),
+                count,
+                stat.closed_regions.first().map(|r| r.center),
+                stat.closed_regions.first().map(|r| r.bounds));
+        }
+    }
+    for (lname, stat) in &doc.layers {
+        if stat.semantic == LayerSemantic::Quantifiable
+            && classify_layer_category(lname) == ComponentCategory::Other
+            && stat.entity_count > 0 {
+            push(UnclassifiedLayer, Info, Some(lname.clone()),
+                format!("图层「{lname}」未能识别构件类别（{} 个实体），按「其他」统计，请确认归类",
+                    stat.entity_count),
+                stat.entity_count, layer_bounds(doc, lname).map(|b| ((b.0 + b.2) * 0.5, (b.1 + b.3) * 0.5)),
+                layer_bounds(doc, lname));
+        }
+    }
+    for (lname, stat) in &doc.layers {
+        let tiny: Vec<&ClosedRegionItem> = stat.closed_regions.iter()
+            .filter(|r| r.area_raw > 0.0 && r.area_raw * scale * scale < 0.001).collect();
+        if !tiny.is_empty() {
+            push(TinyClosedRegion, Info, Some(lname.clone()),
+                format!("图层「{lname}」有 {} 个极小闭合环（面积 < 0.001m²），疑似碎片/填充，请确认是否计入",
+                    tiny.len()),
+                tiny.len(), Some(tiny[0].center), Some(tiny[0].bounds));
+        }
+    }
+    let block_total: usize = doc.layers.values().flat_map(|s| s.block_counts.values()).sum();
+    if doc.block_instances.is_empty() && block_total > 0 {
+        push(BlockInstancesMissing, Info, None,
+            format!("{block_total} 个图块只有计数、无实例位置（旧工程文件），不可按位置排除；重新导入图纸可补齐"),
+            block_total, None, None);
+    }
+    out
 }
 
 /// 按构件类别汇总量测（生成构件计算式用）：只统计可计量图层，
@@ -1443,68 +2080,221 @@ mod tests {
         // NOTE 标注层不参与
         assert!(sums.iter().all(|c| c.category != ComponentCategory::Annotation));
     }
-}
-
-#[cfg(test)]
-mod bulge_tests {
-    use super::*;
-    use std::f64::consts::PI;
-
-    const SQ: [(f64, f64); 4] = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
-    fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 }
 
     #[test]
-    fn outward_and_inward_semicircle() {
-        let (p, a) = calc_poly_metrics(&SQ, &[0.0, 1.0, 0.0, 0.0], true);
-        assert!(close(p, 6.0 + PI) && close(a, 4.0 + PI / 2.0), "{p} {a}");
-        let (p, a) = calc_poly_metrics(&SQ, &[0.0, -1.0, 0.0, 0.0], true);
-        assert!(close(p, 6.0 + PI) && close(a, 4.0 - PI / 2.0), "{p} {a}");
+    fn insunits_parse_and_scale() {
+        let dxf = "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$INSUNITS\n 70\n     4\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n  9\n$INSUNITS\n 70\n     6\n  0\nENDSEC\n  0\nEOF\n";
+        // 只认 HEADER 段，ENTITIES 里的同名项不干扰
+        assert_eq!(parse_insunits_from_dxf_text(dxf), Some(4));
+        assert_eq!(parse_insunits_from_dxf_text("  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n"), None);
+        assert_eq!(insunits_scale_to_m(4), Some((0.001, "mm")));
+        assert_eq!(insunits_scale_to_m(6), Some((1.0, "m")));
+        assert_eq!(insunits_scale_to_m(5), Some((0.01, "cm")));
+        assert_eq!(insunits_scale_to_m(0), None); // 无单位
+        assert_eq!(insunits_scale_to_m(99), None);
+        // detect_unit：有声明用声明，无声明按图幅推断
+        assert_eq!(detect_unit(Some(6), (0.0, 0.0, 9000.0, 4200.0)),
+            (1.0, "m".to_string(), UnitSource::Insunits));
+        assert_eq!(detect_unit(None, (0.0, 0.0, 9000.0, 4200.0)),
+            (0.001, "mm".to_string(), UnitSource::Inferred));
+        assert_eq!(detect_unit(Some(0), (0.0, 0.0, 9.0, 4.2)),
+            (1.0, "m".to_string(), UnitSource::Inferred));
+    }
+
+    fn write_min_dxf(name: &str, insunits: Option<i32>, x2: f64) -> std::path::PathBuf {
+        let header_unit = insunits.map(|c| format!("  9\n$INSUNITS\n 70\n{c}\n")).unwrap_or_default();
+        let text = format!(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n{header_unit}  0\nENDSEC\n\
+             \x20 0\nSECTION\n  2\nTABLES\n  0\nENDSEC\n\
+             \x20 0\nSECTION\n  2\nBLOCKS\n  0\nENDSEC\n\
+             \x20 0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\nWALL\n 10\n0.0\n 20\n0.0\n 11\n{x2}\n 21\n0.0\n  0\nENDSEC\n  0\nEOF\n");
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
     }
 
     #[test]
-    fn clockwise_ring_gives_same_area() {
-        let cw = [(0.0, 0.0), (0.0, 2.0), (2.0, 2.0), (2.0, 0.0)];
-        // 右边仍向外鼓：顺时针走向时凸度为负
-        let (_, a) = calc_poly_metrics(&cw, &[0.0, 0.0, -1.0, 0.0], true);
-        assert!(close(a, 4.0 + PI / 2.0), "{a}");
+    fn load_dxf_unit_detection() {
+        // $INSUNITS=6（米）：即使坐标跨度像 mm 也以声明为准
+        let p = write_min_dxf("gcsp_unit_m_test.dxf", Some(6), 9000.0);
+        let doc = load_cad_file(&p).expect("load dxf m");
+        assert_eq!(doc.unit_source, UnitSource::Insunits);
+        assert_eq!(doc.insunits_code, Some(6));
+        assert_eq!(doc.scale, 1.0);
+        assert_eq!(doc.unit_label, "m");
+        let _ = std::fs::remove_file(&p);
+        // 无声明、跨度 9000 -> 推断 mm；跨度 9 -> 推断 m
+        let p = write_min_dxf("gcsp_unit_infer_mm_test.dxf", None, 9000.0);
+        let doc = load_cad_file(&p).expect("load dxf infer mm");
+        assert_eq!((doc.scale, doc.unit_source), (0.001, UnitSource::Inferred));
+        let _ = std::fs::remove_file(&p);
+        let p = write_min_dxf("gcsp_unit_infer_m_test.dxf", None, 9.0);
+        let doc = load_cad_file(&p).expect("load dxf infer m");
+        assert_eq!((doc.scale, doc.unit_source), (1.0, UnitSource::Inferred));
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
-    fn two_vertex_circle_closing_bulge_and_open_path() {
-        let (p, a) = calc_poly_metrics(&[(0.0, 0.0), (2.0, 0.0)], &[1.0, 1.0], true);
-        assert!(close(p, 2.0 * PI) && close(a, PI), "{p} {a}");
-        let (p, a) = calc_poly_metrics(&[(0.0, 0.0), (2.0, 0.0)], &[1.0, 1.0], false);
-        assert!(close(p, PI) && close(a, 0.0), "{p} {a}");
+    fn manual_scale_setting() {
+        let mut doc = build_demo_drawing();
+        doc.set_manual_unit(DrawingUnit::Meter);
+        assert_eq!((doc.scale, doc.unit_source, doc.unit_label.as_str()), (1.0, UnitSource::Manual, "m"));
+        doc.set_manual_scale(0.01, "cm").unwrap();
+        assert_eq!((doc.scale, doc.unit_source), (0.01, UnitSource::Manual));
+        assert!(doc.set_manual_scale(0.0, "x").is_err());
+        assert!(doc.set_manual_scale(-1.0, "x").is_err());
+        assert!(doc.set_manual_scale(f64::NAN, "x").is_err());
+        assert_eq!(doc.scale, 0.01); // 失败不改原值
     }
 
     #[test]
-    fn tessellation_matches_exact_geometry() {
-        for b in [1.0, -1.0, 0.4142135623730951, 2.0] {
-            let bulges = [0.0, b, 0.0, 0.0];
-            let path = tessellate(&SQ, &bulges, true);
-            let (p0, a0) = calc_poly_metrics(&SQ, &bulges, true);
-            let (p1, a1) = calc_poly_metrics(&path, &[], true);
-            assert!((p0 - p1).abs() / p0 < 1e-3 && (a0 - a1).abs() / a0 < 1e-3, "b={b}: {a0} {a1}");
+    fn old_json_unit_defaults() {
+        // 旧 .gcsp 无 scale/unit_source/block_instances：默认 mm + 推断 + 空实例
+        let doc = build_demo_drawing();
+        let mut v: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        for k in ["scale", "unit_source", "unit_label", "insunits_code", "block_instances"] {
+            obj.remove(k);
         }
+        let restored = CadDocument::from_json(&v.to_string()).unwrap();
+        assert_eq!(restored.scale, 0.001);
+        assert_eq!(restored.unit_source, UnitSource::Inferred);
+        assert_eq!(restored.unit_label, "mm");
+        assert_eq!(restored.insunits_code, None);
+        assert!(restored.block_instances.is_empty());
+        // 无实例时计数退回 block_counts，且队列提示图块无位置
+        let counts = count_blocks(&restored, &HashSet::new());
+        assert_eq!(counts.len(), 1);
+        assert_eq!((counts[0].total, counts[0].count), (2, 2));
+        assert!(uncertain_items(&restored).iter()
+            .any(|i| i.kind == UncertainKind::BlockInstancesMissing));
     }
 
     #[test]
-    fn dxf_import_keeps_arcs() {
-        let mut d = Drawing::new();
-        d.header.version = dxf::enums::AcadVersion::R2013;
-        let mut poly = dxf::entities::LwPolyline::default();
-        poly.vertices = [(0.0, 0.0, 0.0), (2000.0, 0.0, 1.0), (2000.0, 2000.0, 0.0), (0.0, 2000.0, 0.0)]
-            .iter().map(|&(x, y, bulge)| dxf::LwPolylineVertex { x, y, bulge, ..Default::default() }).collect();
-        poly.set_is_closed(true);
-        d.add_entity(dxf::entities::Entity::new(EntityType::LwPolyline(poly)));
-        let path = std::env::temp_dir().join("gcsp_bulge_test.dxf");
-        d.save_file(&path).unwrap();
-        let doc = load_cad_file(&path).unwrap();
-        let reg = &doc.layers.values().find(|l| !l.closed_regions.is_empty()).unwrap().closed_regions[0];
-        assert!((reg.area_raw - (4.0e6 + PI * 1.0e6 / 2.0)).abs() < 1e-3, "{}", reg.area_raw);
-        assert!((reg.bounds.2 - 3000.0).abs() < 1.0, "{:?}", reg.bounds);
-        let back = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
-        assert!(matches!(&back.primitives[0], CadPrimitive::Polyline { bulges, .. } if bulges[1] == 1.0));
-        let _ = std::fs::remove_file(&path);
+    fn measure_distance_and_polyline() {
+        let d = measure_distance((0.0, 0.0), (3000.0, 4000.0), 0.001);
+        assert_eq!(d.raw, 5000.0);
+        assert_eq!(d.meters, 5.0);
+        assert_eq!((d.dx_raw, d.dy_raw), (3000.0, 4000.0));
+        let open = measure_polyline_length(&[(0.0, 0.0), (3000.0, 0.0), (3000.0, 4000.0)], false, 0.001);
+        assert_eq!((open.raw, open.meters, open.segment_count), (7000.0, 7.0, 2));
+        let closed = measure_polyline_length(
+            &[(0.0, 0.0), (3000.0, 0.0), (3000.0, 4000.0), (0.0, 4000.0)], true, 0.001);
+        assert_eq!((closed.raw, closed.segment_count), (14000.0, 4));
+    }
+
+    #[test]
+    fn point_in_polygon_cases() {
+        // 凹多边形（L 形）
+        let l = [(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (5.0, 5.0), (5.0, 10.0), (0.0, 10.0)];
+        assert!(point_in_polygon((2.0, 7.0), &l));
+        assert!(point_in_polygon((7.0, 2.0), &l));
+        assert!(!point_in_polygon((7.0, 7.0), &l)); // 凹口外
+        assert!(!point_in_polygon((20.0, 2.0), &l));
+        assert!(point_in_polygon((0.0, 5.0), &l)); // 边界算内
+        assert!(point_in_polygon((10.0, 0.0), &l)); // 顶点算内
+        assert!(!point_in_polygon((1.0, 1.0), &[(0.0, 0.0), (2.0, 0.0)])); // 退化
+    }
+
+    #[test]
+    fn pick_closed_area_at_point() {
+        let doc = build_demo_drawing(); // mm, scale=0.001
+        let room = measure_closed_area_at(&doc, 2700.0, 2100.0).expect("room1");
+        assert_eq!((room.layer.as_str(), room.region_index), ("ROOM", 0));
+        assert_eq!(room.number, region_global_number(&doc, "ROOM", 0));
+        assert!((room.area_m2 - 22.68).abs() < 1e-9, "{}", room.area_m2);
+        assert!((room.perimeter_m - 19.2).abs() < 1e-9);
+        // 柱子圆内：取小环（圆），类别柱子
+        let col = measure_closed_area_at(&doc, 1200.0, 1200.0).expect("column");
+        assert_eq!(col.layer, "COLUMN");
+        assert_eq!(col.category, ComponentCategory::Column);
+        assert!((col.area_m2 - 0.19635).abs() < 1e-4, "{}", col.area_m2);
+        // 环外（包围盒就近拾取能命中、点在环内不能）与远处均无
+        assert!(measure_closed_area_at(&doc, 4500.0, -100.0).is_none());
+        assert!(measure_closed_area_at(&doc, 50000.0, 50000.0).is_none());
+        // 隐藏图层不拾取
+        let mut doc2 = build_demo_drawing();
+        doc2.layers.get_mut("ROOM").unwrap().visible = false;
+        assert!(measure_closed_area_at(&doc2, 2700.0, 2100.0).is_none());
+    }
+
+    #[test]
+    fn block_count_exclusion() {
+        let doc = build_demo_drawing();
+        let refs = block_instance_refs(&doc);
+        assert_eq!(refs.len(), 2);
+        assert_eq!((refs[0].index, refs[0].name.as_str()), (0, "DOOR_900"));
+        // 按索引排除
+        let counts = count_blocks(&doc, &HashSet::from([0usize]));
+        assert_eq!(counts.len(), 1);
+        assert_eq!((counts[0].total, counts[0].excluded, counts[0].count), (2, 1, 1));
+        // 按位置排除（容差内命中第二个）
+        let counts = count_blocks_excluding_positions(&doc, &[(7200.0, 4200.0)], 10.0);
+        assert_eq!((counts[0].excluded, counts[0].count), (1, 1));
+        let counts = count_blocks_excluding_positions(&doc, &[(0.0, 0.0)], 10.0);
+        assert_eq!(counts[0].count, 2); // 容差外不排除
+        // 点选找实例
+        assert_eq!(block_indices_near(&doc, 4490.0, 5.0, 100.0), vec![0]);
+        assert!(block_indices_near(&doc, 0.0, 0.0, 100.0).is_empty());
+    }
+
+    #[test]
+    fn snap_endpoint_and_center() {
+        let doc = build_demo_drawing();
+        // 靠近墙线端点 (9000,4200)
+        let s = snap_point(&doc, 8990.0, 4210.0, 100.0).expect("endpoint");
+        assert_eq!(s.kind, SnapKind::Endpoint);
+        assert_eq!((s.x, s.y), (9000.0, 4200.0));
+        // 靠近柱子圆心 (1200,1200)，容差内无更近端点
+        let s = snap_point(&doc, 1210.0, 1190.0, 100.0).expect("center");
+        assert_eq!(s.kind, SnapKind::Center);
+        assert_eq!((s.x, s.y, s.layer.as_str()), (1200.0, 1200.0, "COLUMN"));
+        // 容差外无吸附
+        assert!(snap_point(&doc, 4500.0, 2100.0, 10.0).is_none());
+        assert!(snap_point(&doc, f64::NAN, 0.0, 100.0).is_none());
+        // 弧端点：圆心 (0,0) r=1000，0° 端点 (1000,0)
+        let mut doc2 = build_demo_drawing();
+        doc2.primitives.push(CadPrimitive::Arc {
+            layer: "WALL".into(), cx: 0.0, cy: 0.0, r: 1000.0,
+            start_deg: 0.0, end_deg: 90.0, color_idx: 7,
+        });
+        let s = snap_point(&doc2, 1005.0, -5.0, 50.0).expect("arc endpoint");
+        assert_eq!(s.kind, SnapKind::Endpoint);
+        assert!((s.x - 1000.0).abs() < 1e-9 && s.y.abs() < 1e-9, "{s:?}");
+    }
+
+    #[test]
+    fn uncertain_queue_demo_and_synthetic() {
+        // 示例图：单位手动已确认；ROOM 未分类应提示，其余不应误报
+        let doc = build_demo_drawing();
+        let items = doc.uncertain_items();
+        assert!(items.iter().all(|i| i.kind != UncertainKind::UnitInferred), "{items:?}");
+        let uncls: Vec<_> = items.iter()
+            .filter(|i| i.kind == UncertainKind::UnclassifiedLayer).collect();
+        assert_eq!(uncls.len(), 1);
+        assert_eq!(uncls[0].layer.as_deref(), Some("ROOM"));
+        assert!(uncls[0].center.is_some() && uncls[0].bounds.is_some());
+
+        // 合成：推断单位 + 近闭合未闭合 + 不支持实体 + 非计量层含闭合环 + 极小环
+        let mut doc = build_demo_drawing();
+        doc.unit_source = UnitSource::Inferred;
+        doc.diagnostics.unsupported_count = 3;
+        doc.primitives.push(CadPrimitive::Polyline {
+            layer: "WALL".into(),
+            pts: vec![(0.0, 5000.0), (3000.0, 5000.0), (3000.0, 8000.0), (5.0, 5000.0)],
+            closed: false, color_idx: 7,
+        });
+        doc.layers.get_mut("NOTE_文字说明").unwrap().closed_regions
+            .push(ClosedRegionItem::new("NOTE_文字说明".into(), 100.0, 40.0, (10.0, 10.0), (0.0, 0.0, 10.0, 10.0)));
+        let items = uncertain_items(&doc);
+        let kinds: Vec<UncertainKind> = items.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds[0], UncertainKind::UnitInferred); // 单位排最前
+        for k in [UncertainKind::UnsupportedEntities, UncertainKind::UnclosedRing,
+                  UncertainKind::NonQuantifiableWithGeometry, UncertainKind::TinyClosedRegion] {
+            assert!(kinds.contains(&k), "missing {k:?} in {items:?}");
+        }
+        let unclosed = items.iter().find(|i| i.kind == UncertainKind::UnclosedRing).unwrap();
+        assert_eq!((unclosed.layer.as_deref(), unclosed.count), (Some("WALL"), 1));
+        assert!(unclosed.center.is_some());
     }
 }

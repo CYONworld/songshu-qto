@@ -1,4 +1,126 @@
-use crate::{CalcRow, ProjectDoc, Specialty};
+use crate::{CalcRow, ProjectDoc, ReviewStatus, Specialty};
+use serde::{Deserialize, Serialize};
+
+/// 内置向导模板元数据版本（scope/assumptions 变更时递增）。
+pub const BUILTIN_TEMPLATE_VERSION: &str = "1.0";
+
+fn default_template_version() -> String { BUILTIN_TEMPLATE_VERSION.into() }
+
+/// 模板元数据：适用范围 / 前提假设 / 版本，供 UI 展示与审计。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemplateMeta {
+    pub title: String,
+    pub desc: String,
+    /// 适用范围，如 "矩形基坑、四面放坡"
+    pub scope: String,
+    /// 前提假设，如 "不含垫层外扩、地下水处理"
+    pub assumptions: Vec<String>,
+    pub version: String,
+    pub specialty: Specialty,
+}
+
+/// 自定义公式模板的一个输入字段。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TemplateField {
+    pub label: String,
+    #[serde(default)]
+    pub default_value: String,
+    #[serde(default)]
+    pub unit: String,
+}
+
+/// 用户自定义公式模板（持久化到 ProjectDoc.custom_templates）。
+/// formula_template 中用 `{字段名}` 或 `{1}`..`{n}`（按 fields 顺序）占位。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct CustomTemplate {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub specialty: Specialty,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default = "default_template_version")]
+    pub version: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub formula_template: String,
+    #[serde(default)]
+    pub fields: Vec<TemplateField>,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl CustomTemplate {
+    pub fn metadata(&self) -> TemplateMeta {
+        TemplateMeta {
+            title: self.name.clone(),
+            desc: self.note.clone(),
+            scope: self.scope.clone(),
+            assumptions: self.assumptions.clone(),
+            version: if self.version.trim().is_empty() { default_template_version() } else { self.version.clone() },
+            specialty: self.specialty,
+        }
+    }
+
+    /// 用字段值渲染公式；values 缺失/为空时回退字段默认值，再缺失回退 "0"。
+    pub fn render_formula(&self, values: &[String]) -> String {
+        let mut out = self.formula_template.clone();
+        for (i, f) in self.fields.iter().enumerate() {
+            let v = values
+                .get(i)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let d = f.default_value.trim();
+                    if d.is_empty() { "0" } else { d }
+                });
+            if !f.label.trim().is_empty() {
+                out = out.replace(&format!("{{{}}}", f.label.trim()), v);
+            }
+            out = out.replace(&format!("{{{}}}", i + 1), v);
+        }
+        out
+    }
+
+    /// 基本校验：名称/公式非空，且占位符以 1 代入后公式语法可解析。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("自定义模板名称不能为空".into());
+        }
+        if self.formula_template.trim().is_empty() {
+            return Err("自定义模板公式不能为空".into());
+        }
+        let probe = self.render_formula(&vec!["1".to_string(); self.fields.len()]);
+        match crate::formula::parse_formula(&probe) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err("自定义模板公式为空".into()),
+            Err(e) => Err(format!("自定义模板公式语法错误: {e}")),
+        }
+    }
+
+    pub fn build_rows(&self, level: u8, values: &[String]) -> Vec<CalcRow> {
+        let mut row = CalcRow::item(
+            level,
+            self.specialty,
+            "",
+            if self.name.trim().is_empty() { "自定义项目" } else { self.name.trim() },
+            self.render_formula(values),
+            "1",
+            self.unit.clone(),
+            if self.note.trim().is_empty() {
+                format!("自定义模板 v{}", self.metadata().version)
+            } else {
+                self.note.clone()
+            },
+        );
+        row.review_status = ReviewStatus::FormulaOnly;
+        vec![row]
+    }
+}
 
 pub const DIVISION_OPTIONS: [(&str, Specialty); 9] = [
     ("土方与基础", Specialty::Civil),
@@ -73,7 +195,7 @@ pub fn build_custom_project(name: String, selected: [bool; 9], expr_d: u8, total
         rows.push(CalcRow::group(0, Specialty::Civil, "分部工程一"));
         rows.push(CalcRow::item(1, Specialty::Civil, "", "新算量项目", "1.0*1.0", "1", "m³", ""));
     }
-    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new() }
+    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new(), mappings: Vec::new(), custom_templates: Vec::new() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +250,74 @@ impl WizardKind {
         }
     }
 
+    pub fn all() -> [WizardKind; 12] {
+        [
+            WizardKind::PitEarthwork, WizardKind::PadFoundation, WizardKind::BrickWall,
+            WizardKind::ConcreteSlab, WizardKind::PipeInsulation, WizardKind::RectDuctArea,
+            WizardKind::ElecWire, WizardKind::RoomDecoration3, WizardKind::CeilingArea,
+            WizardKind::StairFinish, WizardKind::RebarWeight, WizardKind::StirrupWeight,
+        ]
+    }
+
+    pub fn specialty(&self) -> Specialty {
+        match self {
+            WizardKind::PitEarthwork | WizardKind::PadFoundation | WizardKind::BrickWall
+            | WizardKind::ConcreteSlab => Specialty::Civil,
+            WizardKind::PipeInsulation | WizardKind::RectDuctArea | WizardKind::ElecWire => Specialty::Mep,
+            WizardKind::RoomDecoration3 | WizardKind::CeilingArea | WizardKind::StairFinish => Specialty::Decoration,
+            WizardKind::RebarWeight | WizardKind::StirrupWeight => Specialty::Rebar,
+        }
+    }
+
+    /// 适用范围（模板数据化元数据）
+    pub fn scope(&self) -> &'static str {
+        match self {
+            WizardKind::PitEarthwork => "矩形基坑、四面同坡放坡的挖土方",
+            WizardKind::PadFoundation => "下阶长方体 + 上阶四棱台的独立基础",
+            WizardKind::BrickWall => "直墙段砌体，按面积扣门窗洞口",
+            WizardKind::ConcreteSlab => "矩形现浇板/垫层",
+            WizardKind::PipeInsulation => "直管段橡塑/岩棉绝热保温",
+            WizardKind::RectDuctArea => "矩形截面风管展开面积",
+            WizardKind::ElecWire => "配管穿线：平面 + 立管 + 预留",
+            WizardKind::RoomDecoration3 => "矩形房间地面/踢脚/墙面一次生成",
+            WizardKind::CeilingArea => "矩形房间天棚吊顶含灯槽展开",
+            WizardKind::StairFinish => "直梯段踏步饰面展开",
+            WizardKind::RebarWeight => "直筋按净长+锚固弯钩计重",
+            WizardKind::StirrupWeight => "矩形箍筋按截面内净尺寸+弯钩计重",
+        }
+    }
+
+    /// 前提假设（不含项/系数来源），审计时须知
+    pub fn assumptions(&self) -> &'static [&'static str] {
+        match self {
+            WizardKind::PitEarthwork => &["四面放坡系数相同", "工作面四边相同", "不含地下水处理与支护"],
+            WizardKind::PadFoundation => &["顶面为正方形（顶面宽=长）", "不含垫层与钢筋"],
+            WizardKind::BrickWall => &["门窗按洞口面积全扣", "不含过梁、构造柱体积增减"],
+            WizardKind::ConcreteSlab => &["按净长×净宽×厚，不扣柱头/洞口（除非改公式）"],
+            WizardKind::PipeInsulation => &["绝热系数 1.033 按规范取定", "不含阀门法兰保温增量"],
+            WizardKind::RectDuctArea => &["按外周长×长度，不含弯头三通增量（除非改附加系数）"],
+            WizardKind::ElecWire => &["立管按处数×单处高估算", "预留长度为箱体半周长等经验值"],
+            WizardKind::RoomDecoration3 => &["踢脚按周长减 0.9m 门洞、150mm 高估算", "墙面扣门窗洞口面积"],
+            WizardKind::CeilingArea => &["灯槽按展开长×展开宽计", "扣洞/柱面积需人工填"],
+            WizardKind::StairFinish => &["每级踏面+踢面展开相同", "不含休息平台"],
+            WizardKind::RebarWeight => &["理论重量 0.00617×d² kg/m", "锚固弯钩长度人工填"],
+            WizardKind::StirrupWeight => &["135°弯钩按 11.9d/个", "保护层四边相同"],
+        }
+    }
+
+    pub fn version(&self) -> &'static str { BUILTIN_TEMPLATE_VERSION }
+
+    pub fn metadata(&self) -> TemplateMeta {
+        TemplateMeta {
+            title: self.title().to_string(),
+            desc: self.desc().to_string(),
+            scope: self.scope().to_string(),
+            assumptions: self.assumptions().iter().map(|s| s.to_string()).collect(),
+            version: self.version().to_string(),
+            specialty: self.specialty(),
+        }
+    }
+
     pub fn fields(&self) -> [(&'static str, &'static str); 5] {
         match self {
             WizardKind::PitEarthwork => [("垫层长 a(m)", "10.0"), ("垫层宽 b(m)", "8.0"), ("工作面 c(m)", "0.3"), ("挖深 H(m)", "2.0"), ("放坡系数 K", "0.5")],
@@ -147,7 +337,7 @@ impl WizardKind {
 
     pub fn build_rows(&self, level: u8, v: &[String; 5]) -> Vec<CalcRow> {
         let g = |i: usize| -> String { let s = v[i].trim(); if s.is_empty() { "0".into() } else { s.to_string() } };
-        match self {
+        let mut rows = match self {
             WizardKind::PitEarthwork => {
                 let (a, b, c, h, k) = (g(0), g(1), g(2), g(3), g(4));
                 vec![CalcRow::item(level, Specialty::Civil, "", "放坡基坑挖土方",
@@ -212,6 +402,13 @@ impl WizardKind {
                 vec![CalcRow::item(level, Specialty::Rebar, "", "矩形箍筋",
                     format!("((({b}-2*{c})*2+({h}-2*{c})*2+2*11.9*{d})/1000)[单根长m] * REBAR_W({d}) * {n}[根]"), "1", "kg", "135度抗震弯钩")]
             }
-        }
+        };
+        for r in &mut rows { r.review_status = ReviewStatus::FormulaOnly; }
+        rows
     }
+}
+
+/// 全部内置向导模板的元数据（数据化清单，供 UI/审计列举）。
+pub fn builtin_template_metas() -> Vec<TemplateMeta> {
+    WizardKind::all().iter().map(|k| k.metadata()).collect()
 }

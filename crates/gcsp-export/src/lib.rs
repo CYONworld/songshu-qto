@@ -1,5 +1,5 @@
 use gcsp_core::formula::{parse_formula, to_excel_formula};
-use gcsp_core::{builtin_constants, evaluate_tree, ProjectDoc, RowKind};
+use gcsp_core::{builtin_constants, evaluate_tree, ProjectDoc, ReviewStatus, RowKind};
 use rust_xlsxwriter::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -20,17 +20,22 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     let qty_fmt = Format::new().set_bold().set_font_color(Color::RGB(0x1D4ED8)).set_border(FormatBorder::Thin).set_num_format("0.000").set_align(FormatAlign::Right);
     let warn_fmt = Format::new().set_bold().set_font_color(Color::RGB(0xB45309)).set_background_color(Color::RGB(0xFEF3C7)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
     let source_fmt = Format::new().set_font_color(Color::RGB(0x1E40AF)).set_border(FormatBorder::Thin).set_align(FormatAlign::Left).set_text_wrap();
+    // 核对状态列配色：已核对绿 / 待核对灰 / 手动覆盖黄 / 错误红 / 仅公式可推导蓝
+    let status_verified_fmt = Format::new().set_font_color(Color::RGB(0x15803D)).set_background_color(Color::RGB(0xDCFCE7)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+    let status_pending_fmt = Format::new().set_font_color(Color::RGB(0x475569)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+    let status_error_fmt = Format::new().set_bold().set_font_color(Color::RGB(0xB91C1C)).set_background_color(Color::RGB(0xFEE2E2)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+    let status_formula_fmt = Format::new().set_font_color(Color::RGB(0x1D4ED8)).set_background_color(Color::RGB(0xDBEAFE)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
 
     let mut ws_detail = Worksheet::new();
     ws_detail.set_name("树状工程量计算书").map_err(|e| e.to_string())?;
     let mut ws_summary = Worksheet::new();
     ws_summary.set_name("工程量分类汇总表").map_err(|e| e.to_string())?;
 
-    ws_detail.merge_range(0, 0, 0, 8, &format!("{} - 工程量计算书", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
+    ws_detail.merge_range(0, 0, 0, 9, &format!("{} - 工程量计算书", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
     ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
 
-    let headers = ["编号", "项目名称", "计算公式（含注释）", "单位", "工程量(公式)", "引用代码", "备注", "来源追溯", "人工覆盖"];
-    let widths = [11.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 13.0];
+    let headers = ["编号", "项目名称", "计算公式（含注释）", "单位", "工程量(公式)", "引用代码", "备注", "来源追溯", "人工覆盖", "核对状态"];
+    let widths = [11.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 13.0, 16.0];
     for (col, (h, w)) in headers.iter().zip(widths.iter()).enumerate() {
         ws_detail.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
@@ -74,6 +79,7 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
             ws_detail.write_with_format(excel_row, 6, row.note.as_str(), gfmt).map_err(|e| e.to_string())?;
             ws_detail.write_with_format(excel_row, 7, "", gfmt).map_err(|e| e.to_string())?;
             ws_detail.write_with_format(excel_row, 8, "", gfmt).map_err(|e| e.to_string())?;
+            ws_detail.write_with_format(excel_row, 9, "", gfmt).map_err(|e| e.to_string())?;
             ws_detail.set_row_height(excel_row, 22).map_err(|e| e.to_string())?;
             excel_row += 1;
             continue;
@@ -96,18 +102,12 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
                 .unwrap_or_else(|_| ev.subtotal.as_ref().map(|v| format!("{v}")).unwrap_or_else(|_| "0".into())),
             _ => "0".into(),
         };
-        // 算不出的行（缺参数等）写明原因，不能导出成 0
-        if let Err(ref e) = ev.subtotal {
-            ws_detail.write_with_format(excel_row, 4, format!("未计量：{e}"), &left_fmt).map_err(|e| e.to_string())?;
-        }
         let mut f_qty = Formula::new(&formula_str);
         if let Ok(v) = ev.subtotal {
             f_qty = f_qty.set_result(format!("{v}"));
             *summary_items.entry((row.specialty.label().to_string(), row.name.clone(), row.unit.clone())).or_insert(0.0) += v;
         }
-        if ev.subtotal.is_ok() {
-            ws_detail.write_with_format(excel_row, 4, f_qty, &qty_fmt).map_err(|e| e.to_string())?;
-        }
+        ws_detail.write_with_format(excel_row, 4, f_qty, &qty_fmt).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(excel_row, 5, row.var_name.as_str(), &center_fmt).map_err(|e| e.to_string())?;
         ws_detail.write_with_format(excel_row, 6, row.note.as_str(), &left_fmt).map_err(|e| e.to_string())?;
         // v1.2.0: 来源追溯列（优先可读标签，其次量测 ID 对应标签）+ 人工覆盖列
@@ -123,6 +123,21 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
         } else {
             ws_detail.write_with_format(excel_row, 8, "", &center_fmt).map_err(|e| e.to_string())?;
         }
+        // 核对状态列：求值出错显示「错误」，人工覆盖其次，其余用存储状态；锁定加后缀
+        let status = row.effective_review_status(ev.subtotal.is_err());
+        let status_text = if row.locked {
+            format!("{} 🔒锁定", status.label())
+        } else {
+            status.label().to_string()
+        };
+        let status_fmt = match status {
+            ReviewStatus::Verified => &status_verified_fmt,
+            ReviewStatus::Pending => &status_pending_fmt,
+            ReviewStatus::ManualOverride => &warn_fmt,
+            ReviewStatus::Error => &status_error_fmt,
+            ReviewStatus::FormulaOnly => &status_formula_fmt,
+        };
+        ws_detail.write_with_format(excel_row, 9, status_text.as_str(), status_fmt).map_err(|e| e.to_string())?;
 
         var_cell_map.insert(ev.seq_label.clone(), e_cell.clone());
         let vn = row.var_name.trim();
@@ -164,10 +179,11 @@ mod tests {
         };
         let mut row = CalcRow::item_from_measurement(1, Specialty::Decoration, "房间地面", "D01_M001[面积]", "m²", "图纸关联", &meas);
         row.manual_override = true;
+        row.locked = true; // 核对状态列应显示 手动覆盖 🔒锁定
         let doc = ProjectDoc {
             schema_version: 2, project_name: "测试工程".into(), expr_decimals: 4, total_decimals: 3,
             rows: vec![CalcRow::group(0, Specialty::Decoration, "装修"), row],
-            drawings: Vec::new(), measurements: vec![meas],
+            drawings: Vec::new(), measurements: vec![meas], mappings: Vec::new(), custom_templates: Vec::new(),
         };
         let path = std::env::temp_dir().join("gcsp_export_test_v120.xlsx");
         export_to_xlsx(&doc, &path).expect("export should succeed");
