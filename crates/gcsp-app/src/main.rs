@@ -309,6 +309,7 @@ fn msg_meta3(s: Rc<str>) -> AppMsg {
 fn msg_meta4(s: Rc<str>) -> AppMsg {
     AppMsg::EditDrawingMeta(4, s.to_string())
 }
+fn msg_mapping_new(s: Rc<str>) -> AppMsg {
     AppMsg::EditMappingField(usize::MAX, 0, s.to_string())
 }
 fn msg_col0(v: f64) -> AppMsg {
