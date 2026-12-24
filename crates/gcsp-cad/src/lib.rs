@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod pdf;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CadPrimitive {
     Line { layer: String, x1: f64, y1: f64, x2: f64, y2: f64, color_idx: i16 },
@@ -867,12 +869,16 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let display_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("drawing").to_string();
     let sha = compute_file_sha256(path);
 
+    if ext == "pdf" {
+        // 矢量 PDF：解析内容流路径转几何；扫描件（仅图片）在 pdf 模块内明确报错
+        return pdf::load_pdf_document(path, &display_name, &sha);
+    }
     let (dxf_path, note) = if ext == "dwg" {
         convert_dwg_to_temp_dxf(path)?
     } else if ext == "dxf" {
         (path.to_path_buf(), "标准 DXF 图纸".into())
     } else {
-        return Err("仅支持导入 .dwg 或 .dxf 格式图纸".into());
+        return Err("仅支持导入 .dwg、.dxf 或 .pdf（矢量 PDF）格式图纸".into());
     };
 
     let drawing = Drawing::load_file(&dxf_path)
@@ -1923,7 +1929,7 @@ pub fn block_indices_near(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> 
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
-/// 吸附类型：端点 / 圆心 / 交点（线段-线段、线段-圆/弧，见 snap_point）。
+/// 吸附类型：端点 / 圆心 / 交点（线段-线段、线段-圆/弧、圆-圆/圆-弧/弧-弧，见 snap_point）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapKind {
     Endpoint,
@@ -2026,6 +2032,38 @@ fn seg_circle_intersections(s: &SegCand, c: &CircCand) -> [Option<(f64, f64)>; 2
     out
 }
 
+/// 圆-圆 / 圆-弧 / 弧-弧交点（0/1/2 个，相切为 1 个；弧还要过角度范围）。
+/// 同心（含重合圆，无单点交点）、相离、内含无交点返回空。
+fn circle_circle_intersections(a: &CircCand, b: &CircCand) -> [Option<(f64, f64)>; 2] {
+    let mut out = [None, None];
+    if a.r <= 0.0 || b.r <= 0.0 { return out; }
+    let (dx, dy) = (b.cx - a.cx, b.cy - a.cy);
+    let d2 = dx * dx + dy * dy;
+    let d = d2.sqrt();
+    // 同心：重合圆交点无穷、不同半径无交点，都不报单点交点
+    if d <= 1e-12 { return out; }
+    if d > a.r + b.r + 1e-9 || d < (a.r - b.r).abs() - 1e-9 { return out; }
+    // 交点连线中点到 a 圆心沿圆心连线方向的距离
+    let along = (a.r * a.r - b.r * b.r + d2) / (2.0 * d);
+    let h2 = a.r * a.r - along * along;
+    if h2 < -1e-9 * (a.r * a.r).max(1.0) { return out; }
+    let h = h2.max(0.0).sqrt();
+    let (ux, uy) = (dx / d, dy / d);
+    let (mx, my) = (a.cx + along * ux, a.cy + along * uy);
+    for (i, sign) in [1.0f64, -1.0].into_iter().enumerate() {
+        if i == 1 && h <= 1e-12 { break; } // 相切只报一次
+        let (x, y) = (mx - sign * h * uy, my + sign * h * ux);
+        if let Some((start, sweep)) = a.arc {
+            if !angle_in_arc(x, y, a.cx, a.cy, start, sweep) { continue; }
+        }
+        if let Some((start, sweep)) = b.arc {
+            if !angle_in_arc(x, y, b.cx, b.cy, start, sweep) { continue; }
+        }
+        out[i] = Some((x, y));
+    }
+    out
+}
+
 /// 线段入交点候选：先包围盒粗筛（段 bbox 外扩 tol 须含查询点），
 /// 再点-段距离粗筛（容差内交点必在段上，段到查询点距离必 <= tol）。
 #[allow(clippy::too_many_arguments)]
@@ -2050,7 +2088,7 @@ fn join_snap_layers(a: &str, b: &str) -> String {
 /// 吸附：给定世界坐标，在 tol_raw（图纸单位）内返回最近的端点/圆心/交点。
 /// 候选：直线两端、多段线全部顶点、圆/弧圆心、弧两端（端点/圆心）；
 /// 线段-线段交点（Line 与 Polyline 各段，含闭合多段线闭合段）、
-/// 线段-圆/弧交点（圆-圆交点暂不支持）；只看可见图层。
+/// 线段-圆/弧交点、圆-圆/圆-弧/弧-弧交点（弧交点须落在弧段角度内）；只看可见图层。
 /// 排序：距离优先（最近者胜）；同距时端点 > 交点 > 圆心
 /// （T 形交点恰在某端点上时报端点，来源更明确）。
 /// 交点性能：先粗筛——只有「到查询点距离 <= tol」的线段、以及
@@ -2155,6 +2193,17 @@ pub fn snap_point(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Option<S
         for c in &circs {
             for pt in seg_circle_intersections(s, c).into_iter().flatten() {
                 let layer = join_snap_layers(s.layer, c.layer);
+                consider(pt.0, pt.1, SnapKind::Intersection, &layer, &mut best);
+            }
+        }
+    }
+    // 圆-圆 / 圆-弧 / 弧-弧交点：候选圆已按 gap<=tol 粗筛并截断到 64 个，
+    // 两两求交至多约 2000 次；容差内交点必使两圆 gap<=tol，不会漏筛。
+    for i in 0..circs.len() {
+        for j in (i + 1)..circs.len() {
+            let (a, b) = (&circs[i], &circs[j]);
+            for pt in circle_circle_intersections(a, b).into_iter().flatten() {
+                let layer = join_snap_layers(a.layer, b.layer);
                 consider(pt.0, pt.1, SnapKind::Intersection, &layer, &mut best);
             }
         }
@@ -2796,6 +2845,67 @@ mod tests {
         assert_eq!(s.kind, SnapKind::Intersection);
         let e = 21000.0 + 1000.0 / std::f64::consts::SQRT_2;
         assert!((s.x - e).abs() < 1e-6 && (s.y - e).abs() < 1e-6, "{s:?}");
+    }
+
+    #[test]
+    fn snap_intersection_circle_circle_arc() {
+        // 圆-圆：两圆心距 1500、半径各 1000，交点 (21750, 21000±√(1000²-750²))
+        let mut doc = build_demo_drawing();
+        doc.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        doc.primitives.push(CadPrimitive::Circle { layer: "WALL".into(),
+            cx: 22500.0, cy: 21000.0, r: 1000.0, color_idx: 7 });
+        let h = (1000.0f64.powi(2) - 750.0f64.powi(2)).sqrt();
+        let s = snap_point(&doc, 21780.0, 21000.0 + h - 20.0, 200.0).expect("circle-circle upper");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 21750.0).abs() < 1e-9 && (s.y - (21000.0 + h)).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.layer, "COLUMN×WALL");
+        // 下交点同样可吸附（取最近者）
+        let s = snap_point(&doc, 21720.0, 21000.0 - h + 20.0, 200.0).expect("circle-circle lower");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.y - (21000.0 - h)).abs() < 1e-9, "{s:?}");
+        // 相切：单交点
+        doc.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 31000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        doc.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 33000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        let s = snap_point(&doc, 32010.0, 20990.0, 100.0).expect("circle tangent");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 32000.0).abs() < 1e-9 && (s.y - 21000.0).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.layer, "COLUMN"); // 同层只写一层
+        // 相离 / 内含 / 同心无交点，圆心又在容差外 -> 无吸附
+        let mut doc2 = build_demo_drawing();
+        doc2.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        doc2.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 24000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        doc2.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 400.0, color_idx: 1 });
+        assert!(snap_point(&doc2, 22500.0, 21000.0, 100.0).is_none());
+
+        // 弧-弧：上交点在两弧角度内可吸附，下交点在弧外不吸附
+        let mut doc3 = build_demo_drawing();
+        doc3.primitives.push(CadPrimitive::Arc { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 1000.0, start_deg: 0.0, end_deg: 90.0, color_idx: 1 });
+        doc3.primitives.push(CadPrimitive::Arc { layer: "WALL".into(),
+            cx: 22500.0, cy: 21000.0, r: 1000.0, start_deg: 90.0, end_deg: 180.0, color_idx: 7 });
+        let s = snap_point(&doc3, 21780.0, 21000.0 + h - 20.0, 200.0).expect("arc-arc");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 21750.0).abs() < 1e-9 && (s.y - (21000.0 + h)).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.layer, "COLUMN×WALL");
+        assert!(snap_point(&doc3, 21750.0, 21000.0 - h, 100.0).is_none(),
+            "弧外交点不应吸附");
+        // 圆-弧：整圆与弧的上交点可吸附
+        let mut doc4 = build_demo_drawing();
+        doc4.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        doc4.primitives.push(CadPrimitive::Arc { layer: "WALL".into(),
+            cx: 22500.0, cy: 21000.0, r: 1000.0, start_deg: 90.0, end_deg: 180.0, color_idx: 7 });
+        let s = snap_point(&doc4, 21780.0, 21000.0 + h - 20.0, 200.0).expect("circle-arc");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.y - (21000.0 + h)).abs() < 1e-9, "{s:?}");
+        assert!(snap_point(&doc4, 21750.0, 21000.0 - h, 100.0).is_none(),
+            "圆-弧的弧外交点不应吸附");
     }
 
     #[test]

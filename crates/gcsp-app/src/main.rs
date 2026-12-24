@@ -16,9 +16,9 @@ use gcsp_core::templates::{
 use gcsp_core::{
     CalcRow, CustomTemplate, EvalRowOutput, Issue, MappingRule, MeasureKind, MeasurementDiff,
     MeasurementRecord, ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind,
-    SavedCadDrawing, Specialty, SummaryDimension, WallDeductionOptions, apply_measurement_diff,
-    build_room_rows, build_wall_deduction_formula, builtin_constants, check_project, evaluate_tree,
-    summarize, validate_mapping,
+    SavedCadDrawing, Specialty, SummaryDimension, SummaryEntry, WallDeductionOptions,
+    apply_measurement_diff, build_room_rows, build_wall_deduction_formula, builtin_constants,
+    check_project, evaluate_tree, summarize, validate_mapping,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -344,6 +344,8 @@ enum AppMsg {
     // 汇总分组行定位：到计算书行 / 到图纸来源
     LocateSummaryRow(usize),
     LocateSummaryDrawing(usize),
+    /// 汇总页虚拟化：展开显示更多分组行
+    ShowMoreSummary,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -719,6 +721,13 @@ struct GcspApp {
 
     cached_evals: Vec<EvalRowOutput>,
     cached_summary: String,
+    /// beta.6 汇总页缓存：分组汇总在 recalc_cache 时算好排序，view 只读，
+    /// 不再每帧 summarize+sort（大工程整树重建时避免重影/卡顿）
+    cached_summary_entries: Vec<SummaryEntry>,
+    /// 汇总页虚拟化已展开行数上限（默认 120，点「显示更多」递增）
+    summary_show_limit: usize,
+    /// 分隔条拖拽布局应用节流时刻（beta.6 修拖拽旧帧残影）
+    last_layout_apply: Option<Instant>,
     selected_row_idx: Option<usize>,
     focus_group_idx: Option<usize>,
     focus_only: bool,
@@ -897,6 +906,30 @@ impl GcspApp {
                 .collect::<Vec<_>>()
                 .join("  |  ")
         };
+        // beta.6：分组汇总缓存（楼层→专业→清单项排序），汇总页 view 直接读，
+        // 数据变化时随 recalc_cache 一并刷新，避免每帧重算导致过渡重影。
+        let mut entries = summarize(&self.doc, SummaryDimension::FloorListItem);
+        let spec_rank = |e: &SummaryEntry| match e
+            .row_indices
+            .first()
+            .and_then(|&i| self.doc.rows.get(i))
+            .map(|r| r.specialty)
+        {
+            Some(Specialty::Civil) => 0u8,
+            Some(Specialty::Mep) => 1,
+            Some(Specialty::Decoration) => 2,
+            Some(Specialty::Rebar) => 3,
+            None => 4,
+        };
+        entries.sort_by(|a, b| {
+            (a.floor == gcsp_core::UNASSIGNED_FLOOR)
+                .cmp(&(b.floor == gcsp_core::UNASSIGNED_FLOOR))
+                .then(a.floor.cmp(&b.floor))
+                .then(spec_rank(a).cmp(&spec_rank(b)))
+                .then(a.item_name.cmp(&b.item_name))
+                .then(a.unit.cmp(&b.unit))
+        });
+        self.cached_summary_entries = entries;
     }
 
     fn persist_active_cad_into_doc(&mut self) {
@@ -1031,6 +1064,7 @@ impl GcspApp {
             mappings: Vec::new(),
             custom_templates: Vec::new(),
             parameters: self.doc.parameters.clone(),
+            diff_records: Vec::new(),
         };
         let evals = evaluate_tree(&tmp_doc);
         let mut lines = Vec::new();
@@ -1094,6 +1128,7 @@ impl GcspApp {
                     floor: existing.floor,
                     item_code: existing.item_code,
                     item_feature: existing.item_feature,
+                    override_reason: existing.override_reason,
                 };
                 self.is_dirty = true;
                 self.recalc_cache();
@@ -2245,6 +2280,9 @@ impl Component for GcspApp {
             redo_stack: Vec::new(),
             is_dirty: false,
             cached_evals: Vec::new(),
+            cached_summary_entries: Vec::new(),
+            summary_show_limit: 120,
+            last_layout_apply: None,
             cached_summary: String::new(),
             selected_row_idx: Some(2),
             focus_group_idx: None,
@@ -2325,10 +2363,23 @@ impl Component for GcspApp {
                     self.active_drag_edge = tick.active_mode;
                 }
                 if let Some((lw, rw, pct, dh, finished)) = tick.changed {
-                    self.settings.left_width = lw;
-                    self.settings.right_width = rw;
-                    self.settings.left_tree_pct = pct;
-                    self.settings.detail_height = dh;
+                    // beta.6 修拖拽残影：布局变化节流到约 30fps 且忽略 <1px 微动，
+                    // 减少整树重建频率；松手（finished）必应用并落盘。
+                    let delta = (lw - self.settings.left_width).abs()
+                        + (rw - self.settings.right_width).abs()
+                        + (pct - self.settings.left_tree_pct).abs()
+                        + (dh - self.settings.detail_height).abs();
+                    let due = self
+                        .last_layout_apply
+                        .map(|t| t.elapsed() >= Duration::from_millis(33))
+                        .unwrap_or(true);
+                    if finished || (due && delta >= 1.0) {
+                        self.last_layout_apply = Some(Instant::now());
+                        self.settings.left_width = lw;
+                        self.settings.right_width = rw;
+                        self.settings.left_tree_pct = pct;
+                        self.settings.detail_height = dh;
+                    }
                     fast = !finished;
                     if finished {
                         tray::save_settings(&self.settings);
@@ -2791,6 +2842,9 @@ impl Component for GcspApp {
             AppMsg::DeleteProjectParam(idx) => {
                 self.delete_project_param(idx);
             }
+            AppMsg::ShowMoreSummary => {
+                self.summary_show_limit = self.summary_show_limit.saturating_add(200);
+            }
             AppMsg::LocateSummaryRow(idx) => {
                 if idx < self.doc.rows.len() {
                     let name = self.doc.rows[idx].name.clone();
@@ -2994,7 +3048,7 @@ impl Component for GcspApp {
                 context.spawn_background(|_| {
                     let picked = rfd::FileDialog::new()
                         .set_title("导入 AutoCAD / 天正图纸 (.dwg / .dxf)")
-                        .add_filter("CAD 图纸", &["dwg", "dxf"])
+                        .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
                         .pick_file();
                     match picked {
                         Some(path) => AppMsg::CadLoaded(load_cad_file(&path)),
@@ -3984,7 +4038,7 @@ impl Component for GcspApp {
                     context.spawn_background(|_| {
                         let picked = rfd::FileDialog::new()
                             .set_title("重新导入当前图纸（同 id 差异对比）")
-                            .add_filter("CAD 图纸", &["dwg", "dxf"])
+                            .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
                             .pick_file();
                         match picked {
                             Some(path) => AppMsg::CadReimportLoaded(load_cad_file(&path)),
@@ -4202,7 +4256,7 @@ impl Component for GcspApp {
                                 ),
                             Button::new()
                                 .background(Brush::Solid(pal.btn_bg))
-                                .content(btn_txt("导入 DWG/DXF", pal.text_pri))
+                                .content(btn_txt("导入 DWG/DXF/PDF", pal.text_pri))
                                 .on_click(context.message(AppMsg::PickImportCad)),
                             Button::new()
                                 .background(Brush::Solid(if self.sidebar_collapsed {
@@ -5207,30 +5261,15 @@ impl Component for GcspApp {
                         .foreground(fg_mut.clone()).font_size(11.5).into());
                 }
 
-                // 分组汇总：core summarize 按楼层+清单项聚合，专业取首行 specialty
-                // 分组展示（楼层 → 专业 → 清单项）；点行定位计算行/图纸来源。
-                let mut entries = summarize(&self.doc, SummaryDimension::FloorListItem);
+                // 分组汇总：读 recalc_cache 缓存（已按楼层→专业→清单项排序），
+                // view 不再每帧重算；虚拟化只渲染 summary_show_limit 行。
+                let entries = &self.cached_summary_entries;
                 let spec_of = |e: &gcsp_core::SummaryEntry| {
                     e.row_indices
                         .first()
                         .and_then(|&i| self.doc.rows.get(i))
                         .map(|r| r.specialty)
                 };
-                entries.sort_by(|a, b| {
-                    let rank = |e: &gcsp_core::SummaryEntry| match spec_of(e) {
-                        Some(Specialty::Civil) => 0u8,
-                        Some(Specialty::Mep) => 1,
-                        Some(Specialty::Decoration) => 2,
-                        Some(Specialty::Rebar) => 3,
-                        None => 4,
-                    };
-                    (a.floor == gcsp_core::UNASSIGNED_FLOOR)
-                        .cmp(&(b.floor == gcsp_core::UNASSIGNED_FLOOR))
-                        .then(a.floor.cmp(&b.floor))
-                        .then(rank(a).cmp(&rank(b)))
-                        .then(a.item_name.cmp(&b.item_name))
-                        .then(a.unit.cmp(&b.unit))
-                });
                 let mut group_items: Vec<View> = vec![
                     TextBlock::new()
                         .text("分组汇总（楼层 / 专业 / 清单项）· 点「定位计算行/定位图纸」跳转")
@@ -5249,7 +5288,7 @@ impl Component for GcspApp {
                 }
                 let mut last_floor = String::new();
                 let mut last_spec = String::new();
-                for entry in entries.iter().take(300) {
+                for entry in entries.iter().take(self.summary_show_limit) {
                     if entry.floor != last_floor {
                         last_floor = entry.floor.clone();
                         last_spec.clear();
@@ -5361,15 +5400,26 @@ impl Component for GcspApp {
                             .into(),
                     );
                 }
-                if entries.len() > 300 {
+                if entries.len() > self.summary_show_limit {
                     group_items.push(
-                        TextBlock::new()
-                            .text(format!(
-                                "（共 {} 个清单项，只显示前 300 个；导出 Excel 查看完整汇总）",
-                                entries.len()
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(6.0)
+                            .children((
+                                TextBlock::new()
+                                    .text(format!(
+                                        "（共 {} 个清单项，已显示前 {} 个）",
+                                        entries.len(),
+                                        self.summary_show_limit
+                                    ))
+                                    .foreground(fg_mut.clone())
+                                    .font_size(11.0)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                Button::new()
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .content(btn_txt_small("显示更多", pal.text_acc))
+                                    .on_click(context.message(AppMsg::ShowMoreSummary)),
                             ))
-                            .foreground(fg_mut.clone())
-                            .font_size(11.0)
                             .into(),
                     );
                 }
@@ -5834,9 +5884,9 @@ impl Component for GcspApp {
                         pal.surface_bg, pal.border, Thickness::uniform(32.0), 10.0,
                         StackPanel::new().spacing(12.0).children((
                             TextBlock::new().text("图纸算量起步向导").foreground(fg_pri.clone()).font_size(18.0),
-                            TextBlock::new().text("① 导入 DWG / DXF 图纸（或点击下方直接加载内置示例户型图纸体验）\n② 确认图纸单位（mm→m 或原值 m）并查看导入诊断\n③ 只对可计量图层/闭合环/图块执行取量入表（文字与标注默认排除）\n④ 图纸与来源引用自动随 .gcsp 保存，在计算书点「在图纸中定位」可随时高亮复核").foreground(fg_mut.clone()).font_size(13.0),
+                            TextBlock::new().text("① 导入 DWG / DXF / 矢量 PDF 图纸（扫描 PDF 不支持；或点击下方加载内置示例）\n② 确认图纸单位/比例（PDF 需两点校准或手动比例）并查看导入诊断\n③ 只对可计量图层/闭合环/图块执行取量入表（文字与标注默认排除）\n④ 图纸与来源引用自动随 .gcsp 保存，在计算书点「在图纸中定位」可随时高亮复核").foreground(fg_mut.clone()).font_size(13.0),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((
-                                Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("导入 DWG / DXF 图纸", pal.text_acc)).on_click(context.message(AppMsg::PickImportCad)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("导入 DWG / DXF / PDF 图纸", pal.text_acc)).on_click(context.message(AppMsg::PickImportCad)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("加载示例图纸体验", pal.text_pri)).on_click(context.message(AppMsg::LoadDemoCad)),
                             )),
                         )),

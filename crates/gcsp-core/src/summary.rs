@@ -3,15 +3,15 @@
 //! 只统计明细行（Item）求值成功的工程量；不同单位永不相加（键中含单位）。
 //! 楼层取值顺序：行 `floor` 字段 → 来源量测所属图纸的 `floor` →「未分楼层」。
 
-use crate::{evaluate_tree, ProjectDoc, RowKind, Specialty};
+use crate::{evaluate_tree, EvalRowOutput, ProjectDoc, RowKind, Specialty};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// 未标注楼层时的占位名。
 pub const UNASSIGNED_FLOOR: &str = "未分楼层";
 
 /// 聚合维度。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum SummaryDimension {
     /// 按楼层（+单位）
     Floor,
@@ -105,6 +105,15 @@ pub fn row_floor(doc: &ProjectDoc, row_index: usize) -> String {
 /// 「未分楼层」排在具体楼层之后。
 pub fn summarize(doc: &ProjectDoc, dimension: SummaryDimension) -> Vec<SummaryEntry> {
     let evals = evaluate_tree(doc);
+    summarize_with_evals(doc, dimension, &evals)
+}
+
+/// 同 [`summarize`]，但复用调用方已算好的求值结果（避免重复 evaluate_tree）。
+fn summarize_with_evals(
+    doc: &ProjectDoc,
+    dimension: SummaryDimension,
+    evals: &[EvalRowOutput],
+) -> Vec<SummaryEntry> {
     // 键: (楼层排序键, 楼层, 专业序, 专业名, 编码, 名称, 特征, 单位)
     type Key = (u8, String, u8, String, String, String, String, String);
     let mut map: BTreeMap<Key, SummaryEntry> = BTreeMap::new();
@@ -218,11 +227,177 @@ pub fn summarize_all(doc: &ProjectDoc) -> ProjectSummary {
         }
     }
     ProjectSummary {
-        by_floor: summarize_by_floor(doc),
-        by_specialty: summarize_by_specialty(doc),
-        by_list_item: summarize_by_list_item(doc),
+        by_floor: summarize_with_evals(doc, SummaryDimension::Floor, &evals),
+        by_specialty: summarize_with_evals(doc, SummaryDimension::Specialty, &evals),
+        by_list_item: summarize_with_evals(doc, SummaryDimension::ListItem, &evals),
         item_row_count,
         error_row_count,
+    }
+}
+
+// ---- 汇总渲染缓存（beta.6）：内容哈希键 + 按维度缓存，供 app 虚拟化列表复用 ----
+
+/// FNV-1a 64 位增量哈希（确定性、跨运行一致；仅作缓存键，非加密用途）。
+struct Fnv1a(u64);
+
+impl Fnv1a {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.write(&(s.len() as u64).to_le_bytes());
+        self.write(s.as_bytes());
+        self.write(&[0xff]);
+    }
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(v) => {
+                self.write(&[1]);
+                self.str(v);
+            }
+            None => self.write(&[0]),
+        }
+    }
+    fn f64(&mut self, v: f64) {
+        self.write(&v.to_bits().to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.write(&v.to_le_bytes());
+    }
+}
+
+/// 汇总输入内容哈希：只覆盖影响汇总结果的字段——
+/// 计算行（类型/专业/变量名/名称/公式/系数/单位/备注/楼层/清单编码/特征/来源量测）、
+/// 量测（id/图纸/值）、图纸（id/楼层）、工程参数（名/值）、小数位设置。
+/// 项目名、锁定、核对状态、折叠、覆盖原因等不影响汇总的改动不会使缓存失效。
+/// 确定性哈希（FNV-1a），同一内容跨运行同键；仅作缓存失效判断，
+/// 极端碰撞时 app 可调用 [`SummaryCache::invalidate`] 强制刷新。
+pub fn summary_content_hash(doc: &ProjectDoc) -> u64 {
+    let mut h = Fnv1a::new();
+    h.u64(doc.expr_decimals as u64);
+    h.u64(doc.total_decimals as u64);
+    h.u64(doc.rows.len() as u64);
+    for row in &doc.rows {
+        h.u64(match row.kind {
+            RowKind::Group => 0,
+            RowKind::Item => 1,
+        });
+        h.u64(row.specialty as u64);
+        h.str(&row.var_name);
+        h.str(&row.name);
+        h.str(&row.formula);
+        h.str(&row.count_expr);
+        h.str(&row.unit);
+        h.str(&row.note);
+        h.str(&row.floor);
+        h.str(&row.item_code);
+        h.str(&row.item_feature);
+        h.opt_str(&row.source_measurement_id);
+    }
+    h.u64(doc.measurements.len() as u64);
+    for m in &doc.measurements {
+        h.str(&m.id);
+        h.str(&m.drawing_id);
+        h.f64(m.raw_value);
+    }
+    h.u64(doc.drawings.len() as u64);
+    for d in &doc.drawings {
+        h.str(&d.id);
+        h.str(&d.floor);
+    }
+    h.u64(doc.parameters.len() as u64);
+    for p in &doc.parameters {
+        h.str(&p.name);
+        h.f64(p.value);
+    }
+    h.0
+}
+
+/// 汇总缓存：以 [`summary_content_hash`] 为键，内容未变时直接复用
+/// 上次的 [`ProjectSummary`] 与各维度条目（返回引用、零拷贝），
+/// 供 app 虚拟化列表每帧渲染时调用，避免重复 evaluate_tree + 聚合。
+/// 内容变化（公式/量测/参数/楼层等汇总输入）时自动失效重算。
+#[derive(Debug, Default)]
+pub struct SummaryCache {
+    key: Option<u64>,
+    summary: Option<ProjectSummary>,
+    by_dimension: HashMap<SummaryDimension, Vec<SummaryEntry>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl SummaryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 当前缓存键（内容哈希）；从未计算或已失效时为 None。
+    pub fn cached_key(&self) -> Option<u64> {
+        self.key
+    }
+
+    /// 缓存是否与当前 doc 内容一致（不触发重算）。
+    pub fn is_fresh(&self, doc: &ProjectDoc) -> bool {
+        self.key == Some(summary_content_hash(doc))
+    }
+
+    /// 命中/未命中次数（诊断用：虚拟化渲染应以命中为主）。
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// 强制失效，下次取用时重算（统计计数保留）。
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.summary = None;
+        self.by_dimension.clear();
+    }
+
+    fn ensure_fresh(&mut self, doc: &ProjectDoc) {
+        let key = summary_content_hash(doc);
+        if self.key == Some(key) && self.summary.is_some() {
+            self.hits += 1;
+            return;
+        }
+        self.misses += 1;
+        self.key = Some(key);
+        self.summary = Some(summarize_all(doc));
+        self.by_dimension.clear();
+    }
+
+    /// 取完整汇总（楼层/专业/清单项三维度）：内容未变返回缓存引用。
+    pub fn get_or_compute(&mut self, doc: &ProjectDoc) -> &ProjectSummary {
+        self.ensure_fresh(doc);
+        self.summary.as_ref().expect("ensure_fresh 后必有汇总")
+    }
+
+    /// 取某维度条目：常用三维度直接借用完整汇总，
+    /// 复合维度（楼层+专业/楼层+清单项）按维度单独缓存。
+    /// 内容未变返回缓存切片引用，虚拟化列表可直接按下标取行。
+    pub fn summarize_cached(
+        &mut self,
+        doc: &ProjectDoc,
+        dimension: SummaryDimension,
+    ) -> &[SummaryEntry] {
+        self.ensure_fresh(doc);
+        match dimension {
+            SummaryDimension::Floor => &self.summary.as_ref().unwrap().by_floor,
+            SummaryDimension::Specialty => &self.summary.as_ref().unwrap().by_specialty,
+            SummaryDimension::ListItem => &self.summary.as_ref().unwrap().by_list_item,
+            composite => self
+                .by_dimension
+                .entry(composite)
+                .or_insert_with(|| summarize(doc, composite)),
+        }
     }
 }
 
@@ -295,5 +470,78 @@ mod tests {
         // 楼层+专业复合维度
         let fs = summarize(&doc, SummaryDimension::FloorSpecialty);
         assert!(fs.iter().any(|e| e.floor == "二层" && e.specialty == Some(Specialty::Civil)));
+    }
+
+    #[test]
+    fn summary_cache_hit_invalidate_and_cosmetic_change() {
+        let mut doc = sample_doc();
+        let mut cache = SummaryCache::new();
+        assert_eq!(cache.cached_key(), None);
+        assert!(!cache.is_fresh(&doc));
+
+        let first = cache.get_or_compute(&doc).clone();
+        assert_eq!(first, summarize_all(&doc));
+        assert_eq!((cache.hits(), cache.misses()), (0, 1));
+        assert!(cache.is_fresh(&doc));
+        assert_eq!(cache.cached_key(), Some(summary_content_hash(&doc)));
+
+        // 内容未变：命中复用（虚拟化每帧取用零重算）
+        assert_eq!(cache.get_or_compute(&doc), &first);
+        assert_eq!(cache.summarize_cached(&doc, SummaryDimension::Floor), first.by_floor.as_slice());
+        // 复合维度单独缓存且与直接计算一致
+        let composite = cache
+            .summarize_cached(&doc, SummaryDimension::FloorListItem)
+            .to_vec();
+        assert_eq!(composite, summarize(&doc, SummaryDimension::FloorListItem));
+        assert_eq!(cache.misses(), 1, "同内容不应重算");
+
+        // 不影响汇总的改动（项目名/锁定/核对状态/覆盖原因）不失效
+        doc.project_name = "改名".into();
+        doc.rows[1].locked = true;
+        doc.rows[1].review_status = crate::ReviewStatus::Verified;
+        doc.rows[1].override_reason = "签证".into();
+        assert!(cache.is_fresh(&doc), "无关改动不应使汇总缓存失效");
+        assert_eq!(cache.get_or_compute(&doc), &first);
+        assert_eq!(cache.misses(), 1);
+
+        // 公式变化 → 失效重算，复合维度缓存一并刷新
+        doc.rows[1].formula = "20*0.24".into();
+        assert!(!cache.is_fresh(&doc));
+        let second = cache.get_or_compute(&doc).clone();
+        assert_eq!(cache.misses(), 2);
+        assert_ne!(second, first);
+        let civil = second
+            .by_specialty
+            .iter()
+            .find(|e| e.specialty == Some(Specialty::Civil))
+            .unwrap();
+        assert!((civil.quantity - 9.0).abs() < 1e-9, "4.8+4.2，{}", civil.quantity);
+        assert_eq!(
+            cache.summarize_cached(&doc, SummaryDimension::FloorListItem),
+            summarize(&doc, SummaryDimension::FloorListItem).as_slice()
+        );
+
+        // 量测值/参数值变化同样失效
+        let mut doc2 = doc.clone();
+        doc2.measurements[0].raw_value = 50.0;
+        assert!(!cache.is_fresh(&doc2));
+        let mut doc3 = doc.clone();
+        doc3.parameters[0].value += 1.0;
+        assert!(!cache.is_fresh(&doc3));
+
+        // 手动失效后重算，统计保留
+        cache.invalidate();
+        assert_eq!(cache.cached_key(), None);
+        assert_eq!(cache.get_or_compute(&doc), &second);
+        assert_eq!(cache.misses(), 3);
+    }
+
+    #[test]
+    fn summary_content_hash_is_deterministic() {
+        let doc = sample_doc();
+        assert_eq!(summary_content_hash(&doc), summary_content_hash(&doc.clone()));
+        let mut other = doc.clone();
+        other.rows[1].floor = "三层".into();
+        assert_ne!(summary_content_hash(&doc), summary_content_hash(&other));
     }
 }

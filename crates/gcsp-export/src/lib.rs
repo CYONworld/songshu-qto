@@ -1,7 +1,7 @@
 use gcsp_core::formula::{parse_formula, to_excel_formula};
 use gcsp_core::{
-    builtin_constants, evaluate_tree, parameter_vars, summarize_by_list_item, ProjectDoc,
-    ReviewStatus, RowKind,
+    builtin_constants, evaluate_tree, parameter_vars, summarize_by_list_item, DiffRecord,
+    MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
 };
 
 /// 计算书 sheet 名（与清单 sheet 并存）。
@@ -12,6 +12,10 @@ pub const BILL_SHEET_NAME: &str = "工程量清单";
 pub const SUMMARY_SHEET_NAME: &str = "工程量分类汇总表";
 /// 工程参数表 sheet 名（层高/墙厚/保温系数…，公式引用来源可审计）。
 pub const PARAMETER_SHEET_NAME: &str = "工程参数表";
+/// 审计表 sheet 名：逐明细行来源/核对状态/人工覆盖/锁定/公式/工程量。
+pub const AUDIT_SHEET_NAME: &str = "审计表";
+/// 差异记录 sheet 名：图纸重导差异（旧值/新值/差额/处理状态/受影响行）。
+pub const DIFF_SHEET_NAME: &str = "差异记录";
 
 /// 清单 sheet 的一行（按清单项聚合后）。
 #[derive(Debug, Clone, PartialEq)]
@@ -44,11 +48,120 @@ pub fn bill_of_quantities_rows(doc: &ProjectDoc) -> Vec<BillOfQuantitiesRow> {
         })
         .collect()
 }
+/// 审计表一行（每个明细计算行一行，分组行不入审计表）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditRow {
+    pub seq: usize,
+    /// 树状编号，如 "1.2.3"，与计算书 sheet 对应定位
+    pub tree_code: String,
+    pub name: String,
+    pub specialty: String,
+    /// 来源标签：行 source_label → 来源量测 label → 空（无图纸来源）
+    pub source_label: String,
+    /// 来源量测 ID，如 "D01_M001"；无来源为空串
+    pub source_measurement_id: String,
+    /// 有效核对状态（求值出错=错误，人工覆盖其次）
+    pub review_status: ReviewStatus,
+    pub manual_override: bool,
+    pub override_reason: String,
+    pub locked: bool,
+    pub formula: String,
+    pub count_expr: String,
+    pub unit: String,
+    /// 工程量（求值失败为 None，见 error）
+    pub quantity: Option<f64>,
+    pub error: Option<String>,
+    pub note: String,
+}
+
+/// 审计表数据：逐明细行列出来源追溯与核对/覆盖/锁定状态，供第三方复核。
+pub fn audit_rows(doc: &ProjectDoc) -> Vec<AuditRow> {
+    let evals = evaluate_tree(doc);
+    let mut out = Vec::new();
+    for (row, ev) in doc.rows.iter().zip(evals.iter()) {
+        if row.kind != RowKind::Item {
+            continue;
+        }
+        let source_label = row
+            .source_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                row.source_measurement_id.as_ref().and_then(|mid| {
+                    doc.measurements.iter().find(|m| &m.id == mid).map(|m| m.label.clone())
+                })
+            })
+            .unwrap_or_default();
+        out.push(AuditRow {
+            seq: out.len() + 1,
+            tree_code: ev.tree_code.clone(),
+            name: row.name.clone(),
+            specialty: row.specialty.label().to_string(),
+            source_label,
+            source_measurement_id: row.source_measurement_id.clone().unwrap_or_default(),
+            review_status: row.effective_review_status(ev.subtotal.is_err()),
+            manual_override: row.manual_override,
+            override_reason: row.override_reason.clone(),
+            locked: row.locked,
+            formula: row.formula.clone(),
+            count_expr: row.count_expr.clone(),
+            unit: row.unit.clone(),
+            quantity: ev.subtotal.as_ref().ok().copied(),
+            error: ev.subtotal.as_ref().err().cloned(),
+            note: row.note.clone(),
+        });
+    }
+    out
+}
+
+/// 差异记录「受影响行」列文本：`行{下标+1} {名称}（人工覆盖/锁定）`，多行以「；」连接。
+pub fn diff_affected_rows_text(record: &DiffRecord) -> String {
+    record
+        .affected_rows
+        .iter()
+        .map(|r| {
+            let mut flags = Vec::new();
+            if r.manual_override {
+                flags.push("人工覆盖");
+            }
+            if r.locked {
+                flags.push("锁定");
+            }
+            if flags.is_empty() {
+                format!("行{} {}", r.row_index + 1, r.name)
+            } else {
+                format!("行{} {}（{}）", r.row_index + 1, r.name, flags.join("/"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
 use rust_xlsxwriter::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+/// 导出 Excel：计算书/清单/分类汇总/工程参数/审计表/差异记录六个 sheet。
+/// 差异记录取工程内持久化的 `doc.diff_records`（重导时自动追加）。
 pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
+    export_impl(doc, &[], path)
+}
+
+/// 同 [`export_to_xlsx`]，并把本次重导的瞬时差异（尚未持久化时）
+/// 追加到差异记录 sheet（接在工程已存记录之后，处理状态按
+/// 是否可自动应用判定）。已用 apply_measurement_diff 写入
+/// `doc.diff_records` 的差异不要重复传入。
+pub fn export_to_xlsx_with_diffs(
+    doc: &ProjectDoc,
+    diffs: &[MeasurementDiff],
+    path: &Path,
+) -> Result<(), String> {
+    let extra: Vec<DiffRecord> =
+        diffs.iter().map(|d| d.to_record("", d.can_auto_apply())).collect();
+    export_impl(doc, &extra, path)
+}
+
+fn export_impl(doc: &ProjectDoc, extra_diff_records: &[DiffRecord], path: &Path) -> Result<(), String> {
     let evals = evaluate_tree(doc);
     let mut workbook = Workbook::new();
 
@@ -78,6 +191,10 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
     ws_bill.set_name(BILL_SHEET_NAME).map_err(|e| e.to_string())?;
     let mut ws_params = Worksheet::new();
     ws_params.set_name(PARAMETER_SHEET_NAME).map_err(|e| e.to_string())?;
+    let mut ws_audit = Worksheet::new();
+    ws_audit.set_name(AUDIT_SHEET_NAME).map_err(|e| e.to_string())?;
+    let mut ws_diff = Worksheet::new();
+    ws_diff.set_name(DIFF_SHEET_NAME).map_err(|e| e.to_string())?;
 
     ws_detail.merge_range(0, 0, 0, 9, &format!("{} - 工程量计算书", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
     ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
@@ -258,10 +375,122 @@ pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
         p_row += 1;
     }
 
+    // ---- beta.6 审计表 sheet：逐明细行来源/状态/覆盖/锁定/公式/工程量 ----
+    ws_audit.merge_range(0, 0, 0, 14, &format!("{} - 审计表", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
+    ws_audit.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    let audit_headers = [
+        "序号", "编号", "项目名称", "专业", "来源标签", "来源量测ID", "核对状态",
+        "人工覆盖", "覆盖原因", "锁定", "计算公式", "系数", "单位", "工程量", "备注",
+    ];
+    let audit_widths = [7.0, 11.0, 26.0, 9.0, 34.0, 15.0, 15.0, 11.0, 30.0, 10.0, 44.0, 10.0, 9.0, 15.0, 26.0];
+    for (col, (h, w)) in audit_headers.iter().zip(audit_widths.iter()).enumerate() {
+        ws_audit.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    ws_audit.set_row_height(1, 24).map_err(|e| e.to_string())?;
+    ws_audit.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
+    let audit = audit_rows(doc);
+    let mut a_row: u32 = 2;
+    if audit.is_empty() {
+        ws_audit.write_with_format(a_row, 0, "（暂无明细计算行）", &left_fmt).map_err(|e| e.to_string())?;
+    }
+    for r in &audit {
+        ws_audit.write_with_format(a_row, 0, r.seq as i64, &center_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 1, r.tree_code.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 2, r.name.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 3, r.specialty.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 4, r.source_label.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 5, r.source_measurement_id.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        let status_fmt = match r.review_status {
+            ReviewStatus::Verified => &status_verified_fmt,
+            ReviewStatus::Pending => &status_pending_fmt,
+            ReviewStatus::ManualOverride => &warn_fmt,
+            ReviewStatus::Error => &status_error_fmt,
+            ReviewStatus::FormulaOnly => &status_formula_fmt,
+        };
+        ws_audit.write_with_format(a_row, 6, r.review_status.label(), status_fmt).map_err(|e| e.to_string())?;
+        if r.manual_override {
+            ws_audit.write_with_format(a_row, 7, "⚠ 是", &warn_fmt).map_err(|e| e.to_string())?;
+        } else {
+            ws_audit.write_with_format(a_row, 7, "否", &center_fmt).map_err(|e| e.to_string())?;
+        }
+        ws_audit.write_with_format(a_row, 8, r.override_reason.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        if r.locked {
+            ws_audit.write_with_format(a_row, 9, "🔒 是", &warn_fmt).map_err(|e| e.to_string())?;
+        } else {
+            ws_audit.write_with_format(a_row, 9, "否", &center_fmt).map_err(|e| e.to_string())?;
+        }
+        ws_audit.write_with_format(a_row, 10, r.formula.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 11, r.count_expr.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_audit.write_with_format(a_row, 12, r.unit.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        match (r.quantity, &r.error) {
+            (Some(v), _) => ws_audit.write_with_format(a_row, 13, v, &qty_fmt).map_err(|e| e.to_string())?,
+            (None, Some(e)) => ws_audit
+                .write_with_format(a_row, 13, format!("错误: {e}").as_str(), &status_error_fmt)
+                .map_err(|e| e.to_string())?,
+            (None, None) => ws_audit.write_with_format(a_row, 13, "", &center_fmt).map_err(|e| e.to_string())?,
+        };
+        ws_audit.write_with_format(a_row, 14, r.note.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        a_row += 1;
+    }
+
+    // ---- beta.6 差异记录 sheet：重导差异旧值/新值/差额/处理状态/受影响行 ----
+    ws_diff.merge_range(0, 0, 0, 15, &format!("{} - 差异记录（图纸重导）", doc.project_name), &title_fmt).map_err(|e| e.to_string())?;
+    ws_diff.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    let diff_headers = [
+        "序号", "记录时间", "量测ID", "图纸ID", "来源标签", "差异类型", "旧值", "新值",
+        "差额", "变化%", "旧单位", "新单位", "单位变化", "处理状态", "受影响行", "备注",
+    ];
+    let diff_widths = [7.0, 17.0, 15.0, 10.0, 32.0, 10.0, 13.0, 13.0, 13.0, 10.0, 9.0, 9.0, 10.0, 14.0, 40.0, 26.0];
+    for (col, (h, w)) in diff_headers.iter().zip(diff_widths.iter()).enumerate() {
+        ws_diff.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    ws_diff.set_row_height(1, 24).map_err(|e| e.to_string())?;
+    ws_diff.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
+    let pct_fmt = Format::new().set_border(FormatBorder::Thin).set_num_format("0.00").set_align(FormatAlign::Right);
+    let records: Vec<&DiffRecord> = doc.diff_records.iter().chain(extra_diff_records.iter()).collect();
+    let mut d_row: u32 = 2;
+    if records.is_empty() {
+        ws_diff.write_with_format(d_row, 0, "（暂无重导差异记录）", &left_fmt).map_err(|e| e.to_string())?;
+    }
+    for (i, rec) in records.iter().enumerate() {
+        ws_diff.write_with_format(d_row, 0, (i + 1) as i64, &center_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 1, rec.recorded_at.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 2, rec.measurement_id.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 3, rec.drawing_id.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 4, rec.label.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 5, rec.kind.label(), &center_fmt).map_err(|e| e.to_string())?;
+        for (col, value) in [(6u16, rec.old_value), (7, rec.new_value), (8, rec.delta)] {
+            match value {
+                Some(v) => ws_diff.write_with_format(d_row, col, v, &qty_fmt).map_err(|e| e.to_string())?,
+                None => ws_diff.write_with_format(d_row, col, "", &center_fmt).map_err(|e| e.to_string())?,
+            };
+        }
+        match rec.delta_percent {
+            Some(v) => ws_diff.write_with_format(d_row, 9, v, &pct_fmt).map_err(|e| e.to_string())?,
+            None => ws_diff.write_with_format(d_row, 9, "", &center_fmt).map_err(|e| e.to_string())?,
+        };
+        ws_diff.write_with_format(d_row, 10, rec.old_unit.as_deref().unwrap_or(""), &center_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 11, rec.new_unit.as_deref().unwrap_or(""), &center_fmt).map_err(|e| e.to_string())?;
+        if rec.unit_changed {
+            ws_diff.write_with_format(d_row, 12, "⚠ 是", &warn_fmt).map_err(|e| e.to_string())?;
+        } else {
+            ws_diff.write_with_format(d_row, 12, "否", &center_fmt).map_err(|e| e.to_string())?;
+        }
+        let state_fmt = if rec.applied { &status_verified_fmt } else { &warn_fmt };
+        ws_diff.write_with_format(d_row, 13, rec.status_label(), state_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 14, diff_affected_rows_text(rec).as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws_diff.write_with_format(d_row, 15, rec.note.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        d_row += 1;
+    }
+
     workbook.push_worksheet(ws_detail);
     workbook.push_worksheet(ws_bill);
     workbook.push_worksheet(ws_summary);
     workbook.push_worksheet(ws_params);
+    workbook.push_worksheet(ws_audit);
+    workbook.push_worksheet(ws_diff);
     workbook.save(path).map_err(|e| format!("保存 Excel 失败: {e}"))?;
     Ok(())
 }
@@ -284,7 +513,7 @@ mod tests {
             schema_version: 2, project_name: "测试工程".into(), expr_decimals: 4, total_decimals: 3,
             rows: vec![CalcRow::group(0, Specialty::Decoration, "装修"), row],
             drawings: Vec::new(), measurements: vec![meas], mappings: Vec::new(), custom_templates: Vec::new(),
-            parameters: gcsp_core::default_parameters(),
+            parameters: gcsp_core::default_parameters(), diff_records: Vec::new(),
         };
         let path = std::env::temp_dir().join("gcsp_export_test_v120.xlsx");
         export_to_xlsx(&doc, &path).expect("export should succeed");
@@ -327,10 +556,84 @@ mod tests {
         export_to_xlsx(&doc, &path).expect("export with bill sheet");
         let bytes = std::fs::read(&path).expect("xlsx exists");
         assert!(bytes.len() > 1000);
-        // xlsx 为 zip：sheet 文件名在本地文件头中明文出现，4 个 sheet 应齐全
+        // xlsx 为 zip：sheet 文件名在本地文件头中明文出现，6 个 sheet 应齐全
+        // （计算书/清单/分类汇总/工程参数/审计表/差异记录）
         let text = String::from_utf8_lossy(&bytes);
-        for sheet in ["sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml"] {
+        for sheet in ["sheet1.xml", "sheet2.xml", "sheet3.xml", "sheet4.xml", "sheet5.xml", "sheet6.xml"] {
             assert!(text.contains(sheet), "missing {sheet}");
         }
+    }
+
+    #[test]
+    fn audit_rows_and_diff_sheet_export() {
+        use gcsp_core::{apply_measurement_diff_at, DiffKind};
+        let meas = MeasurementRecord {
+            id: "D01_M001".into(), drawing_id: "D01".into(), layer: "ROOM".into(),
+            kind: MeasureKind::Area, raw_value: 22.68, unit: "m²".into(),
+            label: "D01 / ROOM / 闭合#1 / 面积".into(),
+        };
+        let mut auto = CalcRow::item_from_measurement(
+            1, Specialty::Decoration, "房间地面", "D01_M001[面积]", "m²", "", &meas,
+        );
+        auto.review_status = ReviewStatus::Verified;
+        let mut manual = CalcRow::item(1, Specialty::Civil, "", "签证墙", "10*0.24", "2", "m³", "");
+        manual.mark_manual_override("按现场签证单 QZ-01");
+        manual.locked = true;
+        let bad = CalcRow::item(1, Specialty::Civil, "", "坏行", "不存在变量*2", "1", "m³", "");
+        let mut doc = ProjectDoc {
+            rows: vec![CalcRow::group(0, Specialty::Decoration, "装修"), auto, manual, bad],
+            measurements: vec![meas.clone()],
+            parameters: gcsp_core::default_parameters(),
+            ..Default::default()
+        };
+
+        // 审计数据：分组行不入表，来源/状态/覆盖/锁定/公式/工程量齐全
+        let audit = audit_rows(&doc);
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[0].source_label, "D01 / ROOM / 闭合#1 / 面积");
+        assert_eq!(audit[0].source_measurement_id, "D01_M001");
+        assert_eq!(audit[0].review_status, ReviewStatus::Verified);
+        assert!(!audit[0].manual_override && !audit[0].locked);
+        assert_eq!(audit[0].quantity, Some(22.68));
+        assert_eq!(audit[1].source_label, "");
+        assert_eq!(audit[1].review_status, ReviewStatus::ManualOverride);
+        assert!(audit[1].manual_override && audit[1].locked);
+        assert_eq!(audit[1].override_reason, "按现场签证单 QZ-01");
+        assert_eq!(audit[1].formula, "10*0.24");
+        assert_eq!(audit[1].count_expr, "2");
+        assert_eq!(audit[1].quantity, Some(4.8));
+        assert_eq!(audit[2].review_status, ReviewStatus::Error);
+        assert_eq!(audit[2].quantity, None);
+        assert!(audit[2].error.is_some());
+
+        // 重导：量测变化自动生效并写入 diff_records，导出含差异记录 sheet
+        let mut new_meas = meas.clone();
+        new_meas.raw_value = 25.0;
+        let diffs = apply_measurement_diff_at(&mut doc, &[new_meas], "2026-12-25 10:30");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(doc.diff_records.len(), 1);
+        let rec = &doc.diff_records[0];
+        assert_eq!(rec.kind, DiffKind::Changed);
+        assert!(rec.applied);
+        assert_eq!(diff_affected_rows_text(rec), "行2 房间地面");
+
+        let path = std::env::temp_dir().join("gcsp_export_audit_diff_test.xlsx");
+        export_to_xlsx(&doc, &path).expect("export with audit/diff sheets");
+        let bytes = std::fs::read(&path).expect("xlsx exists");
+        let text = String::from_utf8_lossy(&bytes);
+        for sheet in ["sheet5.xml", "sheet6.xml"] {
+            assert!(text.contains(sheet), "missing {sheet}");
+        }
+
+        // 瞬时差异也可直接导出（未持久化时追加到差异记录 sheet）
+        let path2 = std::env::temp_dir().join("gcsp_export_with_diffs_test.xlsx");
+        export_to_xlsx_with_diffs(&doc, &diffs, &path2).expect("export with transient diffs");
+        assert!(std::fs::metadata(&path2).unwrap().len() > 1000);
+
+        // 空工程：审计/差异 sheet 仍生成（占位行），不报错
+        let empty = ProjectDoc::default();
+        let path3 = std::env::temp_dir().join("gcsp_export_empty_audit_test.xlsx");
+        export_to_xlsx(&empty, &path3).expect("export empty doc");
+        assert!(std::fs::metadata(&path3).unwrap().len() > 1000);
     }
 }

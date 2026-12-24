@@ -4,12 +4,18 @@
 
 use crate::formula::{collect_vars, parse_formula};
 use crate::{MeasurementRecord, ProjectDoc, ReviewStatus, RowKind};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 工程内持久化的重导差异记录上限（超出丢弃最旧，防止 .gcsp 无限膨胀）。
+pub const MAX_DIFF_RECORDS: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DiffKind {
     Added,
     Removed,
+    /// 旧记录缺 kind 字段时的默认值
+    #[default]
     Changed,
 }
 
@@ -23,17 +29,24 @@ impl DiffKind {
     }
 }
 
-/// 受某条量测变化影响的计算行。
-#[derive(Debug, Clone, PartialEq)]
+/// 受某条量测变化影响的计算行（随 [`DiffRecord`] 持久化，字段均 serde default）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AffectedRow {
     /// doc.rows 中的 0-based 下标
+    #[serde(default)]
     pub row_index: usize,
+    #[serde(default)]
     pub var_name: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub manual_override: bool,
+    #[serde(default)]
     pub locked: bool,
+    #[serde(default)]
     pub review_status: ReviewStatus,
     /// 手动覆盖或已锁定：重导时不得静默覆盖，须人工确认
+    #[serde(default)]
     pub requires_manual_confirm: bool,
 }
 
@@ -61,6 +74,80 @@ impl MeasurementDiff {
     }
     /// 是否可自动应用（无人工覆盖/锁定行受影响）。
     pub fn can_auto_apply(&self) -> bool { !self.has_manual_override() }
+
+    /// 转为可持久化差异记录。`applied` 表示新值是否已生效
+    /// （false = 因人工覆盖/锁定被保留旧值，待人工确认）。
+    pub fn to_record(&self, recorded_at: &str, applied: bool) -> DiffRecord {
+        DiffRecord::from_diff(self, recorded_at, applied)
+    }
+}
+
+/// 一条重导差异的持久化记录（存入 `ProjectDoc.diff_records`，随 .gcsp 保存，
+/// 供审计表/差异记录导出追溯「何时、哪张图、什么量变了、是否已生效」）。
+/// 全部字段 serde default，旧工程无此结构时默认空表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DiffRecord {
+    /// 记录时间标签（由调用方传入，如 "2026-12-25 10:30"；core 不取系统时钟）
+    #[serde(default)]
+    pub recorded_at: String,
+    #[serde(default)]
+    pub measurement_id: String,
+    #[serde(default)]
+    pub drawing_id: String,
+    /// 来源标签（量测 label）
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: DiffKind,
+    #[serde(default)]
+    pub old_value: Option<f64>,
+    #[serde(default)]
+    pub new_value: Option<f64>,
+    #[serde(default)]
+    pub delta: Option<f64>,
+    #[serde(default)]
+    pub delta_percent: Option<f64>,
+    #[serde(default)]
+    pub old_unit: Option<String>,
+    #[serde(default)]
+    pub new_unit: Option<String>,
+    #[serde(default)]
+    pub unit_changed: bool,
+    #[serde(default)]
+    pub affected_rows: Vec<AffectedRow>,
+    /// 新值是否已生效；false = 待人工确认（人工覆盖/锁定行受影响，保留旧值）
+    #[serde(default)]
+    pub applied: bool,
+    /// 备注（人工确认结论等，可编辑）
+    #[serde(default)]
+    pub note: String,
+}
+
+impl DiffRecord {
+    pub fn from_diff(diff: &MeasurementDiff, recorded_at: &str, applied: bool) -> Self {
+        Self {
+            recorded_at: recorded_at.to_string(),
+            measurement_id: diff.measurement_id.clone(),
+            drawing_id: diff.drawing_id.clone(),
+            label: diff.label.clone(),
+            kind: diff.kind,
+            old_value: diff.old_value,
+            new_value: diff.new_value,
+            delta: diff.delta,
+            delta_percent: diff.delta_percent,
+            old_unit: diff.old_unit.clone(),
+            new_unit: diff.new_unit.clone(),
+            unit_changed: diff.unit_changed,
+            affected_rows: diff.affected_rows.clone(),
+            applied,
+            note: String::new(),
+        }
+    }
+
+    /// 处理状态标签：已自动应用 / 待人工确认。
+    pub fn status_label(&self) -> &'static str {
+        if self.applied { "已自动应用" } else { "待人工确认" }
+    }
 }
 
 fn affected_rows_for(doc: &ProjectDoc, measurement_id: &str) -> Vec<AffectedRow> {
@@ -172,7 +259,20 @@ pub fn diff_measurements(
 /// 把新量测集应用到 doc：无人工覆盖/锁定行受影响的变化自动生效；
 /// 受人工覆盖/锁定行影响的变化/删除保留旧量测（不静默覆盖），
 /// 待人工确认后再处理。返回完整差异列表供 UI 展示。
+/// 同时把每条差异追加进 `doc.diff_records` 持久化审计（上限
+/// [`MAX_DIFF_RECORDS`] 条，超出丢弃最旧）；记录时间为空，
+/// 需带时间戳时用 [`apply_measurement_diff_at`]。
 pub fn apply_measurement_diff(doc: &mut ProjectDoc, new: &[MeasurementRecord]) -> Vec<MeasurementDiff> {
+    apply_measurement_diff_at(doc, new, "")
+}
+
+/// 同 [`apply_measurement_diff`]，并为差异记录写入调用方提供的时间标签
+/// （如 "2026-12-25 10:30"，core 不取系统时钟以保持可测/跨平台一致）。
+pub fn apply_measurement_diff_at(
+    doc: &mut ProjectDoc,
+    new: &[MeasurementRecord],
+    recorded_at: &str,
+) -> Vec<MeasurementDiff> {
     let diffs = diff_measurements(doc, &doc.measurements.clone(), new);
     let hold_ids: HashSet<&str> = diffs
         .iter()
@@ -201,6 +301,14 @@ pub fn apply_measurement_diff(doc: &mut ProjectDoc, new: &[MeasurementRecord]) -
         }
     }
     doc.measurements = merged;
+    // 持久化差异记录：自动生效与待人工确认都留痕，供审计导出
+    for d in &diffs {
+        doc.diff_records.push(d.to_record(recorded_at, d.can_auto_apply()));
+    }
+    if doc.diff_records.len() > MAX_DIFF_RECORDS {
+        let excess = doc.diff_records.len() - MAX_DIFF_RECORDS;
+        doc.diff_records.drain(..excess);
+    }
     diffs
 }
 
@@ -241,6 +349,7 @@ mod tests {
             mappings: Vec::new(),
             custom_templates: Vec::new(),
             parameters: Vec::new(),
+            diff_records: Vec::new(),
         }
     }
 
@@ -283,5 +392,52 @@ mod tests {
     fn unchanged_is_empty() {
         let doc = doc();
         assert!(diff_measurements(&doc, &doc.measurements, &doc.measurements.clone()).is_empty());
+    }
+
+    #[test]
+    fn apply_appends_persisted_diff_records() {
+        let mut doc = doc();
+        let new = vec![meas("D01_M001", 22.0), meas("D01_M002", 11.0), meas("D01_M003", 5.0)];
+        let diffs = apply_measurement_diff_at(&mut doc, &new, "2026-12-25 10:30");
+        assert_eq!(diffs.len(), 3);
+        assert_eq!(doc.diff_records.len(), 3, "每条差异都应留痕");
+        let rec = |id: &str| doc.diff_records.iter().find(|r| r.measurement_id == id).unwrap();
+        let r1 = rec("D01_M001");
+        assert_eq!(r1.recorded_at, "2026-12-25 10:30");
+        assert_eq!(r1.kind, DiffKind::Changed);
+        assert_eq!(r1.old_value, Some(20.0));
+        assert_eq!(r1.new_value, Some(22.0));
+        assert_eq!(r1.delta_percent, Some(10.0));
+        assert!(r1.applied, "自动行差异已生效");
+        assert_eq!(r1.status_label(), "已自动应用");
+        assert_eq!(r1.affected_rows.len(), 1);
+        let r2 = rec("D01_M002");
+        assert!(!r2.applied, "人工覆盖行差异待确认、未生效");
+        assert_eq!(r2.status_label(), "待人工确认");
+        assert!(r2.affected_rows[0].manual_override);
+        assert_eq!(rec("D01_M003").kind, DiffKind::Added);
+
+        // 随工程 JSON 往返持久化
+        let txt = serde_json::to_string(&doc).unwrap();
+        let back = ProjectDoc::from_json_str(&txt).unwrap();
+        assert_eq!(back.diff_records, doc.diff_records);
+        // 旧工程 JSON 无 diff_records 字段默认空表
+        let old = r#"{"schema_version":2,"project_name":"旧","expr_decimals":4,
+            "total_decimals":3,"rows":[]}"#;
+        assert!(ProjectDoc::from_json_str(old).unwrap().diff_records.is_empty());
+    }
+
+    #[test]
+    fn diff_records_capped_at_max() {
+        let mut doc = doc();
+        doc.diff_records = (0..MAX_DIFF_RECORDS)
+            .map(|i| DiffRecord { measurement_id: format!("OLD{i}"), ..Default::default() })
+            .collect();
+        let new = vec![meas("D01_M001", 21.0), meas("D01_M002", 10.0)];
+        apply_measurement_diff(&mut doc, &new);
+        assert_eq!(doc.diff_records.len(), MAX_DIFF_RECORDS);
+        assert_eq!(doc.diff_records[0].measurement_id, "OLD1", "最旧一条被丢弃");
+        assert_eq!(doc.diff_records.last().unwrap().measurement_id, "D01_M001");
+        assert_eq!(doc.diff_records.last().unwrap().recorded_at, "");
     }
 }

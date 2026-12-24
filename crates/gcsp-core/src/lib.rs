@@ -8,7 +8,10 @@ pub mod summary;
 pub mod templates;
 
 pub use check::{check_project, Issue, IssueKind, IssueSeverity};
-pub use diff::{apply_measurement_diff, diff_measurements, AffectedRow, DiffKind, MeasurementDiff};
+pub use diff::{
+    apply_measurement_diff, apply_measurement_diff_at, diff_measurements, AffectedRow, DiffKind,
+    DiffRecord, MeasurementDiff, MAX_DIFF_RECORDS,
+};
 pub use openings::{
     build_wall_deduction_formula, build_wall_row, detect_opening_overlaps, detect_wall_crossings,
     OpeningIssue, OpeningIssueKind, OpeningRect, WallDeductionOptions, WallFormulaResult, WallSegment,
@@ -23,7 +26,8 @@ pub use rooms::{
 };
 pub use summary::{
     row_floor, summarize, summarize_all, summarize_by_floor, summarize_by_list_item,
-    summarize_by_specialty, ProjectSummary, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR,
+    summarize_by_specialty, summary_content_hash, ProjectSummary, SummaryCache, SummaryDimension,
+    SummaryEntry, UNASSIGNED_FLOOR,
 };
 pub use templates::{
     parse_params_from_formula, render_custom_template, CustomTemplate, TemplateField, TemplateMeta,
@@ -452,6 +456,10 @@ pub struct CalcRow {
     pub source_label: Option<String>,
     #[serde(default)]
     pub manual_override: bool,
+    /// 人工覆盖原因（审计表导出用，如「图纸标注与量测不符，按现场签证」）；
+    /// 旧文件无此字段默认空串
+    #[serde(default)]
+    pub override_reason: String,
     /// 核对状态，旧文件默认待核对；旧文件 manual_override=true 时加载自动提升为手动覆盖
     #[serde(default)]
     pub review_status: ReviewStatus,
@@ -476,6 +484,7 @@ impl Default for CalcRow {
             var_name: String::new(), name: String::new(), formula: String::new(),
             count_expr: default_count(), unit: String::new(), note: String::new(),
             source_measurement_id: None, source_label: None, manual_override: false,
+            override_reason: String::new(),
             review_status: ReviewStatus::Pending, locked: false,
             floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
@@ -492,6 +501,7 @@ impl CalcRow {
             var_name: String::new(), name: name.into(), formula: String::new(),
             count_expr: String::new(), unit: String::new(), note: String::new(),
             source_measurement_id: None, source_label: None, manual_override: false,
+            override_reason: String::new(),
             review_status: ReviewStatus::Pending, locked: false,
             floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
@@ -506,6 +516,7 @@ impl CalcRow {
             var_name: var_name.into(), name: name.into(), formula: formula.into(),
             count_expr: count_expr.into(), unit: unit.into(), note: note.into(),
             source_measurement_id: None, source_label: None, manual_override: false,
+            override_reason: String::new(),
             review_status: ReviewStatus::Pending, locked: false,
             floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
@@ -523,6 +534,7 @@ impl CalcRow {
             source_measurement_id: Some(meas.id.clone()),
             source_label: Some(meas.label.clone()),
             manual_override: false,
+            override_reason: String::new(),
             review_status: ReviewStatus::Pending, locked: false,
             floor: String::new(), item_code: String::new(), item_feature: String::new(),
         }
@@ -538,6 +550,16 @@ impl CalcRow {
             ReviewStatus::ManualOverride
         } else {
             self.review_status
+        }
+    }
+
+    /// 标记人工覆盖并记录原因（原因为空时保留原有原因，不清空审计信息）。
+    pub fn mark_manual_override(&mut self, reason: impl Into<String>) {
+        self.manual_override = true;
+        self.review_status = ReviewStatus::ManualOverride;
+        let reason = reason.into();
+        if !reason.trim().is_empty() {
+            self.override_reason = reason;
         }
     }
 
@@ -580,6 +602,10 @@ pub struct ProjectDoc {
     /// 旧文件无此字段时默认空表（serde 兼容），见 params 模块
     #[serde(default)]
     pub parameters: Vec<ProjectParameter>,
+    /// 图纸重导差异记录（审计追溯，apply_measurement_diff 自动追加）；
+    /// 旧文件无此字段时默认空表，见 diff 模块
+    #[serde(default)]
+    pub diff_records: Vec<DiffRecord>,
 }
 
 impl ProjectDoc {
@@ -674,6 +700,7 @@ impl Default for ProjectDoc {
             mappings: Vec::new(),
             custom_templates: Vec::new(),
             parameters: default_parameters(),
+            diff_records: Vec::new(),
             rows: vec![
                 CalcRow::group(0, Specialty::Civil, "土建工程"),
                 CalcRow::group(1, Specialty::Civil, "基础与砌体工程"),
@@ -851,6 +878,8 @@ mod tests {
         }"#;
         let doc = ProjectDoc::from_json_str(old).expect("旧文件应可加载");
         assert_eq!(doc.rows[1].review_status, ReviewStatus::ManualOverride, "manual_override 应提升状态");
+        assert_eq!(doc.rows[1].override_reason, "", "旧文件无覆盖原因默认空");
+        assert!(doc.diff_records.is_empty(), "旧文件无差异记录默认空");
         assert!(!doc.rows[1].locked);
         assert!(doc.mappings.is_empty() && doc.custom_templates.is_empty());
         assert!(doc.parameters.is_empty(), "旧文件无参数表默认空");
@@ -866,6 +895,8 @@ mod tests {
         let mut doc = ProjectDoc::default();
         doc.rows[2].review_status = ReviewStatus::Verified;
         doc.rows[2].locked = true;
+        doc.rows[3].mark_manual_override("图纸标注与量测不符，按现场签证");
+        doc.rows[3].mark_manual_override(""); // 空原因不得清空已有审计信息
         doc.rows[2].floor = "一层".into();
         doc.rows[2].item_code = "010501001001".into();
         doc.rows[2].item_feature = "C30商砼".into();
@@ -895,6 +926,9 @@ mod tests {
         let txt = serde_json::to_string(&doc).unwrap();
         let back = ProjectDoc::from_json_str(&txt).unwrap();
         assert_eq!(back.rows[2].review_status, ReviewStatus::Verified);
+        assert!(back.rows[3].manual_override);
+        assert_eq!(back.rows[3].review_status, ReviewStatus::ManualOverride);
+        assert_eq!(back.rows[3].override_reason, "图纸标注与量测不符，按现场签证");
         assert_eq!(back.rows[2].floor, "一层");
         assert_eq!(back.rows[2].item_code, "010501001001");
         assert_eq!(back.rows[2].item_feature, "C30商砼");
@@ -945,7 +979,7 @@ mod tests {
         assert_eq!(t.metadata().version, "1.0");
 
         let metas = builtin_template_metas();
-        assert_eq!(metas.len(), 12);
+        assert_eq!(metas.len(), 16);
         assert!(metas.iter().all(|m| !m.scope.is_empty() && !m.assumptions.is_empty() && m.version == "1.0"));
         let rows = WizardKind::BrickWall.build_rows(2, &["42".into(), "3".into(), "0.24".into(), "3".into(), "10".into()]);
         assert_eq!(rows[0].review_status, ReviewStatus::FormulaOnly);

@@ -374,7 +374,7 @@ pub fn build_custom_project(name: String, selected: [bool; 9], expr_d: u8, total
         rows.push(CalcRow::group(0, Specialty::Civil, "分部工程一"));
         rows.push(CalcRow::item(1, Specialty::Civil, "", "新算量项目", "1.0*1.0", "1", "m³", ""));
     }
-    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new(), mappings: Vec::new(), custom_templates: Vec::new(), parameters: crate::default_parameters() }
+    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new(), mappings: Vec::new(), custom_templates: Vec::new(), parameters: crate::default_parameters(), diff_records: Vec::new() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +383,8 @@ pub enum WizardKind {
     PipeInsulation, RectDuctArea, ElecWire,
     RoomDecoration3, CeilingArea, StairFinish,
     RebarWeight, StirrupWeight,
+    // beta.6 钢筋参数化模板：箍筋下料长度 / 弯钩增加 / 搭接 / 锚固
+    StirrupLength, HookExtraLength, LapLength, AnchorLength,
 }
 
 impl WizardKind {
@@ -391,7 +393,11 @@ impl WizardKind {
             Specialty::Civil => vec![WizardKind::PitEarthwork, WizardKind::PadFoundation, WizardKind::BrickWall, WizardKind::ConcreteSlab],
             Specialty::Mep => vec![WizardKind::PipeInsulation, WizardKind::RectDuctArea, WizardKind::ElecWire],
             Specialty::Decoration => vec![WizardKind::RoomDecoration3, WizardKind::CeilingArea, WizardKind::StairFinish],
-            Specialty::Rebar => vec![WizardKind::RebarWeight, WizardKind::StirrupWeight],
+            Specialty::Rebar => vec![
+                WizardKind::RebarWeight, WizardKind::StirrupWeight,
+                WizardKind::StirrupLength, WizardKind::HookExtraLength,
+                WizardKind::LapLength, WizardKind::AnchorLength,
+            ],
         }
     }
 
@@ -409,6 +415,10 @@ impl WizardKind {
             WizardKind::StairFinish => "台阶/踏步饰面",
             WizardKind::RebarWeight => "直筋长度重量",
             WizardKind::StirrupWeight => "矩形箍筋重量",
+            WizardKind::StirrupLength => "箍筋下料长度",
+            WizardKind::HookExtraLength => "弯钩增加长度",
+            WizardKind::LapLength => "钢筋搭接长度",
+            WizardKind::AnchorLength => "钢筋锚固长度",
         }
     }
 
@@ -426,15 +436,21 @@ impl WizardKind {
             WizardKind::StairFinish => "踏面+踢面展开面积×梯段宽度",
             WizardKind::RebarWeight => "自动按 0.00617×d² 算理论重量(kg)",
             WizardKind::StirrupWeight => "按构件截面减保护层+弯钩算箍筋总重",
+            WizardKind::StirrupLength => "内净周长+两端弯钩增加，算箍筋下料总长(m)",
+            WizardKind::HookExtraLength => "按弯钩增加系数×d 算增加长度及重量",
+            WizardKind::LapLength => "ll=ζl·la 且不小于300mm，算搭接总长及重量",
+            WizardKind::AnchorLength => "la=ζa·lab 且不小于200mm，算锚固总长及重量",
         }
     }
 
-    pub fn all() -> [WizardKind; 12] {
+    pub fn all() -> [WizardKind; 16] {
         [
             WizardKind::PitEarthwork, WizardKind::PadFoundation, WizardKind::BrickWall,
             WizardKind::ConcreteSlab, WizardKind::PipeInsulation, WizardKind::RectDuctArea,
             WizardKind::ElecWire, WizardKind::RoomDecoration3, WizardKind::CeilingArea,
             WizardKind::StairFinish, WizardKind::RebarWeight, WizardKind::StirrupWeight,
+            WizardKind::StirrupLength, WizardKind::HookExtraLength,
+            WizardKind::LapLength, WizardKind::AnchorLength,
         ]
     }
 
@@ -444,7 +460,9 @@ impl WizardKind {
             | WizardKind::ConcreteSlab => Specialty::Civil,
             WizardKind::PipeInsulation | WizardKind::RectDuctArea | WizardKind::ElecWire => Specialty::Mep,
             WizardKind::RoomDecoration3 | WizardKind::CeilingArea | WizardKind::StairFinish => Specialty::Decoration,
-            WizardKind::RebarWeight | WizardKind::StirrupWeight => Specialty::Rebar,
+            WizardKind::RebarWeight | WizardKind::StirrupWeight
+            | WizardKind::StirrupLength | WizardKind::HookExtraLength
+            | WizardKind::LapLength | WizardKind::AnchorLength => Specialty::Rebar,
         }
     }
 
@@ -463,6 +481,10 @@ impl WizardKind {
             WizardKind::StairFinish => "直梯段踏步饰面展开",
             WizardKind::RebarWeight => "直筋按净长+锚固弯钩计重",
             WizardKind::StirrupWeight => "矩形箍筋按截面内净尺寸+弯钩计重",
+            WizardKind::StirrupLength => "矩形箍筋下料长度（内净周长+两端135°弯钩），按总长计",
+            WizardKind::HookExtraLength => "单根钢筋端部弯钩的下料增加长度（180°/90°/135°）",
+            WizardKind::LapLength => "纵向受力钢筋绑扎搭接长度 ll=ζl·la（16G101 口径）",
+            WizardKind::AnchorLength => "纵向受力钢筋锚固长度 la=ζa·lab（16G101 口径）",
         }
     }
 
@@ -481,6 +503,28 @@ impl WizardKind {
             WizardKind::StairFinish => &["每级踏面+踢面展开相同", "不含休息平台"],
             WizardKind::RebarWeight => &["理论重量 0.00617×d² kg/m", "锚固弯钩长度人工填"],
             WizardKind::StirrupWeight => &["135°弯钩按 11.9d/个", "保护层四边相同"],
+            WizardKind::StirrupLength => &[
+                "周长按截面内净尺寸 2[(b-2c)+(h-2c)]，未含弯曲调整值增减",
+                "135°抗震弯钩增加长度按 11.9d/个（含平直段 max(10d,75mm) 口径）",
+                "保护层四边相同；复合箍/拉筋需另行拆分",
+            ],
+            WizardKind::HookExtraLength => &[
+                "增加系数 k：180°半圆弯钩 6.25、90°直弯钩 3.5、135°斜弯钩 4.9、135°抗震箍筋弯钩 11.9",
+                "增加长度 = k×d，已含弯曲调整口径，不再另加平直段",
+                "重量按 REBAR_W(d)=0.00617×d² kg/m（与 Φ 常量表一致）",
+            ],
+            WizardKind::LapLength => &[
+                "ll=ζl·la；ζl 按接头面积百分率取 25%→1.2、50%→1.4、100%→1.6",
+                "la 倍数（lab/d）须按混凝土强度等级、钢筋等级、抗震等级查 16G101 后人工填",
+                "搭接长度不小于 300mm（公式已用 MAX 兜底）",
+                "重量按 REBAR_W(d)=0.00617×d² kg/m",
+            ],
+            WizardKind::AnchorLength => &[
+                "la=ζa·lab；ζa 为锚固长度修正系数，无修正时取 1.0",
+                "lab 倍数（lab/d）须按混凝土强度等级、钢筋等级、抗震等级查 16G101 后人工填",
+                "锚固长度不小于 200mm（公式已用 MAX 兜底）；弯锚/机械锚固需另行计算",
+                "重量按 REBAR_W(d)=0.00617×d² kg/m",
+            ],
         }
     }
 
@@ -511,6 +555,10 @@ impl WizardKind {
             WizardKind::StairFinish => [("梯段宽 B(m)", "1.2"), ("踏步宽 b(m)", "0.28"), ("踏步高 h(m)", "0.16"), ("踏步级数", "10"), ("损耗系数", "1.03")],
             WizardKind::RebarWeight => [("构件名称", "KL1纵筋"), ("单根净长 L(m)", "6.0"), ("锚固弯钩(m)", "1.4"), ("直径 d(mm)", "20"), ("根数 n", "4")],
             WizardKind::StirrupWeight => [("截面宽 b(mm)", "300"), ("截面高 h(mm)", "600"), ("保护层 c(mm)", "25"), ("直径 d(mm)", "8"), ("箍筋根数", "28")],
+            WizardKind::StirrupLength => [("截面宽 b(mm)", "300"), ("截面高 h(mm)", "600"), ("保护层 c(mm)", "25"), ("箍筋直径 d(mm)", "8"), ("箍筋根数", "28")],
+            WizardKind::HookExtraLength => [("钢筋直径 d(mm)", "20"), ("弯钩增加系数 k(×d)", "11.9"), ("每根弯钩个数", "2"), ("钢筋根数", "4"), ("损耗系数", "1.0")],
+            WizardKind::LapLength => [("钢筋直径 d(mm)", "20"), ("锚固倍数 la/d(查16G101)", "35"), ("搭接修正系数 ζl", "1.4"), ("搭接接头个数", "4"), ("损耗系数", "1.0")],
+            WizardKind::AnchorLength => [("钢筋直径 d(mm)", "20"), ("基本锚固倍数 lab/d(查16G101)", "35"), ("锚固修正系数 ζa", "1.0"), ("锚固端数", "8"), ("损耗系数", "1.0")],
         }
     }
 
@@ -580,6 +628,50 @@ impl WizardKind {
                 let (b, h, c, d, n) = (g(0), g(1), g(2), g(3), g(4));
                 vec![CalcRow::item(level, Specialty::Rebar, "", "矩形箍筋",
                     format!("((({b}-2*{c})*2+({h}-2*{c})*2+2*11.9*{d})/1000)[单根长m] * REBAR_W({d}) * {n}[根]"), "1", "kg", "135度抗震弯钩")]
+            }
+            WizardKind::StirrupLength => {
+                let (b, h, c, d, n) = (g(0), g(1), g(2), g(3), g(4));
+                vec![
+                    CalcRow::item(level, Specialty::Rebar, "", "箍筋下料总长",
+                        format!("((2*( ({b}-2*{c})[内净宽] + ({h}-2*{c})[内净高] ))[内净周长mm] + 2*11.9*{d}[两端弯钩增加mm]) / 1000[换算m] * {n}[根数]"),
+                        "1", "m", format!("Φ{d}箍筋，135°弯钩11.9d/个")),
+                    CalcRow::item(level, Specialty::Rebar, "", "箍筋重量",
+                        format!("((2*( ({b}-2*{c}) + ({h}-2*{c}) ) + 2*11.9*{d}) / 1000)[单根长m] * REBAR_W({d})[理论重kg/m] * {n}[根数]"),
+                        "1", "kg", format!("Φ{d}箍筋，0.00617*{d}^2")),
+                ]
+            }
+            WizardKind::HookExtraLength => {
+                let (d, k, hooks, n, loss) = (g(0), g(1), g(2), g(3), g(4));
+                vec![
+                    CalcRow::item(level, Specialty::Rebar, "", "弯钩增加总长",
+                        format!("{k}*{d}/1000[单个弯钩增加m] * {hooks}[每根弯钩个数] * {n}[根数] * {loss}[损耗]"),
+                        "1", "m", format!("Φ{d}，增加系数{k}d/个")),
+                    CalcRow::item(level, Specialty::Rebar, "", "弯钩增加重量",
+                        format!("{k}*{d}/1000[单个弯钩增加m] * {hooks}[每根弯钩个数] * {n}[根数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"),
+                        "1", "kg", format!("Φ{d}，0.00617*{d}^2")),
+                ]
+            }
+            WizardKind::LapLength => {
+                let (d, la, zeta, joints, loss) = (g(0), g(1), g(2), g(3), g(4));
+                vec![
+                    CalcRow::item(level, Specialty::Rebar, "", "钢筋搭接总长",
+                        format!("MAX({zeta}[ζl]*{la}[la倍数]*{d}[直径mm], 300[最小搭接mm]) / 1000[换算m] * {joints}[接头个数] * {loss}[损耗]"),
+                        "1", "m", format!("Φ{d}搭接 ll=ζl·la，la={la}d")),
+                    CalcRow::item(level, Specialty::Rebar, "", "钢筋搭接重量",
+                        format!("MAX({zeta}[ζl]*{la}[la倍数]*{d}[直径mm], 300[最小搭接mm]) / 1000[换算m] * {joints}[接头个数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"),
+                        "1", "kg", format!("Φ{d}搭接，0.00617*{d}^2")),
+                ]
+            }
+            WizardKind::AnchorLength => {
+                let (d, lab, zeta, ends, loss) = (g(0), g(1), g(2), g(3), g(4));
+                vec![
+                    CalcRow::item(level, Specialty::Rebar, "", "钢筋锚固总长",
+                        format!("MAX({zeta}[ζa]*{lab}[lab倍数]*{d}[直径mm], 200[最小锚固mm]) / 1000[换算m] * {ends}[锚固端数] * {loss}[损耗]"),
+                        "1", "m", format!("Φ{d}锚固 la=ζa·lab，lab={lab}d")),
+                    CalcRow::item(level, Specialty::Rebar, "", "钢筋锚固重量",
+                        format!("MAX({zeta}[ζa]*{lab}[lab倍数]*{d}[直径mm], 200[最小锚固mm]) / 1000[换算m] * {ends}[锚固端数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"),
+                        "1", "kg", format!("Φ{d}锚固，0.00617*{d}^2")),
+                ]
             }
         };
         for r in &mut rows { r.review_status = ReviewStatus::FormulaOnly; }
@@ -678,6 +770,71 @@ mod tests {
             serde_json::from_str(r#"{"name":"旧","formula_template":"5*0.24"}"#).unwrap();
         assert!(bare.params.is_empty());
         assert_eq!(bare.render_formula(&[]), "5*0.24");
+    }
+
+    #[test]
+    fn rebar_templates_metadata_and_evaluation() {
+        // beta.6 新增 4 个钢筋模板：元数据齐全、归钢筋专业、公式可求值
+        let kinds = [
+            WizardKind::StirrupLength, WizardKind::HookExtraLength,
+            WizardKind::LapLength, WizardKind::AnchorLength,
+        ];
+        let rebar = WizardKind::for_specialty(Specialty::Rebar);
+        for k in kinds {
+            assert!(rebar.contains(&k), "{k:?} 应在钢筋向导列表");
+            assert_eq!(k.specialty(), Specialty::Rebar);
+            let meta = k.metadata();
+            assert!(!meta.title.is_empty() && !meta.scope.is_empty());
+            assert!(!meta.assumptions.is_empty() && meta.version == "1.0");
+            assert!(k.fields().iter().all(|(label, def)| !label.is_empty() && !def.is_empty()));
+        }
+        assert_eq!(WizardKind::all().len(), 16);
+        assert_eq!(builtin_template_metas().len(), 16);
+
+        // 用各模板默认字段值生成行并求值（长度行 + 重量行）
+        let eval = |kind: WizardKind| -> Vec<f64> {
+            let defaults: [String; 5] = kind.fields().map(|(_, d)| d.to_string());
+            let rows = kind.build_rows(1, &defaults);
+            assert!(rows.iter().all(|r| r.review_status == ReviewStatus::FormulaOnly));
+            let doc = ProjectDoc { rows, ..Default::default() };
+            crate::evaluate_tree(&doc)
+                .iter()
+                .map(|ev| ev.subtotal.clone().expect("钢筋模板公式应可求值"))
+                .collect()
+        };
+        // 箍筋：内净周长 2*(250+550)=1600mm + 弯钩 2*11.9*8=190.4mm
+        // 单根 1.7904m ×28 = 50.131m；重量 ×REBAR_W(8)=0.39488 → 19.796kg
+        let v = eval(WizardKind::StirrupLength);
+        assert!((v[0] - 50.131).abs() < 1e-9, "{v:?}");
+        assert!((v[1] - 19.796).abs() < 0.001, "{v:?}");
+        // 弯钩：11.9*20/1000=0.238m ×2个 ×4根 = 1.904m；重量 ×2.468 = 4.699kg
+        let v = eval(WizardKind::HookExtraLength);
+        assert!((v[0] - 1.904).abs() < 1e-9, "{v:?}");
+        assert!((v[1] - 4.699).abs() < 0.001, "{v:?}");
+        // 搭接：max(1.4*35*20,300)=980mm ×4 = 3.92m；重量 ×2.468 = 9.675kg
+        let v = eval(WizardKind::LapLength);
+        assert!((v[0] - 3.92).abs() < 1e-9, "{v:?}");
+        assert!((v[1] - 9.675).abs() < 0.001, "{v:?}");
+        // 锚固：max(1.0*35*20,200)=700mm ×8 = 5.6m；重量 ×2.468 = 13.821kg
+        let v = eval(WizardKind::AnchorLength);
+        assert!((v[0] - 5.6).abs() < 1e-9, "{v:?}");
+        assert!((v[1] - 13.821).abs() < 0.001, "{v:?}");
+
+        // 最小值兜底：小直径搭接不小于 300mm、锚固不小于 200mm
+        let rows = WizardKind::LapLength.build_rows(
+            1,
+            &["6".into(), "25".into(), "1.2".into(), "1".into(), "1".into()],
+        );
+        let doc = ProjectDoc { rows, ..Default::default() };
+        let ev = crate::evaluate_tree(&doc);
+        assert!((ev[0].subtotal.clone().unwrap() - 0.3).abs() < 1e-9, "1.2*25*6=180<300");
+        let rows = WizardKind::AnchorLength.build_rows(
+            1,
+            &["6".into(), "25".into(), "1.0".into(), "1".into(), "1".into()],
+        );
+        let doc = ProjectDoc { rows, ..Default::default() };
+        let ev = crate::evaluate_tree(&doc);
+        assert!((ev[0].subtotal.clone().unwrap() - 0.2).abs() < 1e-9, "25*6=150<200");
     }
 
     #[test]

@@ -692,6 +692,7 @@ mod tests {
             mappings: Vec::new(),
             custom_templates: Vec::new(),
             parameters: Vec::new(),
+            diff_records: Vec::new(),
         }
     }
 
