@@ -363,6 +363,44 @@ pub fn collect_vars(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// 提取公式模板中的 `{占位符}` 名称（按出现顺序，含重复，名称已 trim）。
+/// 无闭合 `}` 的 `{`、空占位 `{}` 不计入；校验完整性见 `validate_mapping`。
+pub fn extract_placeholders(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    replace_placeholders(raw, |name| {
+        out.push(name.to_string());
+        None
+    });
+    out
+}
+
+/// 逐个替换 `{占位符}`：闭包返回 `Some(值)` 时替换，`None` 时原样保留 `{名称}`。
+/// 占位符名称传给闭包前已 trim；`{}` 与未闭合的 `{` 原样保留。
+pub(crate) fn replace_placeholders<F: FnMut(&str) -> Option<String>>(raw: &str, mut f: F) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(rel) = raw[i + 1..].find('}') {
+                let name = raw[i + 1..i + 1 + rel].trim();
+                if !name.is_empty() && !name.contains('{') {
+                    if let Some(v) = f(name) {
+                        out.push_str(&v);
+                        i = i + 1 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // '{' / '}' 为 ASCII，按 char 推进以免切碎多字节字符
+        let ch_len = raw[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&raw[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 pub fn eval_expr(expr: &Expr, vars: &HashMap<String, f64>) -> Result<f64, String> {
     match expr {
         Expr::Number(v) => Ok(*v),

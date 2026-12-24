@@ -1,5 +1,6 @@
 use crate::{CalcRow, ProjectDoc, ReviewStatus, Specialty};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// 内置向导模板元数据版本（scope/assumptions 变更时递增）。
 pub const BUILTIN_TEMPLATE_VERSION: &str = "1.0";
@@ -19,7 +20,54 @@ pub struct TemplateMeta {
     pub specialty: Specialty,
 }
 
-/// 自定义公式模板的一个输入字段。
+/// 自定义模板的一个参数：公式中以 `{name}` 占位（也兼容 `{label}`）。
+/// 全部字段可编辑并持久化到 .gcsp；旧工程 `fields:[{label,default_value,unit}]`
+/// 经 serde alias 读入本结构，此时 `name` 为空、由 `label` 充当参数名。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TemplateParam {
+    /// 参数名，公式占位 `{参数名}`；旧文件缺失时回退到 label
+    #[serde(default)]
+    pub name: String,
+    /// 显示标签，如 "墙厚"
+    #[serde(default)]
+    pub label: String,
+    /// 默认值（数值或公式片段，如 "0.24"）；空 = 渲染时回退 "0"
+    #[serde(default)]
+    pub default_value: String,
+    /// 单位，如 "m" / "m²" / "樘"
+    #[serde(default)]
+    pub unit: String,
+}
+
+impl TemplateParam {
+    pub fn new(
+        name: impl Into<String>,
+        label: impl Into<String>,
+        default_value: impl Into<String>,
+        unit: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            label: label.into(),
+            default_value: default_value.into(),
+            unit: unit.into(),
+        }
+    }
+
+    /// 实际参数名：name 非空用 name，否则用 label（兼容旧 fields）。
+    pub fn effective_name(&self) -> &str {
+        let n = self.name.trim();
+        if n.is_empty() { self.label.trim() } else { n }
+    }
+
+    /// 实际显示标签：label 非空用 label，否则用参数名。
+    pub fn effective_label(&self) -> &str {
+        let l = self.label.trim();
+        if l.is_empty() { self.effective_name() } else { l }
+    }
+}
+
+/// 旧版自定义模板输入字段（仅保留类型兼容；新代码用 [`TemplateParam`]）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TemplateField {
     pub label: String,
@@ -29,8 +77,30 @@ pub struct TemplateField {
     pub unit: String,
 }
 
+impl From<TemplateField> for TemplateParam {
+    fn from(f: TemplateField) -> Self {
+        TemplateParam {
+            name: f.label.clone(),
+            label: f.label,
+            default_value: f.default_value,
+            unit: f.unit,
+        }
+    }
+}
+
+impl From<TemplateParam> for TemplateField {
+    fn from(p: TemplateParam) -> Self {
+        TemplateField {
+            label: p.effective_label().to_string(),
+            default_value: p.default_value,
+            unit: p.unit,
+        }
+    }
+}
+
 /// 用户自定义公式模板（持久化到 ProjectDoc.custom_templates）。
-/// formula_template 中用 `{字段名}` 或 `{1}`..`{n}`（按 fields 顺序）占位。
+/// formula_template 中用 `{参数名}`（params[].name，也兼容 label）占位，
+/// 旧模板的 `{1}`..`{n}` 按 params 顺序占位仍可用。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct CustomTemplate {
     #[serde(default)]
@@ -48,10 +118,73 @@ pub struct CustomTemplate {
     pub unit: String,
     #[serde(default)]
     pub formula_template: String,
-    #[serde(default)]
-    pub fields: Vec<TemplateField>,
+    /// 参数定义；旧工程字段名 `fields` 经 alias 读入（name 空、label 为参数名）
+    #[serde(default, alias = "fields")]
+    pub params: Vec<TemplateParam>,
     #[serde(default)]
     pub note: String,
+}
+
+/// 从公式自动提取 `{参数名}` 占位生成参数表：按首次出现顺序、去重；
+/// 纯数字占位 `{1}` 为旧位置占位，不生成参数。新参数 label=参数名，
+/// default_value/unit 为空待编辑（渲染时空默认值回退 "0"）。
+pub fn parse_params_from_formula(formula: &str) -> Vec<TemplateParam> {
+    let mut params: Vec<TemplateParam> = Vec::new();
+    for name in crate::formula::extract_placeholders(formula) {
+        if name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if params.iter().any(|p| p.effective_name() == name) {
+            continue;
+        }
+        params.push(TemplateParam {
+            name: name.clone(),
+            label: name,
+            default_value: String::new(),
+            unit: String::new(),
+        });
+    }
+    params
+}
+
+/// 按参数名渲染自定义模板公式。取值顺序：values[参数名] → values[label]
+/// → 参数 default_value → "0"（空字符串视为未填）。公式中未在 params
+/// 定义的 `{占位}` 先查 values，查不到替换为 "0"；`{1}`..`{n}` 按
+/// params 顺序取值。`[注释]` 原样保留。
+pub fn render_custom_template(tpl: &CustomTemplate, values: &HashMap<String, String>) -> String {
+    let resolve = |p: &TemplateParam| -> String {
+        for key in [p.effective_name(), p.label.trim()] {
+            if let Some(v) = values.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                return v.to_string();
+            }
+        }
+        let d = p.default_value.trim();
+        if d.is_empty() { "0".to_string() } else { d.to_string() }
+    };
+    crate::formula::replace_placeholders(&tpl.formula_template, |name| {
+        if let Ok(n) = name.parse::<usize>() {
+            if n >= 1 {
+                if let Some(p) = tpl.params.get(n - 1) {
+                    return Some(resolve(p));
+                }
+            }
+        }
+        if let Some(p) = tpl
+            .params
+            .iter()
+            .find(|p| p.effective_name() == name || p.label.trim() == name)
+        {
+            return Some(resolve(p));
+        }
+        Some(
+            values
+                .get(name)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("0")
+                .to_string(),
+        )
+    })
 }
 
 impl CustomTemplate {
@@ -66,27 +199,41 @@ impl CustomTemplate {
         }
     }
 
-    /// 用字段值渲染公式；values 缺失/为空时回退字段默认值，再缺失回退 "0"。
+    /// 按 params 顺序用位置值渲染（兼容旧调用）；values 缺失/为空时
+    /// 回退参数默认值，再缺失回退 "0"。
     pub fn render_formula(&self, values: &[String]) -> String {
-        let mut out = self.formula_template.clone();
-        for (i, f) in self.fields.iter().enumerate() {
-            let v = values
-                .get(i)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    let d = f.default_value.trim();
-                    if d.is_empty() { "0" } else { d }
-                });
-            if !f.label.trim().is_empty() {
-                out = out.replace(&format!("{{{}}}", f.label.trim()), v);
-            }
-            out = out.replace(&format!("{{{}}}", i + 1), v);
-        }
-        out
+        let map: HashMap<String, String> = self
+            .params
+            .iter()
+            .zip(values.iter())
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(p, v)| (p.effective_name().to_string(), v.clone()))
+            .collect();
+        render_custom_template(self, &map)
     }
 
-    /// 基本校验：名称/公式非空，且占位符以 1 代入后公式语法可解析。
+    /// 按参数名渲染，见 [`render_custom_template`]。
+    pub fn render_with_values(&self, values: &HashMap<String, String>) -> String {
+        render_custom_template(self, values)
+    }
+
+    /// 按公式中的 `{参数名}` 重建 params：顺序与公式一致，已有参数的
+    /// label/default_value/unit 按参数名保留，新占位新建、已删占位移除。
+    pub fn sync_params_from_formula(&mut self) {
+        let parsed = parse_params_from_formula(&self.formula_template);
+        self.params = parsed
+            .into_iter()
+            .map(|fresh| {
+                match self.params.iter().find(|p| p.effective_name() == fresh.name) {
+                    Some(old) => TemplateParam { name: fresh.name, ..old.clone() },
+                    None => fresh,
+                }
+            })
+            .collect();
+    }
+
+    /// 基本校验：名称/公式非空，参数名非空且不重复，默认值（若填）
+    /// 可解析，占位符以 1 代入后公式语法可解析。
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("自定义模板名称不能为空".into());
@@ -94,7 +241,25 @@ impl CustomTemplate {
         if self.formula_template.trim().is_empty() {
             return Err("自定义模板公式不能为空".into());
         }
-        let probe = self.render_formula(&vec!["1".to_string(); self.fields.len()]);
+        let mut seen: Vec<&str> = Vec::new();
+        for p in &self.params {
+            let n = p.effective_name();
+            if n.is_empty() {
+                return Err("自定义模板参数名不能为空".into());
+            }
+            if seen.contains(&n) {
+                return Err(format!("自定义模板参数名重复: {n}"));
+            }
+            seen.push(n);
+            let d = p.default_value.trim();
+            if !d.is_empty() {
+                match crate::formula::parse_formula(d) {
+                    Ok(Some(_)) => {}
+                    _ => return Err(format!("参数「{n}」默认值不是有效数值/公式: {d}")),
+                }
+            }
+        }
+        let probe = self.render_formula(&vec!["1".to_string(); self.params.len()]);
         match crate::formula::parse_formula(&probe) {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err("自定义模板公式为空".into()),
@@ -102,13 +267,27 @@ impl CustomTemplate {
         }
     }
 
+    /// 按位置值生成计算行（状态：仅公式可推导）。
     pub fn build_rows(&self, level: u8, values: &[String]) -> Vec<CalcRow> {
+        self.build_rows_with_formula(level, self.render_formula(values))
+    }
+
+    /// 按参数名值生成计算行（状态：仅公式可推导）。
+    pub fn build_rows_with_values(
+        &self,
+        level: u8,
+        values: &HashMap<String, String>,
+    ) -> Vec<CalcRow> {
+        self.build_rows_with_formula(level, render_custom_template(self, values))
+    }
+
+    fn build_rows_with_formula(&self, level: u8, formula: String) -> Vec<CalcRow> {
         let mut row = CalcRow::item(
             level,
             self.specialty,
             "",
             if self.name.trim().is_empty() { "自定义项目" } else { self.name.trim() },
-            self.render_formula(values),
+            formula,
             "1",
             self.unit.clone(),
             if self.note.trim().is_empty() {
@@ -411,4 +590,107 @@ impl WizardKind {
 /// 全部内置向导模板的元数据（数据化清单，供 UI/审计列举）。
 pub fn builtin_template_metas() -> Vec<TemplateMeta> {
     WizardKind::all().iter().map(|k| k.metadata()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slab() -> CustomTemplate {
+        CustomTemplate {
+            name: "现浇板".into(),
+            unit: "m³".into(),
+            formula_template: "{长}*{宽}*{厚}[板厚]*{块数}".into(),
+            params: vec![
+                TemplateParam::new("长", "板长", "6", "m"),
+                TemplateParam::new("宽", "板宽", "4", "m"),
+                TemplateParam::new("厚", "板厚", "0.12", "m"),
+                TemplateParam::new("块数", "块数", "", "块"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_params_extracts_dedupes_and_skips_positional() {
+        let params = parse_params_from_formula("{长}*{宽}*{长}+{1}+{ 厚 }[注释]+{}+{未闭合");
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["长", "宽", "厚"]);
+        assert!(params.iter().all(|p| p.label == p.name && p.default_value.is_empty() && p.unit.is_empty()));
+        assert!(parse_params_from_formula("5*0.24").is_empty());
+    }
+
+    #[test]
+    fn render_custom_template_by_name_label_default_and_unknown() {
+        let tpl = slab();
+        // 按参数名取值；未填走默认值；无默认值走 0
+        let mut values = HashMap::new();
+        values.insert("长".to_string(), "5".to_string());
+        assert_eq!(render_custom_template(&tpl, &values), "5*4*0.12[板厚]*0");
+        // 按 label 取值、空值视为未填
+        let mut values = HashMap::new();
+        values.insert("板宽".to_string(), "3.5".to_string());
+        values.insert("长".to_string(), "  ".to_string());
+        values.insert("块数".to_string(), "2".to_string());
+        assert_eq!(tpl.render_with_values(&values), "6*3.5*0.12[板厚]*2");
+        // 位置值渲染兼容旧调用
+        assert_eq!(tpl.render_formula(&["5".into()]), "5*4*0.12[板厚]*0");
+        // 公式含未定义占位：先查 values，查不到为 0；{n} 按顺序
+        let tpl2 = CustomTemplate {
+            name: "x".into(),
+            formula_template: "{1}+{损耗}+{未定义}".into(),
+            params: vec![TemplateParam::new("长", "长", "6", "m")],
+            ..Default::default()
+        };
+        let mut values = HashMap::new();
+        values.insert("损耗".to_string(), "1.02".to_string());
+        assert_eq!(render_custom_template(&tpl2, &values), "6+1.02+0");
+        let rows = tpl.build_rows_with_values(1, &values);
+        assert_eq!(rows[0].review_status, ReviewStatus::FormulaOnly);
+    }
+
+    #[test]
+    fn sync_params_preserves_existing_metadata() {
+        let mut tpl = slab();
+        tpl.formula_template = "{宽}*{厚}*{损耗系数}".into();
+        tpl.sync_params_from_formula();
+        let names: Vec<&str> = tpl.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["宽", "厚", "损耗系数"], "删长/块数、加损耗系数、按公式顺序");
+        assert_eq!(tpl.params[0].label, "板宽");
+        assert_eq!(tpl.params[1].default_value, "0.12");
+        assert_eq!(tpl.params[1].unit, "m");
+        assert_eq!(tpl.params[2].label, "损耗系数");
+    }
+
+    #[test]
+    fn old_fields_json_deserializes_into_params() {
+        let old = r#"{"id":"T1","name":"板","unit":"m³","formula_template":"{长}*{宽}",
+            "fields":[{"label":"长","default_value":"6","unit":"m"},
+                      {"label":"宽","default_value":"4","unit":"m"}]}"#;
+        let tpl: CustomTemplate = serde_json::from_str(old).expect("旧 fields 应可读入 params");
+        assert_eq!(tpl.params.len(), 2);
+        assert_eq!(tpl.params[0].name, "", "旧数据无 name");
+        assert_eq!(tpl.params[0].effective_name(), "长", "label 充当参数名");
+        assert_eq!(tpl.render_formula(&[]), "6*4");
+        tpl.validate().unwrap();
+        // 无 params 的旧工程（仅公式字面量）同样可加载
+        let bare: CustomTemplate =
+            serde_json::from_str(r#"{"name":"旧","formula_template":"5*0.24"}"#).unwrap();
+        assert!(bare.params.is_empty());
+        assert_eq!(bare.render_formula(&[]), "5*0.24");
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_and_bad_default() {
+        let mut tpl = slab();
+        tpl.validate().unwrap();
+        tpl.params.push(TemplateParam::new("长", "另一个长", "1", "m"));
+        assert!(tpl.validate().unwrap_err().contains("重复"));
+        let mut tpl = slab();
+        tpl.params[0].default_value = "abc**".into();
+        assert!(tpl.validate().is_err());
+        let mut tpl = slab();
+        tpl.params[0] = TemplateParam::default();
+        assert!(tpl.validate().is_err(), "参数名与 label 不能全空");
+    }
 }

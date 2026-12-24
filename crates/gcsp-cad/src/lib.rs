@@ -1141,6 +1141,20 @@ pub fn render_cad_preview_png(
 pub fn render_cad_preview_png_ex(
     doc: &CadDocument, out_png: &Path, width: u32, height: u32, opts: &CadRenderOptions,
 ) -> Result<(), String> {
+    // 旧签名兼容：不画图块标记，输出与此前一致
+    render_cad_preview_png_with_blocks(doc, out_png, width, height, opts, &HashSet::new(), false)
+}
+
+/// 带图块实例标记的渲染：excluded_blocks 为被排除图块的实例索引集合
+/// （索引见 block_instance_refs / CadDocument.block_instances 位置），
+/// 在其插入点画灰圈 + 红色 X，任何模式下都画（拖拽快速预览也不丢排除状态）；
+/// show_block_markers 为 true 时，正常图块画小圆点标记（快速预览时跳过，
+/// 且最多画 2000 个防大图糊成一片，被排除标记不受此限）。
+/// 图块所在图层不可见时不画标记（与图元显隐一致）。
+pub fn render_cad_preview_png_with_blocks(
+    doc: &CadDocument, out_png: &Path, width: u32, height: u32, opts: &CadRenderOptions,
+    excluded_blocks: &HashSet<usize>, show_block_markers: bool,
+) -> Result<(), String> {
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("创建画布失败")?;
     pixmap.fill(tiny_skia::Color::from_rgba8(22, 26, 34, 255));
 
@@ -1263,8 +1277,70 @@ pub fn render_cad_preview_png_ex(
             draw_number_badge(&mut pixmap, sx, sy, r.number, is_sel, r.category.color_rgb());
         }
     }
+
+    // 图块实例标记（画在最上层）：被排除=灰圈+红 X，正常=小圆点（可选）
+    if show_block_markers || !excluded_blocks.is_empty() {
+        let mut normal_drawn = 0usize;
+        for (i, b) in doc.block_instances.iter().enumerate() {
+            if !visible_layers.contains(b.layer.as_str()) { continue; }
+            let excluded = excluded_blocks.contains(&i);
+            if !excluded && (!show_block_markers || opts.fast_preview || normal_drawn >= 2000) { continue; }
+            let (sx, sy) = to_s(b.x, b.y);
+            if sx < -24.0 || sy < -24.0 || sx > width as f32 + 24.0 || sy > height as f32 + 24.0 { continue; }
+            if excluded {
+                draw_excluded_block_marker(&mut pixmap, sx, sy);
+            } else {
+                normal_drawn += 1;
+                draw_block_marker(&mut pixmap, sx, sy);
+            }
+        }
+    }
     pixmap.save_png(out_png).map_err(|e| format!("保存图纸预览图失败: {e}"))?;
     Ok(())
+}
+
+/// 正常图块小标记：青绿实心圆点 + 白描边，与编号徽章（大圆+数字）区分
+fn draw_block_marker(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.push_circle(cx, cy, 4.0);
+    if let Some(path) = pb.finish() {
+        let mut fill = tiny_skia::Paint::default();
+        fill.set_color(tiny_skia::Color::from_rgba8(45, 212, 191, 255));
+        fill.anti_alias = true;
+        pixmap.fill_path(&path, &fill, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        let mut ring = tiny_skia::Paint::default();
+        ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 230));
+        ring.anti_alias = true;
+        pixmap.stroke_path(&path, &ring, &tiny_skia::Stroke { width: 1.2, ..Default::default() }, tiny_skia::Transform::identity(), None);
+    }
+}
+
+/// 被排除图块标记：半透明深底 + 灰圈 + 红色 X，一眼看出「这个不计数」
+fn draw_excluded_block_marker(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.push_circle(cx, cy, 11.0);
+    if let Some(path) = pb.finish() {
+        let mut fill = tiny_skia::Paint::default();
+        fill.set_color(tiny_skia::Color::from_rgba8(30, 34, 42, 190));
+        fill.anti_alias = true;
+        pixmap.fill_path(&path, &fill, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        let mut ring = tiny_skia::Paint::default();
+        ring.set_color(tiny_skia::Color::from_rgba8(148, 163, 184, 255));
+        ring.anti_alias = true;
+        pixmap.stroke_path(&path, &ring, &tiny_skia::Stroke { width: 2.0, ..Default::default() }, tiny_skia::Transform::identity(), None);
+    }
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(239, 68, 68, 255));
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke { width: 2.6, ..Default::default() };
+    let d = 6.5f32;
+    for (p1, p2) in [((cx - d, cy - d), (cx + d, cy + d)), ((cx - d, cy + d), (cx + d, cy - d))] {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(p1.0, p1.1); pb.line_to(p2.0, p2.1);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+        }
+    }
 }
 
 /// 编号徽章：实心圆 + 白描边 + 七段数码管式数字（tiny-skia 无字体时的矢量画法）
@@ -1664,7 +1740,7 @@ pub fn block_indices_near(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> 
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
-/// 吸附类型。Intersection 为预留（当前 snap_point 只产出端点/圆心）。
+/// 吸附类型：端点 / 圆心 / 交点（线段-线段、线段-圆/弧，见 snap_point）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapKind {
     Endpoint,
@@ -1691,12 +1767,117 @@ pub struct SnapPoint {
     pub dist_raw: f64,
 }
 
-/// 吸附：给定世界坐标，在 tol_raw（图纸单位）内返回最近的端点/圆心。
-/// 候选：直线两端、多段线全部顶点、圆/弧圆心、弧两端；只看可见图层。
-/// 同距时端点优先于圆心。交点吸附暂未实现（SnapKind::Intersection 预留）。
+/// 交点吸附候选线段（粗筛后保留）：prim/seg 标识来源图元与段序，
+/// 同一多段线相邻段在公共顶点处的「交点」即端点本身，求交时跳过。
+struct SegCand<'a> {
+    x1: f64, y1: f64, x2: f64, y2: f64,
+    layer: &'a str, prim: usize, seg: usize, prim_segs: usize, closed: bool,
+    /// 查询点到线段的距离（粗筛与候选截断排序用）
+    dist: f64,
+}
+
+/// 交点吸附候选圆/弧：arc 为 Some((起始角°, 扫掠角°)) 时交点还须落在弧段上。
+struct CircCand<'a> {
+    cx: f64, cy: f64, r: f64, layer: &'a str,
+    arc: Option<(f64, f64)>,
+    /// |查询点到圆心距离 - 半径|（粗筛与截断排序用）
+    gap: f64,
+}
+
+/// 点到线段距离
+fn point_seg_dist(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-18 { 0.0 } else { (((px - x1) * dx + (py - y1) * dy) / len2).clamp(0.0, 1.0) };
+    let (qx, qy) = (x1 + t * dx, y1 + t * dy);
+    ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+}
+
+/// 线段-线段交点：平行/共线（含重叠段，无单点交点）返回 None，
+/// 其端点本身已是端点吸附候选。
+fn seg_seg_intersection(a: &SegCand, b: &SegCand) -> Option<(f64, f64)> {
+    let (d1x, d1y) = (a.x2 - a.x1, a.y2 - a.y1);
+    let (d2x, d2y) = (b.x2 - b.x1, b.y2 - b.y1);
+    let denom = d1x * d2y - d1y * d2x;
+    let scale = (d1x * d1x + d1y * d1y).sqrt() * (d2x * d2x + d2y * d2y).sqrt();
+    if scale <= 1e-18 || denom.abs() <= 1e-12 * scale { return None; }
+    let (ex, ey) = (b.x1 - a.x1, b.y1 - a.y1);
+    let t = (ex * d2y - ey * d2x) / denom;
+    let u = (ex * d1y - ey * d1x) / denom;
+    const EPS: f64 = 1e-9;
+    if t < -EPS || t > 1.0 + EPS || u < -EPS || u > 1.0 + EPS { return None; }
+    let t = t.clamp(0.0, 1.0);
+    Some((a.x1 + t * d1x, a.y1 + t * d1y))
+}
+
+/// 点是否落在弧段角度范围内（start_deg 起逆时针扫掠 sweep_deg）
+fn angle_in_arc(x: f64, y: f64, cx: f64, cy: f64, start_deg: f64, sweep_deg: f64) -> bool {
+    if sweep_deg >= 360.0 - 1e-9 { return true; }
+    let ang = (y - cy).atan2(x - cx).to_degrees();
+    let rel = (ang - start_deg).rem_euclid(360.0);
+    rel <= sweep_deg + 1e-7 || rel >= 360.0 - 1e-7
+}
+
+/// 线段-圆/弧交点（0/1/2 个，相切为 1 个；弧还要过角度范围）
+fn seg_circle_intersections(s: &SegCand, c: &CircCand) -> [Option<(f64, f64)>; 2] {
+    let mut out = [None, None];
+    let (dx, dy) = (s.x2 - s.x1, s.y2 - s.y1);
+    let (fx, fy) = (s.x1 - c.cx, s.y1 - c.cy);
+    let a = dx * dx + dy * dy;
+    if a <= 1e-18 || c.r <= 0.0 { return out; }
+    let b = 2.0 * (fx * dx + fy * dy);
+    let cc = fx * fx + fy * fy - c.r * c.r;
+    let disc = b * b - 4.0 * a * cc;
+    if disc < -1e-9 * (b * b + 1.0) { return out; }
+    let sq = disc.max(0.0).sqrt();
+    for (i, t) in [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)].into_iter().enumerate() {
+        if i == 1 && sq <= 1e-12 { break; } // 相切只报一次
+        if t < -1e-9 || t > 1.0 + 1e-9 { continue; }
+        let t = t.clamp(0.0, 1.0);
+        let (x, y) = (s.x1 + t * dx, s.y1 + t * dy);
+        if let Some((start, sweep)) = c.arc {
+            if !angle_in_arc(x, y, c.cx, c.cy, start, sweep) { continue; }
+        }
+        out[i] = Some((x, y));
+    }
+    out
+}
+
+/// 线段入交点候选：先包围盒粗筛（段 bbox 外扩 tol 须含查询点），
+/// 再点-段距离粗筛（容差内交点必在段上，段到查询点距离必 <= tol）。
+#[allow(clippy::too_many_arguments)]
+fn push_seg_cand<'a>(
+    segs: &mut Vec<SegCand<'a>>, wx: f64, wy: f64, tol_raw: f64,
+    x1: f64, y1: f64, x2: f64, y2: f64, layer: &'a str,
+    prim: usize, seg: usize, prim_segs: usize, closed: bool,
+) {
+    if wx < x1.min(x2) - tol_raw || wx > x1.max(x2) + tol_raw
+        || wy < y1.min(y2) - tol_raw || wy > y1.max(y2) + tol_raw { return; }
+    let dist = point_seg_dist(wx, wy, x1, y1, x2, y2);
+    if dist <= tol_raw {
+        segs.push(SegCand { x1, y1, x2, y2, layer, prim, seg, prim_segs, closed, dist });
+    }
+}
+
+/// 交点来源图层标注：同层只写一层，跨层写「层A×层B」，便于追溯交点由哪两部分构成
+fn join_snap_layers(a: &str, b: &str) -> String {
+    if a == b { a.to_string() } else { format!("{a}×{b}") }
+}
+
+/// 吸附：给定世界坐标，在 tol_raw（图纸单位）内返回最近的端点/圆心/交点。
+/// 候选：直线两端、多段线全部顶点、圆/弧圆心、弧两端（端点/圆心）；
+/// 线段-线段交点（Line 与 Polyline 各段，含闭合多段线闭合段）、
+/// 线段-圆/弧交点（圆-圆交点暂不支持）；只看可见图层。
+/// 排序：距离优先（最近者胜）；同距时端点 > 交点 > 圆心
+/// （T 形交点恰在某端点上时报端点，来源更明确）。
+/// 交点性能：先粗筛——只有「到查询点距离 <= tol」的线段、以及
+/// 「|到圆心距离-半径| <= tol」的圆/弧才可能含容差内交点（O(n) 单扫，
+/// 与端点扫描同阶）；再只在粗筛候选间两两求交，避免大图 O(n²) 全扫。
+/// 极端密集（大容差+填充线）时按到查询点距离截断到最近 256 段 / 64 圆，
+/// 交点只在这批最近候选里找。
 pub fn snap_point(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Option<SnapPoint> {
     if !wx.is_finite() || !wy.is_finite() || !tol_raw.is_finite() || tol_raw < 0.0 { return None; }
-    let priority = |k: SnapKind| match k { SnapKind::Endpoint => 0, SnapKind::Center => 1, SnapKind::Intersection => 2 };
+    let priority = |k: SnapKind| match k { SnapKind::Endpoint => 0, SnapKind::Intersection => 1, SnapKind::Center => 2 };
     let mut best: Option<SnapPoint> = None;
     let consider = |x: f64, y: f64, kind: SnapKind, layer: &str, best: &mut Option<SnapPoint>| {
         if !x.is_finite() || !y.is_finite() { return; }
@@ -1711,7 +1892,9 @@ pub fn snap_point(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Option<S
             *best = Some(SnapPoint { x, y, kind, layer: layer.to_string(), dist_raw: dist });
         }
     };
-    for prim in &doc.primitives {
+    let mut segs: Vec<SegCand> = Vec::new();
+    let mut circs: Vec<CircCand> = Vec::new();
+    for (prim_idx, prim) in doc.primitives.iter().enumerate() {
         let layer = match prim {
             CadPrimitive::Line { layer, .. } | CadPrimitive::Polyline { layer, .. }
             | CadPrimitive::Circle { layer, .. } | CadPrimitive::Arc { layer, .. } => layer.as_str(),
@@ -1721,12 +1904,25 @@ pub fn snap_point(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Option<S
             CadPrimitive::Line { x1, y1, x2, y2, .. } => {
                 consider(*x1, *y1, SnapKind::Endpoint, layer, &mut best);
                 consider(*x2, *y2, SnapKind::Endpoint, layer, &mut best);
+                push_seg_cand(&mut segs, wx, wy, tol_raw, *x1, *y1, *x2, *y2, layer, prim_idx, 0, 1, false);
             }
-            CadPrimitive::Polyline { pts, .. } => {
+            CadPrimitive::Polyline { pts, closed, .. } => {
                 for &(x, y) in pts { consider(x, y, SnapKind::Endpoint, layer, &mut best); }
+                let n = pts.len();
+                let prim_segs = if *closed && n >= 3 { n } else { n.saturating_sub(1) };
+                for i in 0..prim_segs {
+                    let (x1, y1) = pts[i];
+                    let (x2, y2) = pts[(i + 1) % n];
+                    if (x2 - x1).abs() <= 1e-12 && (y2 - y1).abs() <= 1e-12 { continue; }
+                    push_seg_cand(&mut segs, wx, wy, tol_raw, x1, y1, x2, y2, layer, prim_idx, i, prim_segs, *closed);
+                }
             }
-            CadPrimitive::Circle { cx, cy, .. } => {
+            CadPrimitive::Circle { cx, cy, r, .. } => {
                 consider(*cx, *cy, SnapKind::Center, layer, &mut best);
+                let gap = (((wx - cx).powi(2) + (wy - cy).powi(2)).sqrt() - r).abs();
+                if gap <= tol_raw {
+                    circs.push(CircCand { cx: *cx, cy: *cy, r: *r, layer, arc: None, gap });
+                }
             }
             CadPrimitive::Arc { cx, cy, r, start_deg, end_deg, .. } => {
                 consider(*cx, *cy, SnapKind::Center, layer, &mut best);
@@ -1734,6 +1930,49 @@ pub fn snap_point(doc: &CadDocument, wx: f64, wy: f64, tol_raw: f64) -> Option<S
                     let rad = deg.to_radians();
                     consider(cx + r * rad.cos(), cy + r * rad.sin(), SnapKind::Endpoint, layer, &mut best);
                 }
+                let gap = (((wx - cx).powi(2) + (wy - cy).powi(2)).sqrt() - r).abs();
+                if gap <= tol_raw {
+                    let mut sweep = (end_deg - start_deg).rem_euclid(360.0);
+                    if sweep <= 0.0 { sweep = 360.0; }
+                    circs.push(CircCand { cx: *cx, cy: *cy, r: *r, layer,
+                                          arc: Some((*start_deg, sweep)), gap });
+                }
+            }
+        }
+    }
+    // 密集截断：只保留离查询点最近的候选，两两求交规模有界（256²/2≈3.3 万次）
+    const MAX_SEG_CANDS: usize = 256;
+    const MAX_CIRC_CANDS: usize = 64;
+    if segs.len() > MAX_SEG_CANDS {
+        segs.sort_by(|a, b| a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal));
+        segs.truncate(MAX_SEG_CANDS);
+    }
+    if circs.len() > MAX_CIRC_CANDS {
+        circs.sort_by(|a, b| a.gap.partial_cmp(&b.gap).unwrap_or(std::cmp::Ordering::Equal));
+        circs.truncate(MAX_CIRC_CANDS);
+    }
+    // 线段-线段交点（同图元相邻段跳过：公共顶点已是端点候选）
+    for i in 0..segs.len() {
+        for j in (i + 1)..segs.len() {
+            let (a, b) = (&segs[i], &segs[j]);
+            if a.prim == b.prim {
+                let wrap = a.closed && a.prim_segs >= 3
+                    && ((a.seg == 0 && b.seg == a.prim_segs - 1)
+                        || (b.seg == 0 && a.seg == a.prim_segs - 1));
+                if a.seg.abs_diff(b.seg) == 1 || wrap { continue; }
+            }
+            if let Some((x, y)) = seg_seg_intersection(a, b) {
+                let layer = join_snap_layers(a.layer, b.layer);
+                consider(x, y, SnapKind::Intersection, &layer, &mut best);
+            }
+        }
+    }
+    // 线段-圆/弧交点
+    for s in &segs {
+        for c in &circs {
+            for pt in seg_circle_intersections(s, c).into_iter().flatten() {
+                let layer = join_snap_layers(s.layer, c.layer);
+                consider(pt.0, pt.1, SnapKind::Intersection, &layer, &mut best);
             }
         }
     }
@@ -2261,6 +2500,186 @@ mod tests {
         let s = snap_point(&doc2, 1005.0, -5.0, 50.0).expect("arc endpoint");
         assert_eq!(s.kind, SnapKind::Endpoint);
         assert!((s.x - 1000.0).abs() < 1e-9 && s.y.abs() < 1e-9, "{s:?}");
+    }
+
+
+    #[test]
+    fn snap_intersection_segments() {
+        let mut doc = build_demo_drawing();
+        // 两线交叉于 (21000,21000)，远离示例图几何
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 20000.0, x2: 22000.0, y2: 22000.0, color_idx: 7 });
+        doc.primitives.push(CadPrimitive::Line { layer: "DOOR".into(),
+            x1: 20000.0, y1: 22000.0, x2: 22000.0, y2: 20000.0, color_idx: 7 });
+        let s = snap_point(&doc, 21030.0, 20970.0, 200.0).expect("crossing");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert_eq!(s.kind.label(), "交点");
+        assert!((s.x - 21000.0).abs() < 1e-9 && (s.y - 21000.0).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.layer, "WALL×DOOR"); // 跨层交点标注两层来源
+        // 距离优先：更近的端点胜过交点
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 21035.0, y1: 20975.0, x2: 21800.0, y2: 20975.0, color_idx: 7 });
+        let s = snap_point(&doc, 21030.0, 20970.0, 200.0).expect("nearer endpoint");
+        assert_eq!(s.kind, SnapKind::Endpoint);
+        assert_eq!((s.x, s.y), (21035.0, 20975.0));
+
+        // 多段线段与直线交点
+        doc.primitives.push(CadPrimitive::Polyline { layer: "ROOM".into(),
+            pts: vec![(30000.0, 20000.0), (32000.0, 20000.0), (32000.0, 22000.0)],
+            closed: false, color_idx: 7 });
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 31000.0, y1: 19000.0, x2: 31000.0, y2: 21000.0, color_idx: 7 });
+        let s = snap_point(&doc, 31020.0, 20030.0, 200.0).expect("polyline crossing");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 31000.0).abs() < 1e-9 && (s.y - 20000.0).abs() < 1e-9, "{s:?}");
+
+        // 闭合多段线的闭合段（末点->首点）也参与求交
+        doc.primitives.push(CadPrimitive::Polyline { layer: "ROOM".into(),
+            pts: vec![(40000.0, 20000.0), (42000.0, 20000.0), (41000.0, 22000.0)],
+            closed: true, color_idx: 7 });
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 39800.0, y1: 21000.0, x2: 40800.0, y2: 21000.0, color_idx: 7 });
+        let s = snap_point(&doc, 40520.0, 20980.0, 200.0).expect("closing seg crossing");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 40500.0).abs() < 1e-9 && (s.y - 21000.0).abs() < 1e-9, "{s:?}");
+
+        // T 形交点恰在端点上：同距时端点优先于交点
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 50000.0, y1: 20000.0, x2: 52000.0, y2: 20000.0, color_idx: 7 });
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 51000.0, y1: 20000.0, x2: 51000.0, y2: 22000.0, color_idx: 7 });
+        let s = snap_point(&doc, 51000.0, 20000.0, 100.0).expect("t junction");
+        assert_eq!(s.kind, SnapKind::Endpoint);
+        assert_eq!((s.x, s.y), (51000.0, 20000.0));
+
+        // 共线重叠 / 平行线无单点交点，端点又在容差外 -> 无吸附
+        let mut doc2 = build_demo_drawing();
+        doc2.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 20000.0, x2: 22000.0, y2: 20000.0, color_idx: 7 });
+        doc2.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 21000.0, y1: 20000.0, x2: 23000.0, y2: 20000.0, color_idx: 7 });
+        doc2.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 20100.0, x2: 22000.0, y2: 20100.0, color_idx: 7 });
+        assert!(snap_point(&doc2, 21500.0, 20010.0, 50.0).is_none());
+        assert!(snap_point(&doc2, 21500.0, 20050.0, 100.0).is_none());
+
+        // 不可见图层的线不参与求交
+        let mut doc3 = build_demo_drawing();
+        doc3.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 20000.0, x2: 22000.0, y2: 22000.0, color_idx: 7 });
+        doc3.primitives.push(CadPrimitive::Line { layer: "DOOR".into(),
+            x1: 20000.0, y1: 22000.0, x2: 22000.0, y2: 20000.0, color_idx: 7 });
+        doc3.layers.get_mut("DOOR").unwrap().visible = false;
+        assert!(snap_point(&doc3, 21000.0, 21000.0, 200.0).is_none());
+    }
+
+    #[test]
+    fn snap_intersection_line_circle_arc() {
+        let mut doc = build_demo_drawing();
+        doc.primitives.push(CadPrimitive::Circle { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 1000.0, color_idx: 1 });
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 19500.0, y1: 21000.0, x2: 22500.0, y2: 21000.0, color_idx: 7 });
+        let s = snap_point(&doc, 22030.0, 21020.0, 200.0).expect("line-circle");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 22000.0).abs() < 1e-9 && (s.y - 21000.0).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.layer, "WALL×COLUMN");
+        // 相切：单交点
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 19500.0, y1: 22000.0, x2: 22500.0, y2: 22000.0, color_idx: 7 });
+        let s = snap_point(&doc, 21010.0, 21990.0, 100.0).expect("tangent");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 21000.0).abs() < 1e-6 && (s.y - 22000.0).abs() < 1e-6, "{s:?}");
+
+        // 弧：交点须落在弧段角度内，弧外延长线交点不吸附
+        let mut doc2 = build_demo_drawing();
+        doc2.primitives.push(CadPrimitive::Arc { layer: "COLUMN".into(),
+            cx: 21000.0, cy: 21000.0, r: 1000.0, start_deg: 0.0, end_deg: 90.0, color_idx: 1 });
+        doc2.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 19500.0, y1: 21000.0, x2: 22500.0, y2: 21000.0, color_idx: 7 });
+        assert!(snap_point(&doc2, 20020.0, 21010.0, 200.0).is_none());
+        doc2.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 20000.0, x2: 22000.0, y2: 22000.0, color_idx: 7 });
+        let s = snap_point(&doc2, 21720.0, 21690.0, 200.0).expect("line-arc");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        let e = 21000.0 + 1000.0 / std::f64::consts::SQRT_2;
+        assert!((s.x - e).abs() < 1e-6 && (s.y - e).abs() < 1e-6, "{s:?}");
+    }
+
+    #[test]
+    fn snap_intersection_large_and_dense() {
+        // 大图：2 万条远处线段，粗筛后只剩交叉对，求交不做 O(n²) 全扫
+        let mut doc = build_demo_drawing();
+        for i in 0..20000usize {
+            let x = 100000.0 + (i % 200) as f64 * 100.0;
+            let y = 100000.0 + (i / 200) as f64 * 100.0;
+            doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+                x1: x, y1: y, x2: x + 50.0, y2: y + 50.0, color_idx: 7 });
+        }
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 20000.0, x2: 22000.0, y2: 22000.0, color_idx: 7 });
+        doc.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+            x1: 20000.0, y1: 22000.0, x2: 22000.0, y2: 20000.0, color_idx: 7 });
+        let t0 = std::time::Instant::now();
+        let s = snap_point(&doc, 21010.0, 20990.0, 200.0).expect("large crossing");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 21000.0).abs() < 1e-9 && (s.y - 21000.0).abs() < 1e-9, "{s:?}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}", t0.elapsed());
+
+        // 密集：1000 条线同过一点，候选截断后仍能吸附到公共交点
+        let mut doc2 = build_demo_drawing();
+        for i in 0..1000usize {
+            let ang = (i as f64 * 0.18).to_radians();
+            let (dx, dy) = (1000.0 * ang.cos(), 1000.0 * ang.sin());
+            doc2.primitives.push(CadPrimitive::Line { layer: "WALL".into(),
+                x1: 30000.0 - dx, y1: 30000.0 - dy, x2: 30000.0 + dx, y2: 30000.0 + dy, color_idx: 7 });
+        }
+        let s = snap_point(&doc2, 30010.0, 29995.0, 100.0).expect("dense crossing");
+        assert_eq!(s.kind, SnapKind::Intersection);
+        assert!((s.x - 30000.0).abs() < 1e-6 && (s.y - 30000.0).abs() < 1e-6, "{s:?}");
+    }
+
+    #[test]
+    fn render_excluded_block_markers() {
+        // 示例图图块：#0 (4500,0) #1 (7200,4200)
+        let doc = build_demo_drawing();
+        let opts = CadRenderOptions { zoom: 1.0, show_region_badges: false, ..Default::default() };
+        let (scale, (cx_w, cy_w)) = view_transform(&doc, 960, 600, &opts);
+        let to_s = |wx: f64, wy: f64| ((480.0 + (wx - cx_w) * scale) as i32,
+                                       (300.0 - (wy - cy_w) * scale) as i32);
+        let has_pixel = |pm: &tiny_skia::Pixmap, c: (i32, i32), pred: fn(u8, u8, u8) -> bool| {
+            (-14..=14).any(|dy| (-14..=14).any(|dx| {
+                pm.pixel((c.0 + dx) as u32, (c.1 + dy) as u32)
+                    .map(|px| pred(px.red(), px.green(), px.blue())).unwrap_or(false)
+            }))
+        };
+        let is_red = |r: u8, g: u8, b: u8| r > 180 && g < 110 && b < 110;
+        let is_gray_ring = |r: u8, g: u8, b: u8| (120..=175).contains(&r)
+            && (140..=190).contains(&g) && (160..=215).contains(&b) && b > r;
+        let is_teal = |r: u8, g: u8, b: u8| r < 100 && g > 185 && b > 160;
+        let (b0, b1) = (to_s(4500.0, 0.0), to_s(7200.0, 4200.0));
+
+        // 排除 #0 + 显示正常标记：#0 红 X+灰圈，#1 青绿小圆点
+        let out = std::env::temp_dir().join("gcsp_render_blocks_test.png");
+        let excluded: HashSet<usize> = [0].into_iter().collect();
+        render_cad_preview_png_with_blocks(&doc, &out, 960, 600, &opts, &excluded, true).unwrap();
+        let pm = tiny_skia::Pixmap::load_png(&out).unwrap();
+        assert!(has_pixel(&pm, b0, is_red), "excluded red X missing");
+        assert!(has_pixel(&pm, b0, is_gray_ring), "excluded gray ring missing");
+        assert!(has_pixel(&pm, b1, is_teal), "normal block marker missing");
+
+        // 只排除、不显示正常标记：红 X 仍在，#1 无小圆点
+        render_cad_preview_png_with_blocks(&doc, &out, 960, 600, &opts, &excluded, false).unwrap();
+        let pm = tiny_skia::Pixmap::load_png(&out).unwrap();
+        assert!(has_pixel(&pm, b0, is_red));
+        assert!(!has_pixel(&pm, b1, is_teal));
+
+        // 旧函数签名兼容：不画任何图块标记
+        render_cad_preview_png_ex(&doc, &out, 960, 600, &opts).unwrap();
+        let pm = tiny_skia::Pixmap::load_png(&out).unwrap();
+        assert!(!has_pixel(&pm, b0, is_red));
+        assert!(!has_pixel(&pm, b1, is_teal));
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

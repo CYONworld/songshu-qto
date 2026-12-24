@@ -8,14 +8,14 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetWindowTextW, IsWindowVisible, LoadCursorW, LoadIconW, PostMessageW,
-    SetCursor, SetForegroundWindow, ShowWindow, TrackPopupMenu, IDC_SIZENS, IDC_SIZEWE,
-    IDI_APPLICATION, MF_STRING, SW_HIDE, SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    GetForegroundWindow, GetWindowTextW, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindowVisible,
+    LoadCursorW, LoadIconW, MF_STRING, PostMessageW, SW_HIDE, SW_RESTORE, SetCursor,
+    SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
     WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
@@ -32,9 +32,9 @@ static DRAG_MODE: AtomicU8 = AtomicU8::new(0);
 static PREV_LBTN: AtomicBool = AtomicBool::new(false);
 
 // 滚轮缩放：子类化截获 WM_MOUSEWHEEL（比 WH_MOUSE_LL 低级钩子安全：
- // 只处理本窗口消息，不装全局钩子、不影响其他应用）。仅当 app 声明
- // 画布激活且光标落在画布近似区域内才消费，否则放行给 DefSubclassProc，
- // 右侧列表/计算书的正常滚动不受影响。事件经原子队列由后台轮询送回 UI。
+// 只处理本窗口消息，不装全局钩子、不影响其他应用）。仅当 app 声明
+// 画布激活且光标落在画布近似区域内才消费，否则放行给 DefSubclassProc，
+// 右侧列表/计算书的正常滚动不受影响。事件经原子队列由后台轮询送回 UI。
 static WHEEL_CANVAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WHEEL_CANVAS_X0_X10: AtomicI32 = AtomicI32::new(0);
 static WHEEL_CANVAS_W_X10: AtomicI32 = AtomicI32::new(8000);
@@ -53,12 +53,18 @@ pub fn set_wheel_canvas(active: bool, canvas_x0_dip: f64, canvas_w_dip: f64) {
 /// 取走累积的滚轮事件 (总delta, 光标客户区DIP坐标)，无则 None
 pub fn take_wheel_event() -> Option<(i32, f64, f64)> {
     let delta = WHEEL_DELTA_ACC.swap(0, Ordering::SeqCst);
-    if delta == 0 { return None; }
-    Some((delta,
-          WHEEL_CURSOR_X10.load(Ordering::Relaxed) as f64 / 10.0,
-          WHEEL_CURSOR_Y10.load(Ordering::Relaxed) as f64 / 10.0))
+    if delta == 0 {
+        return None;
+    }
+    Some((
+        delta,
+        WHEEL_CURSOR_X10.load(Ordering::Relaxed) as f64 / 10.0,
+        WHEEL_CURSOR_Y10.load(Ordering::Relaxed) as f64 / 10.0,
+    ))
 }
-pub fn wheel_pending() -> bool { WHEEL_DELTA_ACC.load(Ordering::Relaxed) != 0 }
+pub fn wheel_pending() -> bool {
+    WHEEL_DELTA_ACC.load(Ordering::Relaxed) != 0
+}
 
 static SHOW_WIZARD_FLAG: AtomicBool = AtomicBool::new(true);
 static SHOW_SETTINGS_FLAG: AtomicBool = AtomicBool::new(false);
@@ -69,13 +75,27 @@ static RIGHT_W_X10: AtomicI32 = AtomicI32::new(2800);
 static TREE_PCT_X10: AtomicI32 = AtomicI32::new(580);
 static DETAIL_H_X10: AtomicI32 = AtomicI32::new(1280);
 
-fn def_left() -> f64 { 225.0 }
-fn def_right() -> f64 { 280.0 }
-fn def_pct() -> f64 { 58.0 }
-fn def_det() -> f64 { 128.0 }
-fn def_true() -> bool { true }
-fn def_row_h() -> f64 { 34.0 }
-fn def_cols() -> [f64; 6] { [78.0, 188.0, 320.0, 86.0, 104.0, 82.0] } // v1.2.0: 单位列默认 86px，避免 m³ 下拉框被裁切
+fn def_left() -> f64 {
+    225.0
+}
+fn def_right() -> f64 {
+    280.0
+}
+fn def_pct() -> f64 {
+    58.0
+}
+fn def_det() -> f64 {
+    128.0
+}
+fn def_true() -> bool {
+    true
+}
+fn def_row_h() -> f64 {
+    34.0
+}
+fn def_cols() -> [f64; 6] {
+    [78.0, 188.0, 320.0, 86.0, 104.0, 82.0]
+} // v1.2.0: 单位列默认 86px，避免 m³ 下拉框被裁切
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -103,26 +123,45 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            minimize_to_tray: true, is_dark: false, show_wizard: true,
-            left_width: def_left(), right_width: def_right(), left_tree_pct: def_pct(),
-            detail_height: def_det(), show_detail_pane: true, row_height: def_row_h(),
-            col_widths: def_cols(), show_constants: true,
+            minimize_to_tray: true,
+            is_dark: false,
+            show_wizard: true,
+            left_width: def_left(),
+            right_width: def_right(),
+            left_tree_pct: def_pct(),
+            detail_height: def_det(),
+            show_detail_pane: true,
+            row_height: def_row_h(),
+            col_widths: def_cols(),
+            show_constants: true,
         }
     }
 }
 
 fn settings_path() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("squirrel_qty").join("settings.json")
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("squirrel_qty")
+        .join("settings.json")
 }
 
 pub fn load_settings() -> AppSettings {
-    let mut cfg = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str::<AppSettings>(&s).ok()).unwrap_or_default();
+    let mut cfg = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+        .unwrap_or_default();
     cfg.left_width = cfg.left_width.clamp(160.0, 480.0);
     cfg.right_width = cfg.right_width.clamp(200.0, 480.0);
     cfg.left_tree_pct = cfg.left_tree_pct.clamp(22.0, 82.0);
     cfg.detail_height = cfg.detail_height.clamp(86.0, 380.0);
     cfg.row_height = cfg.row_height.clamp(28.0, 56.0);
-    cfg.col_widths[3] = cfg.col_widths[3].clamp(86.0, 140.0); // v1.2.0: 旧设置单位列过窄时自动抬到 86px
+    // beta.4 小屏列宽下限/上限保护
+    let col_mins = [56.0, 110.0, 180.0, 86.0, 78.0, 64.0];
+    let col_maxs = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];
+    for i in 0..6 {
+        cfg.col_widths[i] = cfg.col_widths[i].clamp(col_mins[i], col_maxs[i]);
+    }
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
     sync_layout_snapshot(&cfg, false);
     cfg
@@ -131,8 +170,12 @@ pub fn load_settings() -> AppSettings {
 pub fn save_settings(cfg: &AppSettings) {
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
     let p = settings_path();
-    if let Some(dir) = p.parent() { let _ = std::fs::create_dir_all(dir); }
-    if let Ok(json) = serde_json::to_string_pretty(cfg) { let _ = std::fs::write(&p, json); }
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(&p, json);
+    }
 }
 
 pub fn sync_layout_snapshot(cfg: &AppSettings, show_settings: bool) {
@@ -157,12 +200,22 @@ pub struct DragTickResult {
 
 pub fn sample_edge_drag() -> DragTickResult {
     let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
-    if hwnd.is_null() { return DragTickResult { active_mode: 0, changed: None, wheel: take_wheel_event() }; }
+    if hwnd.is_null() {
+        return DragTickResult {
+            active_mode: 0,
+            changed: None,
+            wheel: take_wheel_event(),
+        };
+    }
     unsafe {
         if IsWindowVisible(hwnd) == 0 || GetForegroundWindow() != hwnd {
             PREV_LBTN.store(false, Ordering::Relaxed);
             DRAG_MODE.store(0, Ordering::Relaxed);
-            return DragTickResult { active_mode: 0, changed: None, wheel: take_wheel_event() };
+            return DragTickResult {
+                active_mode: 0,
+                changed: None,
+                wheel: take_wheel_event(),
+            };
         }
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -173,33 +226,60 @@ pub fn sample_edge_drag() -> DragTickResult {
         let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
 
         let (lx, ly) = (pt.x as f64 / scale, pt.y as f64 / scale);
-        let (cw, ch) = ((rc.right - rc.left) as f64 / scale, (rc.bottom - rc.top) as f64 / scale);
+        let (cw, ch) = (
+            (rc.right - rc.left) as f64 / scale,
+            (rc.bottom - rc.top) as f64 / scale,
+        );
         let lbtn = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
         let prev = PREV_LBTN.swap(lbtn, Ordering::Relaxed);
         let just_down = lbtn && !prev;
 
         let pad = 8.0;
-        let top_end = if SHOW_SETTINGS_FLAG.load(Ordering::Relaxed) { 104.0 } else { 54.0 };
+        let top_end = if SHOW_SETTINGS_FLAG.load(Ordering::Relaxed) {
+            104.0
+        } else {
+            54.0
+        };
         let bot_start = ch - 36.0;
         let lw = LEFT_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let rw = RIGHT_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let pct = TREE_PCT_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let dh = DETAIL_H_X10.load(Ordering::Relaxed) as f64 / 10.0;
-        let (show_wiz, show_det) = (SHOW_WIZARD_FLAG.load(Ordering::Relaxed), SHOW_DETAIL_FLAG.load(Ordering::Relaxed));
+        let (show_wiz, show_det) = (
+            SHOW_WIZARD_FLAG.load(Ordering::Relaxed),
+            SHOW_DETAIL_FLAG.load(Ordering::Relaxed),
+        );
 
         let mut mode = DRAG_MODE.load(Ordering::Relaxed);
         let mut hit = 0u8;
 
         if ly >= top_end && ly <= bot_start {
-            if (lx - (pad + lw + 4.0)).abs() <= 10.0 { hit = 1; }
-            if hit == 0 && show_wiz && (lx - (cw - pad - rw - 4.0)).abs() <= 10.0 { hit = 2; }
+            if (lx - (pad + lw + 4.0)).abs() <= 10.0 {
+                hit = 1;
+            }
+            if hit == 0 && show_wiz && (lx - (cw - pad - rw - 4.0)).abs() <= 10.0 {
+                hit = 2;
+            }
             if hit == 0 && lx >= pad && lx <= pad + lw {
                 let mid_h = (bot_start - top_end).max(100.0);
-                if (ly - (top_end + mid_h * (pct / 100.0))).abs() <= 10.0 { hit = 3; }
+                if (ly - (top_end + mid_h * (pct / 100.0))).abs() <= 10.0 {
+                    hit = 3;
+                }
             }
             let cl = pad + lw + 10.0;
-            let cr = if show_wiz { cw - pad - rw - 10.0 } else { cw - pad };
-            if hit == 0 && show_det && lx >= cl && lx <= cr && (ly - (bot_start - dh - 4.0)).abs() <= 10.0 { hit = 4; }
+            let cr = if show_wiz {
+                cw - pad - rw - 10.0
+            } else {
+                cw - pad
+            };
+            if hit == 0
+                && show_det
+                && lx >= cl
+                && lx <= cr
+                && (ly - (bot_start - dh - 4.0)).abs() <= 10.0
+            {
+                hit = 4;
+            }
         }
 
         if mode == 0 && just_down && hit != 0 {
@@ -208,7 +288,11 @@ pub fn sample_edge_drag() -> DragTickResult {
         }
 
         if mode != 0 {
-            let cur = if mode == 3 || mode == 4 { IDC_SIZENS } else { IDC_SIZEWE };
+            let cur = if mode == 3 || mode == 4 {
+                IDC_SIZENS
+            } else {
+                IDC_SIZEWE
+            };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
             let (mut nlw, mut nrw, mut npct, mut ndh) = (lw, rw, pct, dh);
             match mode {
@@ -230,19 +314,37 @@ pub fn sample_edge_drag() -> DragTickResult {
             DETAIL_H_X10.store((ndh * 10.0) as i32, Ordering::Relaxed);
             if !lbtn {
                 DRAG_MODE.store(0, Ordering::Relaxed);
-                return DragTickResult { active_mode: 0, changed: Some((nlw, nrw, npct, ndh, true)), wheel: take_wheel_event() };
+                return DragTickResult {
+                    active_mode: 0,
+                    changed: Some((nlw, nrw, npct, ndh, true)),
+                    wheel: take_wheel_event(),
+                };
             }
-            return DragTickResult { active_mode: mode, changed: Some((nlw, nrw, npct, ndh, false)), wheel: take_wheel_event() };
+            return DragTickResult {
+                active_mode: mode,
+                changed: Some((nlw, nrw, npct, ndh, false)),
+                wheel: take_wheel_event(),
+            };
         }
         if hit != 0 {
-            let cur = if hit == 3 || hit == 4 { IDC_SIZENS } else { IDC_SIZEWE };
+            let cur = if hit == 3 || hit == 4 {
+                IDC_SIZENS
+            } else {
+                IDC_SIZEWE
+            };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
         }
-        DragTickResult { active_mode: hit, changed: None, wheel: take_wheel_event() }
+        DragTickResult {
+            active_mode: hit,
+            changed: None,
+            wheel: take_wheel_event(),
+        }
     }
 }
 
-fn to_wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 unsafe fn add_tray_icon(hwnd: HWND) {
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -253,7 +355,11 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uCallbackMessage = WM_TRAY_CALLBACK;
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let custom_ico = unsafe { LoadIconW(hinst, 1 as *const u16) };
-    nid.hIcon = if !custom_ico.is_null() { custom_ico } else { unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } };
+    nid.hIcon = if !custom_ico.is_null() {
+        custom_ico
+    } else {
+        unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
+    };
     let tip = to_wide("松鼠算量 - 左键恢复窗口，右键菜单");
     let copy_len = tip.len().min(nid.szTip.len() - 1);
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -269,7 +375,12 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 }
 
 unsafe extern "system" fn tray_subclass_proc(
-    hwnd: HWND, umsg: u32, wparam: WPARAM, lparam: LPARAM, _uid: usize, _ref: usize,
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref: usize,
 ) -> LRESULT {
     if umsg == WM_CLOSE {
         if MINIMIZE_TO_TRAY.load(Ordering::Relaxed) && !FORCE_EXIT.load(Ordering::Relaxed) {
@@ -281,7 +392,10 @@ unsafe extern "system" fn tray_subclass_proc(
     } else if umsg == WM_TRAY_CALLBACK {
         let ev = lparam as u32;
         if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-            unsafe { ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); }
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
             return 0;
         } else if ev == WM_RBUTTONUP {
             unsafe {
@@ -294,10 +408,19 @@ unsafe extern "system" fn tray_subclass_proc(
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
                     SetForegroundWindow(hwnd);
-                    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        std::ptr::null(),
+                    );
                     DestroyMenu(menu);
                     if cmd == MENU_SHOW as i32 {
-                        ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
+                        ShowWindow(hwnd, SW_RESTORE);
+                        SetForegroundWindow(hwnd);
                     } else if cmd == MENU_EXIT as i32 {
                         FORCE_EXIT.store(true, Ordering::SeqCst);
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -310,8 +433,10 @@ unsafe extern "system" fn tray_subclass_proc(
     if umsg == WM_MOUSEWHEEL && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
         // wparam 高字为有符号滚轮 delta（每格 120）；lparam 为屏幕坐标
         let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
-        let mut pt = POINT { x: (lparam & 0xffff) as u16 as i16 as i32,
-                             y: ((lparam >> 16) & 0xffff) as u16 as i16 as i32 };
+        let mut pt = POINT {
+            x: (lparam & 0xffff) as u16 as i16 as i32,
+            y: ((lparam >> 16) & 0xffff) as u16 as i16 as i32,
+        };
         unsafe {
             if GetForegroundWindow() == hwnd && ScreenToClient(hwnd, &mut pt) != 0 {
                 let dpi = GetDpiForWindow(hwnd);
@@ -346,7 +471,9 @@ unsafe extern "system" fn enum_thread_wnd(hwnd: HWND, lparam: LPARAM) -> i32 {
                 let title = String::from_utf16_lossy(&buf[..len as usize]);
                 if title.contains("松鼠算量") {
                     let out_ptr = lparam as *mut HWND;
-                    if !out_ptr.is_null() { *out_ptr = hwnd; }
+                    if !out_ptr.is_null() {
+                        *out_ptr = hwnd;
+                    }
                     return 0;
                 }
             }
@@ -356,11 +483,17 @@ unsafe extern "system" fn enum_thread_wnd(hwnd: HWND, lparam: LPARAM) -> i32 {
 }
 
 pub fn install_tray_hook_on_ui() {
-    if TRAY_INSTALLED.load(Ordering::Relaxed) { return; }
+    if TRAY_INSTALLED.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
         let tid = GetCurrentThreadId();
         let mut target: HWND = std::ptr::null_mut();
-        EnumThreadWindows(tid, Some(enum_thread_wnd), (&mut target as *mut HWND) as LPARAM);
+        EnumThreadWindows(
+            tid,
+            Some(enum_thread_wnd),
+            (&mut target as *mut HWND) as LPARAM,
+        );
         if !target.is_null() && SetWindowSubclass(target, Some(tray_subclass_proc), 101, 0) != 0 {
             MAIN_HWND_RAW.store(target as isize, Ordering::SeqCst);
             add_tray_icon(target);
