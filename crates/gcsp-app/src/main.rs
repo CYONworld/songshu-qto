@@ -45,6 +45,9 @@ const MAX_ROW_H: f64 = 56.0;
 /// ItemsRepeater 虽有 VirtualSource，但需独立有界滚动视口，与汇总页
 /// 外层 ScrollViewer+卡片分组结构冲突，故用分页方案。
 const SUMMARY_PAGE_SIZE: usize = 60;
+/// beta.8 计算书表格窗口化：每页只构建 80 行 View（此前全行构建，
+/// 大工程整树重建是拖拽分隔条卡顿主因之一）
+const TABLE_PAGE_SIZE: usize = 80;
 
 /// 常用工程参数预设 (参数名, 默认值, 单位, 说明)。
 /// 参数存入 core 的 `ProjectDoc.parameters`（层高/墙厚/保温系数等），
@@ -312,6 +315,10 @@ enum AppMsg {
     SetAllRebarChecked(bool),
     ConfirmGenerateRebarRows,
     CloseRebarPanel,
+    /// 平法列表点「定位」：画布缩放至标注位置并红色高亮
+    LocateRebarAnnotation(usize),
+    /// 计算书表格分页（窗口化构建）
+    TablePageDelta(i32),
 
     // beta.3 计算书：搜索/状态筛选/行状态/公式检查/自定义模板
     EditRowSearch(String),
@@ -820,6 +827,10 @@ struct GcspApp {
     rebar_annotations: Vec<RebarAnnotation>,
     rebar_checked: Vec<bool>,
     rebar_scanned_for: Option<String>,
+    /// 平法列表定位选中的标注下标（画布红色标记）
+    rebar_selected: Option<usize>,
+    /// beta.8 计算书表格当前页（窗口化，只构建本页行）
+    table_page: usize,
 }
 
 impl GcspApp {
@@ -869,26 +880,47 @@ impl GcspApp {
     }
 
     fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool) {
-        // 关键修复：windows-reactor 每条消息整树重建。分隔条拖拽中
-        // （changed 且 finished=false）绝不向 UI 发消息——后台线程内
-        // 持续采样并吞掉中间值，布局/settings 保持不变，松手
-        // （finished=true）才发一条消息一次性应用+落盘。滚轮缩放
-        // 事件照常转发；分隔条悬停高亮仅在进/出时发一条。
+        // beta.8 拖拽节流实时跟随（修 beta.7 吞消息松手跳变/迟滞）：
+        // 后台 8ms 采样，布局值变化 >=1.5px（百分比 >=0.4）且距上次
+        // 发送 >=16ms（约 60fps 上限）才向 UI 发一条纯布局消息；
+        // update 中该消息只改 settings 布局字段，不 recalc/不汇总/
+        // 不重绘画布/不落盘，松手 finished 才落盘+同步快照。
+        // 表格窗口化（每页 80 行）后整树重建成本已大幅下降。
         context.spawn_background(move |_| {
             let mut fast = fast;
             let mut prev_active: Option<u8> = None;
+            let mut last_sent: Option<(f64, f64, f64, f64)> = None;
+            let mut last_at = Instant::now() - Duration::from_millis(100);
             loop {
-                std::thread::sleep(Duration::from_millis(if fast { 16 } else { 60 }));
+                std::thread::sleep(Duration::from_millis(if fast { 8 } else { 60 }));
                 let tick = tray::sample_edge_drag();
                 let finished = matches!(tick.changed, Some((.., true)));
                 let dragging = matches!(tick.changed, Some((.., false)));
                 let hover_changed =
                     !dragging && prev_active.map(|p| p != tick.active_mode).unwrap_or(false);
-                if finished || tick.wheel.is_some() || hover_changed {
+                let layout_due = match tick.changed {
+                    Some((lw, rw, pct, dh, false)) => {
+                        let moved = last_sent
+                            .map(|(a, b, c, d)| {
+                                (lw - a).abs() >= 1.5
+                                    || (rw - b).abs() >= 1.5
+                                    || (pct - c).abs() >= 0.4
+                                    || (dh - d).abs() >= 1.5
+                            })
+                            .unwrap_or(true);
+                        moved && last_at.elapsed() >= Duration::from_millis(16)
+                    }
+                    _ => false,
+                };
+                if finished || layout_due || tick.wheel.is_some() || hover_changed {
                     return AppMsg::DragPollTick(tick);
                 }
+                if dragging && last_sent.is_none() {
+                    if let Some((lw, rw, pct, dh, _)) = tick.changed {
+                        last_sent = Some((lw, rw, pct, dh));
+                    }
+                }
                 prev_active = Some(tick.active_mode);
-                // 拖拽中保持快采样等松手；悬停/空闲降回慢采样
                 fast = dragging;
             }
         });
@@ -1417,6 +1449,25 @@ impl GcspApp {
             show_region_badges: true,
             category_filter: self.cad_category_filter,
             fast_preview: self.cad_drag.map(|d| d.4).unwrap_or(false),
+            // 平法标注画布标记：仅当扫描结果属于当前图纸时才画
+            rebar_markers: if self.rebar_scanned_for.as_deref()
+                == Some(self.active_drawing_id().as_str())
+            {
+                self.rebar_annotations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        (
+                            a.x,
+                            a.y,
+                            self.rebar_checked.get(i).copied().unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            rebar_selected: self.rebar_selected,
         }
     }
 
@@ -2573,6 +2624,8 @@ impl Component for GcspApp {
             rebar_annotations: Vec::new(),
             rebar_checked: Vec::new(),
             rebar_scanned_for: None,
+            rebar_selected: None,
+            table_page: 0,
         };
         app.recalc_cache();
         app.load_row_into_draft(2);
@@ -2592,22 +2645,22 @@ impl Component for GcspApp {
         match message {
             AppMsg::InitTray => {
                 tray::install_tray_hook_on_ui();
+                tray::sync_native_theme(self.settings.is_dark);
                 tray::sync_layout_snapshot(&self.settings, self.show_settings);
             }
             AppMsg::DragPollTick(tick) => {
-                // 拖拽中（finished=false）的 tick 只可能因滚轮事件被转发：
-                // 不应用布局、不改 settings、不写状态文本，避免整树重建重影；
-                // 松手 finished 一次性应用 + 落盘 + 同步 tray 布局快照。
+                // beta.8 纯布局消息：拖拽中节流实时应用布局字段跟随光标，
+                // 绝不 recalc/汇总/画布重绘/自动保存；松手才落盘+同步快照。
                 let mut fast = tick.active_mode != 0;
                 if self.active_drag_edge != tick.active_mode {
                     self.active_drag_edge = tick.active_mode;
                 }
                 if let Some((lw, rw, pct, dh, finished)) = tick.changed {
+                    self.settings.left_width = lw;
+                    self.settings.right_width = rw;
+                    self.settings.left_tree_pct = pct;
+                    self.settings.detail_height = dh;
                     if finished {
-                        self.settings.left_width = lw;
-                        self.settings.right_width = rw;
-                        self.settings.left_tree_pct = pct;
-                        self.settings.detail_height = dh;
                         tray::save_settings(&self.settings);
                         tray::sync_layout_snapshot(
                             &self.settings,
@@ -2638,6 +2691,8 @@ impl Component for GcspApp {
                 tray::save_settings(&self.settings);
             }
             AppMsg::ToggleDarkTheme => {
+                // 先同步原生窗口主题再翻转调色板，避免切换瞬间闪白帧
+                tray::sync_native_theme(!self.settings.is_dark);
                 self.settings.is_dark = !self.settings.is_dark;
                 tray::save_settings(&self.settings);
             }
@@ -2979,6 +3034,14 @@ impl Component for GcspApp {
                 if idx < self.doc.rows.len() && self.selected_row_idx != Some(idx) {
                     self.selected_row_idx = Some(idx);
                     self.load_row_into_draft(idx);
+                    // 表格窗口化：选中行所在页跟随（按可见行序估算）
+                    let vis_before = self
+                        .cached_evals
+                        .iter()
+                        .take(idx)
+                        .filter(|e| e.visible)
+                        .count();
+                    self.table_page = vis_before / TABLE_PAGE_SIZE;
                 }
             }
             AppMsg::ToggleGroupCollapse(idx) => {
@@ -3074,6 +3137,10 @@ impl Component for GcspApp {
             }
             AppMsg::DeleteProjectParam(idx) => {
                 self.delete_project_param(idx);
+            }
+            AppMsg::TablePageDelta(delta) => {
+                // 纯布局/视图消息：只改页码，不 recalc
+                self.table_page = (self.table_page as i64 + delta as i64).max(0) as usize;
             }
             AppMsg::SummaryPageDelta(delta) => {
                 let total = self.cached_summary_entries.len();
@@ -3563,11 +3630,41 @@ impl Component for GcspApp {
             AppMsg::GenerateComponentRows => {
                 self.generate_component_rows();
             }
-            AppMsg::ScanRebarAnnotations => self.scan_rebar_annotations(),
+            AppMsg::ScanRebarAnnotations => {
+                self.scan_rebar_annotations();
+                self.rebar_selected = None;
+                self.rerender_cad_preview();
+            }
+            AppMsg::LocateRebarAnnotation(i) => {
+                if let Some(ann) = self.rebar_annotations.get(i).cloned() {
+                    self.rebar_selected = Some(i);
+                    if let Some(cad) = &self.cad_doc {
+                        let view = cad.effective_view_bounds();
+                        let span = ((view.2 - view.0).max(view.3 - view.1) * 0.18).max(1.0);
+                        self.cad_focus_bounds = Some((
+                            ann.x - span / 2.0,
+                            ann.y - span / 2.0,
+                            ann.x + span / 2.0,
+                            ann.y + span / 2.0,
+                        ));
+                    }
+                    self.cad_zoom = 1.0;
+                    self.cad_pan_x = 0.0;
+                    self.cad_pan_y = 0.0;
+                    self.rerender_cad_preview();
+                    self.status_text = format!(
+                        "已定位平法标注 #{}「{}」[{}]（画布红色菱形标记）",
+                        i + 1,
+                        ann.raw,
+                        ann.layer
+                    );
+                }
+            }
             AppMsg::ToggleRebarChecked(i) => {
                 if let Some(c) = self.rebar_checked.get_mut(i) {
                     *c = !*c;
                 }
+                self.rerender_cad_preview();
             }
             AppMsg::SetAllRebarChecked(on) => {
                 for c in &mut self.rebar_checked {
@@ -3579,6 +3676,8 @@ impl Component for GcspApp {
                 self.rebar_annotations.clear();
                 self.rebar_checked.clear();
                 self.rebar_scanned_for = None;
+                self.rebar_selected = None;
+                self.rerender_cad_preview();
             }
             AppMsg::ImportCadLayerLength(lname) => {
                 let scale = self.cad_scale_len();
@@ -3789,9 +3888,11 @@ impl Component for GcspApp {
             // ---------- beta.3 计算书 ----------
             AppMsg::EditRowSearch(s) => {
                 self.row_search = s;
+                self.table_page = 0;
             }
             AppMsg::SetRowStatusFilter(f) => {
                 self.row_status_filter = f;
+                self.table_page = 0;
             }
             AppMsg::SetRowReviewStatus(idx, st) => {
                 if let Some(row) = self.doc.rows.get_mut(idx) {
@@ -4813,12 +4914,18 @@ impl Component for GcspApp {
             )
             .into(),
         );
+        let mut tree_built = 0usize;
         for (idx, (row, ev)) in self.doc.rows.iter().zip(evals.iter()).enumerate() {
             if !ev.visible {
                 continue;
             }
             if !self.tree_show_items && row.kind != RowKind::Group {
                 continue;
+            }
+            // beta.8 目录树构建上限：大工程整树重建时封顶节点数
+            tree_built += 1;
+            if tree_built > 400 {
+                break;
             }
             let is_sel = self.selected_row_idx == Some(idx)
                 || (row.kind == RowKind::Group && self.focus_group_idx == Some(idx));
@@ -5382,14 +5489,26 @@ impl Component for GcspApp {
                     }
                     !query.is_empty() && self.doc.rows[gi].name.to_lowercase().contains(&query)
                 }).collect();
-                let mut row_views: Vec<View> = Vec::new();
-                for (idx, (row, ev)) in self.doc.rows.iter().zip(evals.iter()).enumerate() {
-                    if !ev.visible && !filtering { continue; }
+                // beta.8 窗口化：先算可见行下标（廉价），只构建当前页 80 行 View
+                let visible_idx: Vec<usize> = (0..self.doc.rows.len().min(evals.len())).filter(|&idx| {
+                    let ev = &evals[idx];
+                    if !ev.visible && !filtering { return false; }
                     if filtering {
-                        let show = if row.kind == RowKind::Group { group_has_match[idx] } else { item_match[idx] };
-                        if !show { continue; }
+                        let show = if self.doc.rows[idx].kind == RowKind::Group { group_has_match[idx] } else { item_match[idx] };
+                        if !show { return false; }
                     }
-                    if let Some(ref rng) = focus_range { if !rng.contains(&idx) { continue; } }
+                    if let Some(ref rng) = focus_range { if !rng.contains(&idx) { return false; } }
+                    true
+                }).collect();
+                let table_total = visible_idx.len();
+                let table_pages = table_total.div_ceil(TABLE_PAGE_SIZE).max(1);
+                let table_page = self.table_page.min(table_pages - 1);
+                let page_start = table_page * TABLE_PAGE_SIZE;
+                let page_end = (page_start + TABLE_PAGE_SIZE).min(table_total);
+                let mut row_views: Vec<View> = Vec::new();
+                for &idx in &visible_idx[page_start..page_end] {
+                    let row = &self.doc.rows[idx];
+                    let ev = &evals[idx];
                     let is_sel = self.selected_row_idx == Some(idx);
 
                     if row.kind == RowKind::Group {
@@ -5486,9 +5605,28 @@ impl Component for GcspApp {
                     }
                 }
 
-                let table_body = Grid::new().grid_row(4).children((
-                    Border::new().background(Brush::Solid(pal.surface_bg)).border_brush(Brush::Solid(pal.border)).border_thickness(Thickness::uniform(1.0)),
-                    ScrollViewer::new().margin(Thickness::uniform(1.0)).content(StackPanel::new().spacing(0.0).children(row_views)),
+                let table_pager: View = if table_pages > 1 {
+                    StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0)
+                        .horizontal_alignment(HorizontalAlignment::Center).grid_row(1).children((
+                            Button::new().background(Brush::Solid(pal.btn_bg))
+                                .content(btn_txt_small("◀ 上一页", pal.text_pri))
+                                .on_click(context.message(AppMsg::TablePageDelta(-1))),
+                            TextBlock::new().text(format!(
+                                "第 {}/{} 页 · 显示 {}-{} / 共 {} 行（窗口化构建，拖拽不卡）",
+                                table_page + 1, table_pages,
+                                if table_total == 0 { 0 } else { page_start + 1 }, page_end, table_total))
+                                .foreground(fg_mut.clone()).font_size(11.5)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            Button::new().background(Brush::Solid(pal.btn_bg))
+                                .content(btn_txt_small("下一页 ▶", pal.text_pri))
+                                .on_click(context.message(AppMsg::TablePageDelta(1))),
+                        )).into()
+                } else { Grid::new().grid_row(1).into() };
+                let table_body = Grid::new().grid_row(4)
+                    .rows([GridLength::Star(1.0), GridLength::Auto]).children((
+                    Border::new().background(Brush::Solid(pal.surface_bg)).border_brush(Brush::Solid(pal.border)).border_thickness(Thickness::uniform(1.0)).grid_row(0),
+                    ScrollViewer::new().margin(Thickness::uniform(1.0)).grid_row(0).content(StackPanel::new().spacing(0.0).children(row_views)),
+                    table_pager,
                 ));
 
                 let (det_split_h, det_h) = if self.settings.show_detail_pane { (8.0, self.settings.detail_height.clamp(86.0, 380.0)) } else { (0.0, 0.0) };
@@ -5995,6 +6133,10 @@ impl Component for GcspApp {
                                     .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                     .content(btn_txt_small(if checked { "☑" } else { "☐" }, if checked { pal.text_acc } else { pal.text_pri }))
                                     .on_click(context.message(AppMsg::ToggleRebarChecked(ai))),
+                                Button::new().background(Brush::Solid(if self.rebar_selected == Some(ai) { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                    .content(btn_txt_small(&format!("定位#{}", ai + 1), if self.rebar_selected == Some(ai) { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::LocateRebarAnnotation(ai))),
                                 TextBlock::new().text(detail.join(" · "))
                                     .foreground(if checked { fg_pri.clone() } else { fg_mut.clone() })
                                     .font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),

@@ -17,9 +17,9 @@
 //! - 无矢量路径但有图片（扫描件）直接报错，提示转 DXF，不做 OCR/矢量化。
 
 use crate::{
-    calc_poly_metrics, classify_layer_semantic, points_bounds, polygon_centroid,
-    robust_view_bounds, CadDocument, CadPrimitive, CadTextItem, ClosedRegionItem,
-    ImportDiagnostics, LayerStat, UnitSource, MAX_CAD_TEXT_ITEMS,
+    CadDocument, CadPrimitive, CadTextItem, ClosedRegionItem, ImportDiagnostics, LayerStat,
+    MAX_CAD_TEXT_ITEMS, UnitSource, calc_poly_metrics, classify_layer_semantic, points_bounds,
+    polygon_centroid, robust_view_bounds,
 };
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -41,14 +41,29 @@ type Rgb = (f64, f64, f64);
 /// PDF 变换矩阵 [a b c d e f]：x' = a·x + c·y + e，y' = b·x + d·y + f
 #[derive(Debug, Clone, Copy)]
 struct Matrix {
-    a: f64, b: f64, c: f64, d: f64, e: f64, f: f64,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
 }
 
 impl Matrix {
-    const IDENTITY: Self = Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
 
     fn apply(&self, x: f64, y: f64) -> Pt {
-        (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
     }
 
     /// cm 语义：在当前 CTM 之内再叠加 m，即新点先经 m、再经旧 CTM。
@@ -79,7 +94,12 @@ struct GState {
 
 impl Default for GState {
     fn default() -> Self {
-        Self { ctm: Matrix::IDENTITY, stroke: (0.0, 0.0, 0.0), fill: (0.0, 0.0, 0.0), width: 1.0 }
+        Self {
+            ctm: Matrix::IDENTITY,
+            stroke: (0.0, 0.0, 0.0),
+            fill: (0.0, 0.0, 0.0),
+            width: 1.0,
+        }
     }
 }
 
@@ -221,27 +241,41 @@ fn decode_pdf_string(bytes: &[u8]) -> String {
             .to_string()
     };
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]])).collect();
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
         return cleaned(String::from_utf16_lossy(&units));
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
         return cleaned(String::from_utf16_lossy(&units));
     }
     if bytes.len() >= 4 && bytes.len() % 2 == 0 {
         let pairs = bytes.len() / 2;
-        let be_zeros = bytes.chunks_exact(2).filter(|p| p[0] == 0 && p[1] != 0).count();
-        let le_zeros = bytes.chunks_exact(2).filter(|p| p[1] == 0 && p[0] != 0).count();
+        let be_zeros = bytes
+            .chunks_exact(2)
+            .filter(|p| p[0] == 0 && p[1] != 0)
+            .count();
+        let le_zeros = bytes
+            .chunks_exact(2)
+            .filter(|p| p[1] == 0 && p[0] != 0)
+            .count();
         if be_zeros * 5 >= pairs * 3 {
-            let units: Vec<u16> = bytes.chunks_exact(2)
-                .map(|p| u16::from_be_bytes([p[0], p[1]])).collect();
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                .collect();
             return cleaned(String::from_utf16_lossy(&units));
         }
         if le_zeros * 5 >= pairs * 3 {
-            let units: Vec<u16> = bytes.chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect();
             return cleaned(String::from_utf16_lossy(&units));
         }
     }
@@ -279,7 +313,11 @@ fn extract_show_text(operator: &str, operands: &[Object]) -> Option<String> {
             let out = out.trim().to_string();
             if out.is_empty() { None } else { Some(out) }
         }
-        "\"" => operands.iter().rev().find_map(as_text).filter(|s| !s.is_empty()),
+        "\"" => operands
+            .iter()
+            .rev()
+            .find_map(as_text)
+            .filter(|s| !s.is_empty()),
         _ => operands.iter().find_map(as_text).filter(|s| !s.is_empty()),
     }
 }
@@ -322,7 +360,9 @@ impl<'a> Interp<'a> {
     /// 显示一段文字：记录内容与当前文本原点（页面空间 pt），并粗略推进原点
     fn show_text(&mut self, operator: &str, operands: &[Object]) {
         self.text_count += 1;
-        let Some(text) = extract_show_text(operator, operands) else { return };
+        let Some(text) = extract_show_text(operator, operands) else {
+            return;
+        };
         let pos = self.state.ctm.apply(self.text_matrix.e, self.text_matrix.f);
         if pos.0.is_finite() && pos.1.is_finite() && self.texts.len() < MAX_CAD_TEXT_ITEMS {
             self.texts.push((text.clone(), pos));
@@ -352,8 +392,13 @@ impl<'a> Interp<'a> {
             Some(s) => s.closed,
         };
         if need_new {
-            let Some(cur) = self.current else { return false };
-            self.path.push(Subpath { pts: vec![cur], closed: false });
+            let Some(cur) = self.current else {
+                return false;
+            };
+            self.path.push(Subpath {
+                pts: vec![cur],
+                closed: false,
+            });
             self.subpath_start = Some(cur);
         }
         true
@@ -361,7 +406,10 @@ impl<'a> Interp<'a> {
 
     fn move_to(&mut self, x: f64, y: f64) {
         let p = self.xform(x, y);
-        self.path.push(Subpath { pts: vec![p], closed: false });
+        self.path.push(Subpath {
+            pts: vec![p],
+            closed: false,
+        });
         self.current = Some(p);
         self.subpath_start = Some(p);
     }
@@ -431,14 +479,24 @@ impl<'a> Interp<'a> {
         if subpaths.iter().all(|s| s.pts.len() < 2) {
             return;
         }
-        let color = if stroke { self.state.stroke } else { self.state.fill };
+        let color = if stroke {
+            self.state.stroke
+        } else {
+            self.state.fill
+        };
         let scale = self.state.ctm.det().abs().sqrt();
         let width_pt = if scale.is_finite() && scale > 0.0 {
             self.state.width * scale
         } else {
             self.state.width
         };
-        self.painted.push(PaintedPath { subpaths, stroke, fill, color, width_pt });
+        self.painted.push(PaintedPath {
+            subpaths,
+            stroke,
+            fill,
+            color,
+            width_pt,
+        });
     }
 
     fn do_xobject(&mut self, name: &[u8], resources: &[&'a Dictionary]) {
@@ -470,7 +528,9 @@ impl<'a> Interp<'a> {
             b"Form" => {
                 // Form XObject：递归解释其内容流（部分 CAD/排版软件把整图包在 Form 里）
                 if self.form_depth >= MAX_FORM_DEPTH
-                    || ref_id.map(|id| self.form_stack.contains(&id)).unwrap_or(false)
+                    || ref_id
+                        .map(|id| self.form_stack.contains(&id))
+                        .unwrap_or(false)
                 {
                     self.unsupported_count += 1;
                     return;
@@ -504,7 +564,14 @@ impl<'a> Interp<'a> {
                             .filter_map(|o| o.as_float_f64().ok())
                             .collect();
                         if v.len() == 6 && v.iter().all(|x| x.is_finite()) {
-                            Some(Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+                            Some(Matrix {
+                                a: v[0],
+                                b: v[1],
+                                c: v[2],
+                                d: v[3],
+                                e: v[4],
+                                f: v[5],
+                            })
                         } else {
                             None
                         }
@@ -550,7 +617,14 @@ impl<'a> Interp<'a> {
                 }
                 "cm" => {
                     if let Some(v) = nums_exact(operands, 6) {
-                        let m = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] };
+                        let m = Matrix {
+                            a: v[0],
+                            b: v[1],
+                            c: v[2],
+                            d: v[3],
+                            e: v[4],
+                            f: v[5],
+                        };
                         self.state.ctm = self.state.ctm.concat_inner(&m);
                     }
                 }
@@ -676,7 +750,10 @@ impl<'a> Interp<'a> {
                             self.xform(x + w, y + h),
                             self.xform(x, y + h),
                         ];
-                        self.path.push(Subpath { pts: corners.to_vec(), closed: true });
+                        self.path.push(Subpath {
+                            pts: corners.to_vec(),
+                            closed: true,
+                        });
                         self.current = Some(corners[0]);
                         self.subpath_start = Some(corners[0]);
                     }
@@ -718,7 +795,14 @@ impl<'a> Interp<'a> {
                 }
                 "Tm" => {
                     if let Some(v) = nums_exact(operands, 6) {
-                        let m = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] };
+                        let m = Matrix {
+                            a: v[0],
+                            b: v[1],
+                            c: v[2],
+                            d: v[3],
+                            e: v[4],
+                            f: v[5],
+                        };
                         self.text_matrix = m;
                         self.text_line_matrix = m;
                     }
@@ -762,7 +846,15 @@ impl<'a> Interp<'a> {
 }
 
 /// 三次贝塞尔自适应细分折线近似：控制点到弦的距离 < 0.2pt 或深度到顶时取终点。
-fn flatten_cubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, depth: usize, budget: &mut usize, out: &mut Vec<Pt>) {
+fn flatten_cubic(
+    p0: Pt,
+    p1: Pt,
+    p2: Pt,
+    p3: Pt,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<Pt>,
+) {
     if *budget == 0 {
         return;
     }
@@ -832,7 +924,11 @@ fn color_label(rgb: Rgb) -> String {
 
 /// 图层名：PDF-<颜色>-<线宽pt 两位小数>，如 PDF-红-0.50
 fn layer_name(rgb: Rgb, width_pt: f64) -> String {
-    let w = if width_pt.is_finite() && width_pt > 0.0 { width_pt } else { 0.0 };
+    let w = if width_pt.is_finite() && width_pt > 0.0 {
+        width_pt
+    } else {
+        0.0
+    };
     format!("PDF-{}-{w:.2}", color_label(rgb))
 }
 
@@ -852,7 +948,9 @@ fn color_idx(rgb: Rgb) -> i16 {
     ACI.iter()
         .min_by(|a, b| {
             let d = |c: Rgb| (rgb.0 - c.0).powi(2) + (rgb.1 - c.1).powi(2) + (rgb.2 - c.2).powi(2);
-            d(a.1).partial_cmp(&d(b.1)).unwrap_or(std::cmp::Ordering::Equal)
+            d(a.1)
+                .partial_cmp(&d(b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(idx, _)| *idx)
         .unwrap_or(7)
@@ -886,7 +984,9 @@ fn inherited_page_frame(doc: &Document, page_id: ObjectId) -> Option<PageFrame> 
     let mut cur_id = Some(page_id);
     for _ in 0..16 {
         let Some(id) = cur_id else { break };
-        let Ok(dict) = doc.get_dictionary(id) else { break };
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
         if crop.is_none() {
             crop = dict.get(b"CropBox").ok().and_then(|o| parse_box(o));
         }
@@ -901,23 +1001,28 @@ fn inherited_page_frame(doc: &Document, page_id: ObjectId) -> Option<PageFrame> 
                 .and_then(|o| o.as_float_f64().ok())
                 .filter(|v| v.is_finite());
         }
-        cur_id = dict
-            .get(b"Parent")
-            .ok()
-            .and_then(|o| o.as_reference().ok());
+        cur_id = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
     }
     let rect = crop.or(media)?;
     // 归一化到 0/90/180/270（规范要求 90 的倍数，非倍数吸附到最近直角）
     let r = rotate.unwrap_or(0.0).rem_euclid(360.0);
     let rotate = (((r + 45.0) / 90.0).floor() as i32 * 90).rem_euclid(360);
-    Some(PageFrame { rect, rotate, has_crop_box: crop.is_some() })
+    Some(PageFrame {
+        rect,
+        rotate,
+        has_crop_box: crop.is_some(),
+    })
 }
 
 impl PageFrame {
     /// 旋转后显示尺寸 (宽, 高) pt：90/270 时宽高互换
     fn display_size_pt(&self) -> (f64, f64) {
         let (w, h) = (self.rect.2 - self.rect.0, self.rect.3 - self.rect.1);
-        if self.rotate == 90 || self.rotate == 270 { (h, w) } else { (w, h) }
+        if self.rotate == 90 || self.rotate == 270 {
+            (h, w)
+        } else {
+            (w, h)
+        }
     }
 
     /// 页面空间 pt -> 旋转后显示坐标 pt（原点左上、y 向下，与纸面阅读方向一致）。
@@ -940,16 +1045,27 @@ fn clip_segment(p: Pt, q: Pt, rect: (f64, f64, f64, f64)) -> Option<(Pt, Pt)> {
     let (xmin, ymin, xmax, ymax) = rect;
     let (dx, dy) = (q.0 - p.0, q.1 - p.1);
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
-    for (pp, qq) in [(-dx, p.0 - xmin), (dx, xmax - p.0), (-dy, p.1 - ymin), (dy, ymax - p.1)] {
+    for (pp, qq) in [
+        (-dx, p.0 - xmin),
+        (dx, xmax - p.0),
+        (-dy, p.1 - ymin),
+        (dy, ymax - p.1),
+    ] {
         if pp.abs() <= 1e-12 {
-            if qq < 0.0 { return None; } // 与边平行且在外
+            if qq < 0.0 {
+                return None;
+            } // 与边平行且在外
         } else {
             let t = qq / pp;
             if pp < 0.0 {
-                if t > t1 { return None; }
+                if t > t1 {
+                    return None;
+                }
                 t0 = t0.max(t);
             } else {
-                if t < t0 { return None; }
+                if t < t0 {
+                    return None;
+                }
                 t1 = t1.min(t);
             }
         }
@@ -967,23 +1083,38 @@ fn clip_open_polyline(pts: &[Pt], rect: (f64, f64, f64, f64)) -> Vec<Vec<Pt>> {
     for w in pts.windows(2) {
         match clip_segment(w[0], w[1], rect) {
             Some((a, b)) => {
-                let continues = cur.last().map(|l: &Pt| {
-                    (l.0 - a.0).abs() <= 1e-9 && (l.1 - a.1).abs() <= 1e-9
-                }).unwrap_or(false);
+                let continues = cur
+                    .last()
+                    .map(|l: &Pt| (l.0 - a.0).abs() <= 1e-9 && (l.1 - a.1).abs() <= 1e-9)
+                    .unwrap_or(false);
                 if !continues {
-                    if cur.len() >= 2 { runs.push(std::mem::take(&mut cur)); } else { cur.clear(); }
+                    if cur.len() >= 2 {
+                        runs.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
                     cur.push(a);
                 }
-                if cur.last().map(|l| (l.0 - b.0).abs() > 1e-9 || (l.1 - b.1).abs() > 1e-9).unwrap_or(true) {
+                if cur
+                    .last()
+                    .map(|l| (l.0 - b.0).abs() > 1e-9 || (l.1 - b.1).abs() > 1e-9)
+                    .unwrap_or(true)
+                {
                     cur.push(b);
                 }
             }
             None => {
-                if cur.len() >= 2 { runs.push(std::mem::take(&mut cur)); } else { cur.clear(); }
+                if cur.len() >= 2 {
+                    runs.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
             }
         }
     }
-    if cur.len() >= 2 { runs.push(cur); }
+    if cur.len() >= 2 {
+        runs.push(cur);
+    }
     runs
 }
 
@@ -993,33 +1124,69 @@ fn clip_polygon(pts: &[Pt], rect: (f64, f64, f64, f64)) -> Vec<Pt> {
     // 四条裁剪边：(inside 判定, 求交)
     type Edge = (fn(Pt, f64) -> bool, fn(Pt, Pt, f64) -> Pt, f64);
     let edges: [Edge; 4] = [
-        (|p, v| p.0 >= v, |a, b, v| {
-            let t = if (b.0 - a.0).abs() > 1e-12 { (v - a.0) / (b.0 - a.0) } else { 0.0 };
-            (v, a.1 + t * (b.1 - a.1))
-        }, xmin),
-        (|p, v| p.0 <= v, |a, b, v| {
-            let t = if (b.0 - a.0).abs() > 1e-12 { (v - a.0) / (b.0 - a.0) } else { 0.0 };
-            (v, a.1 + t * (b.1 - a.1))
-        }, xmax),
-        (|p, v| p.1 >= v, |a, b, v| {
-            let t = if (b.1 - a.1).abs() > 1e-12 { (v - a.1) / (b.1 - a.1) } else { 0.0 };
-            (a.0 + t * (b.0 - a.0), v)
-        }, ymin),
-        (|p, v| p.1 <= v, |a, b, v| {
-            let t = if (b.1 - a.1).abs() > 1e-12 { (v - a.1) / (b.1 - a.1) } else { 0.0 };
-            (a.0 + t * (b.0 - a.0), v)
-        }, ymax),
+        (
+            |p, v| p.0 >= v,
+            |a, b, v| {
+                let t = if (b.0 - a.0).abs() > 1e-12 {
+                    (v - a.0) / (b.0 - a.0)
+                } else {
+                    0.0
+                };
+                (v, a.1 + t * (b.1 - a.1))
+            },
+            xmin,
+        ),
+        (
+            |p, v| p.0 <= v,
+            |a, b, v| {
+                let t = if (b.0 - a.0).abs() > 1e-12 {
+                    (v - a.0) / (b.0 - a.0)
+                } else {
+                    0.0
+                };
+                (v, a.1 + t * (b.1 - a.1))
+            },
+            xmax,
+        ),
+        (
+            |p, v| p.1 >= v,
+            |a, b, v| {
+                let t = if (b.1 - a.1).abs() > 1e-12 {
+                    (v - a.1) / (b.1 - a.1)
+                } else {
+                    0.0
+                };
+                (a.0 + t * (b.0 - a.0), v)
+            },
+            ymin,
+        ),
+        (
+            |p, v| p.1 <= v,
+            |a, b, v| {
+                let t = if (b.1 - a.1).abs() > 1e-12 {
+                    (v - a.1) / (b.1 - a.1)
+                } else {
+                    0.0
+                };
+                (a.0 + t * (b.0 - a.0), v)
+            },
+            ymax,
+        ),
     ];
     let mut poly: Vec<Pt> = pts.to_vec();
     for (inside, intersect, v) in edges {
-        if poly.is_empty() { break; }
+        if poly.is_empty() {
+            break;
+        }
         let mut out: Vec<Pt> = Vec::with_capacity(poly.len() + 1);
         let mut prev = *poly.last().unwrap();
         let mut prev_in = inside(prev, v);
         for &cur in &poly {
             let cur_in = inside(cur, v);
             if cur_in {
-                if !prev_in { out.push(intersect(prev, cur, v)); }
+                if !prev_in {
+                    out.push(intersect(prev, cur, v));
+                }
                 out.push(cur);
             } else if prev_in {
                 out.push(intersect(prev, cur, v));
@@ -1058,7 +1225,9 @@ pub(crate) fn load_pdf_document(
     sha: &str,
 ) -> Result<CadDocument, String> {
     let doc = Document::load(path).map_err(|e| {
-        format!("PDF 解析失败：{e}（文件可能损坏或有打开密码；加密 PDF 请先解除密码，或转 DXF 后导入）")
+        format!(
+            "PDF 解析失败：{e}（文件可能损坏或有打开密码；加密 PDF 请先解除密码，或转 DXF 后导入）"
+        )
     })?;
     let pages = doc.get_pages();
     if pages.is_empty() {
@@ -1069,8 +1238,12 @@ pub(crate) fn load_pdf_document(
     let mut primitives: Vec<CadPrimitive> = Vec::new();
     let mut layers: BTreeMap<String, LayerStat> = BTreeMap::new();
     let mut diag = ImportDiagnostics::default();
-    let (mut min_x, mut min_y, mut max_x, mut max_y) =
-        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
     let mut y_offset_mm = 0.0f64;
     let mut image_total = 0usize;
     let mut text_items: Vec<CadTextItem> = Vec::new();
@@ -1106,7 +1279,10 @@ pub(crate) fn load_pdf_document(
             Some(f) => f,
             None => {
                 let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (
-                    f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY,
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
                 );
                 for p in &interp.painted {
                     for sub in &p.subpaths {
@@ -1123,11 +1299,19 @@ pub(crate) fn load_pdf_document(
                 } else {
                     (0.0, 0.0, 612.0, 792.0)
                 };
-                PageFrame { rect, rotate: 0, has_crop_box: false }
+                PageFrame {
+                    rect,
+                    rotate: 0,
+                    has_crop_box: false,
+                }
             }
         };
-        if frame.rotate != 0 { any_rotate = true; }
-        if frame.has_crop_box { any_crop_box = true; }
+        if frame.rotate != 0 {
+            any_rotate = true;
+        }
+        if frame.has_crop_box {
+            any_crop_box = true;
+        }
         let page_h_pt = frame.display_size_pt().1;
         let to_mm = |x_pt: f64, y_pt: f64| -> Pt {
             let (dx, dy) = frame.to_display_pt(x_pt, y_pt);
@@ -1136,11 +1320,16 @@ pub(crate) fn load_pdf_document(
 
         // 文字：同几何变换到旋转后页面坐标（mm），图层「PDF文字」
         for (text, (tx, ty)) in &interp.texts {
-            if text_items.len() >= MAX_CAD_TEXT_ITEMS { break; }
+            if text_items.len() >= MAX_CAD_TEXT_ITEMS {
+                break;
+            }
             let (x, y) = to_mm(*tx, *ty);
             if x.is_finite() && y.is_finite() {
                 text_items.push(CadTextItem {
-                    layer: "PDF文字".into(), text: text.clone(), x, y,
+                    layer: "PDF文字".into(),
+                    text: text.clone(),
+                    x,
+                    y,
                 });
             }
         }
@@ -1162,12 +1351,20 @@ pub(crate) fn load_pdf_document(
                 let is_closed_shape = sub.closed || painted.fill || first_last_closed;
                 let pieces: Vec<(Vec<Pt>, bool)> = if is_closed_shape {
                     let mut poly = sub.pts.clone();
-                    if first_last_closed { poly.pop(); }
+                    if first_last_closed {
+                        poly.pop();
+                    }
                     let clipped = clip_polygon(&poly, frame.rect);
-                    if clipped.len() >= 3 { vec![(clipped, true)] } else { Vec::new() }
+                    if clipped.len() >= 3 {
+                        vec![(clipped, true)]
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     clip_open_polyline(&sub.pts, frame.rect)
-                        .into_iter().map(|run| (run, false)).collect()
+                        .into_iter()
+                        .map(|run| (run, false))
+                        .collect()
                 };
                 for (piece, piece_closed) in pieces {
                     let mut pts: Vec<Pt> = Vec::with_capacity(piece.len());
@@ -1275,11 +1472,13 @@ pub(crate) fn load_pdf_document(
     }
 
     if !text_items.is_empty() {
-        let stat = layers.entry("PDF文字".to_string()).or_insert_with(|| LayerStat {
-            layer_name: "PDF文字".into(),
-            visible: true,
-            ..Default::default()
-        });
+        let stat = layers
+            .entry("PDF文字".to_string())
+            .or_insert_with(|| LayerStat {
+                layer_name: "PDF文字".into(),
+                visible: true,
+                ..Default::default()
+            });
         stat.entity_count += text_items.len();
         stat.text_count += text_items.len();
     }
@@ -1380,10 +1579,7 @@ mod tests {
         }
         let kids: Vec<String> = ids.iter().map(|(p, _, _)| format!("{p} 0 R")).collect();
         let mut objects: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        objects.insert(
-            1,
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        );
+        objects.insert(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
         objects.insert(
             2,
             format!(
@@ -1477,11 +1673,22 @@ mod tests {
         assert_eq!(doc.diagnostics.geometry_count, 6);
         assert_eq!(doc.diagnostics.closed_count, 2);
         // 图层按颜色+线宽分组
-        assert!(doc.layers.contains_key("PDF-红-0.50"), "{:?}", doc.layers.keys().collect::<Vec<_>>());
+        assert!(
+            doc.layers.contains_key("PDF-红-0.50"),
+            "{:?}",
+            doc.layers.keys().collect::<Vec<_>>()
+        );
         assert!(doc.layers.contains_key("PDF-蓝-1.00"));
         assert!(doc.layers.contains_key("PDF-黑-0.25"));
-        assert!(doc.layers.keys().any(|k| k.starts_with("PDF-灰")), "{:?}", doc.layers.keys().collect::<Vec<_>>());
-        assert!(doc.layers.keys().any(|k| k.starts_with("PDF-红")), "CMYK 红应归红色系");
+        assert!(
+            doc.layers.keys().any(|k| k.starts_with("PDF-灰")),
+            "{:?}",
+            doc.layers.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            doc.layers.keys().any(|k| k.starts_with("PDF-红")),
+            "CMYK 红应归红色系"
+        );
 
         // 红色矩形：72..216pt × 72..144pt -> x 25.4..76.2mm，
         // y 翻转后 (792-144)*25.4/72=228.6 .. (792-72)*25.4/72=254.0mm，面积 50.8*25.4
@@ -1489,19 +1696,26 @@ mod tests {
         assert_eq!(rect_layer.closed_regions.len(), 1);
         let region = &rect_layer.closed_regions[0];
         assert!((region.area_raw - 50.8 * 25.4).abs() < 1e-6, "{region:?}");
-        assert!((region.bounds.0 - 25.4).abs() < 1e-9 && (region.bounds.2 - 76.2).abs() < 1e-9, "{region:?}");
-        assert!((region.bounds.1 - 228.6).abs() < 1e-9 && (region.bounds.3 - 254.0).abs() < 1e-9, "{region:?}");
+        assert!(
+            (region.bounds.0 - 25.4).abs() < 1e-9 && (region.bounds.2 - 76.2).abs() < 1e-9,
+            "{region:?}"
+        );
+        assert!(
+            (region.bounds.1 - 228.6).abs() < 1e-9 && (region.bounds.3 - 254.0).abs() < 1e-9,
+            "{region:?}"
+        );
 
         // 贝塞尔填充曲线：折线近似点数 > 4 且闭合
         let curve = doc
             .primitives
             .iter()
             .find_map(|p| match p {
-                CadPrimitive::Polyline { layer, pts, closed: true, .. }
-                    if layer.starts_with("PDF-绿") =>
-                {
-                    Some(pts)
-                }
+                CadPrimitive::Polyline {
+                    layer,
+                    pts,
+                    closed: true,
+                    ..
+                } if layer.starts_with("PDF-绿") => Some(pts),
                 _ => None,
             })
             .expect("green curve polyline");
@@ -1518,7 +1732,10 @@ mod tests {
                 _ => None,
             })
             .expect("black line");
-        assert!((black.0 - 25.4).abs() < 1e-9 && (black.1 - 50.8).abs() < 1e-9, "{black:?}");
+        assert!(
+            (black.0 - 25.4).abs() < 1e-9 && (black.1 - 50.8).abs() < 1e-9,
+            "{black:?}"
+        );
     }
 
     #[test]
@@ -1541,7 +1758,10 @@ mod tests {
                 _ => panic!("expected line"),
             })
             .collect();
-        assert!((ys[1] - ys[0] - (279.4 + PAGE_GAP_MM)).abs() < 1e-9, "{ys:?}");
+        assert!(
+            (ys[1] - ys[0] - (279.4 + PAGE_GAP_MM)).abs() < 1e-9,
+            "{ys:?}"
+        );
     }
 
     #[test]
@@ -1588,12 +1808,21 @@ mod tests {
         assert!(doc.note.contains("Rotate"), "{}", doc.note);
         assert!(doc.note.contains("旋转已处理"), "{}", doc.note);
         let region = &doc.layers["PDF-红-0.50"].closed_regions[0];
-        let (w, h) = (region.bounds.2 - region.bounds.0, region.bounds.3 - region.bounds.1);
+        let (w, h) = (
+            region.bounds.2 - region.bounds.0,
+            region.bounds.3 - region.bounds.1,
+        );
         // 72pt=25.4mm 宽、144pt=50.8mm 高，面积不变
-        assert!((w - 25.4).abs() < 1e-9 && (h - 50.8).abs() < 1e-9, "{region:?}");
+        assert!(
+            (w - 25.4).abs() < 1e-9 && (h - 50.8).abs() < 1e-9,
+            "{region:?}"
+        );
         assert!((region.area_raw - 50.8 * 25.4).abs() < 1e-6, "{region:?}");
         // 位置：u=72..216,v=72..144 -> 显示 x=v=72..144pt=25.4..50.8mm，y=u=25.4..76.2mm
-        assert!((region.bounds.0 - 25.4).abs() < 1e-9 && (region.bounds.1 - 25.4).abs() < 1e-9, "{region:?}");
+        assert!(
+            (region.bounds.0 - 25.4).abs() < 1e-9 && (region.bounds.1 - 25.4).abs() < 1e-9,
+            "{region:?}"
+        );
     }
 
     #[test]
@@ -1608,8 +1837,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let region = &doc.layers["PDF-红-0.50"].closed_regions[0];
         // 显示 x = 612-(72..216)=396..540pt=139.7..190.5mm，y=v=72..144pt=25.4..50.8mm
-        assert!((region.bounds.0 - 139.7).abs() < 1e-9 && (region.bounds.2 - 190.5).abs() < 1e-9, "{region:?}");
-        assert!((region.bounds.1 - 25.4).abs() < 1e-9 && (region.bounds.3 - 50.8).abs() < 1e-9, "{region:?}");
+        assert!(
+            (region.bounds.0 - 139.7).abs() < 1e-9 && (region.bounds.2 - 190.5).abs() < 1e-9,
+            "{region:?}"
+        );
+        assert!(
+            (region.bounds.1 - 25.4).abs() < 1e-9 && (region.bounds.3 - 50.8).abs() < 1e-9,
+            "{region:?}"
+        );
     }
 
     #[test]
@@ -1631,13 +1866,23 @@ mod tests {
         assert!(doc.note.contains("裁剪已处理"), "{}", doc.note);
         // 只剩裁后横线 + 裁后矩形
         assert_eq!(doc.primitives.len(), 2, "{:?}", doc.primitives);
-        let line = doc.primitives.iter().find_map(|p| match p {
-            CadPrimitive::Line { x1, y1, x2, y2, .. } => Some((*x1, *y1, *x2, *y2)),
-            _ => None,
-        }).expect("clipped line");
+        let line = doc
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                CadPrimitive::Line { x1, y1, x2, y2, .. } => Some((*x1, *y1, *x2, *y2)),
+                _ => None,
+            })
+            .expect("clipped line");
         // x: 72..288pt 相对框左 0..216pt = 0..76.2mm；y: 框高216-(180-72)=108pt=38.1mm
-        assert!(line.0.abs() < 1e-9 && (line.2 - 76.2).abs() < 1e-9, "{line:?}");
-        assert!((line.1 - 38.1).abs() < 1e-9 && (line.3 - 38.1).abs() < 1e-9, "{line:?}");
+        assert!(
+            line.0.abs() < 1e-9 && (line.2 - 76.2).abs() < 1e-9,
+            "{line:?}"
+        );
+        assert!(
+            (line.1 - 38.1).abs() < 1e-9 && (line.3 - 38.1).abs() < 1e-9,
+            "{line:?}"
+        );
         let region = &doc.layers["PDF-红-0.50"].closed_regions[0];
         assert!((region.area_raw - 25.4 * 25.4).abs() < 1e-6, "{region:?}");
         assert!((region.bounds.2 - 76.2).abs() < 1e-9, "{region:?}");
@@ -1659,11 +1904,23 @@ mod tests {
         let doc = load_cad_file(&path).expect("load pdf with text");
         let _ = std::fs::remove_file(&path);
         let texts: Vec<&str> = doc.text_items.iter().map(|t| t.text.as_str()).collect();
-        assert_eq!(texts, ["KL1(2) 300x600", "G4 12", "N2", "4C25", "2Φ25", "café"], "{texts:?}");
+        assert_eq!(
+            texts,
+            ["KL1(2) 300x600", "G4 12", "N2", "4C25", "2Φ25", "café"],
+            "{texts:?}"
+        );
         assert!(doc.text_items.iter().all(|t| t.layer == "PDF文字"));
         // 首条位置：72,720pt -> x=25.4mm，y=(792-720)pt=25.4mm
-        assert!((doc.text_items[0].x - 25.4).abs() < 1e-9, "{:?}", doc.text_items[0]);
-        assert!((doc.text_items[0].y - 25.4).abs() < 1e-9, "{:?}", doc.text_items[0]);
+        assert!(
+            (doc.text_items[0].x - 25.4).abs() < 1e-9,
+            "{:?}",
+            doc.text_items[0]
+        );
+        assert!(
+            (doc.text_items[0].y - 25.4).abs() < 1e-9,
+            "{:?}",
+            doc.text_items[0]
+        );
         assert!(doc.layers.contains_key("PDF文字"));
         assert_eq!(doc.layers["PDF文字"].text_count, 6);
         assert!(doc.note.contains("提取文字 6 条"), "{}", doc.note);
@@ -1676,7 +1933,10 @@ mod tests {
     fn pdf_string_decode_variants() {
         assert_eq!(decode_pdf_string(b"KL1"), "KL1");
         // UTF-16BE 无 BOM（零字节分布判定）
-        assert_eq!(decode_pdf_string(&[0, b'2', 0x03, 0xA6, 0, b'2', 0, b'5']), "2Φ25");
+        assert_eq!(
+            decode_pdf_string(&[0, b'2', 0x03, 0xA6, 0, b'2', 0, b'5']),
+            "2Φ25"
+        );
         // UTF-8
         assert_eq!(decode_pdf_string("Φ8@100".as_bytes()), "Φ8@100");
         // Latin1
@@ -1693,12 +1953,21 @@ mod tests {
         assert!(clip_segment((-50.0, 150.0), (150.0, 150.0), rect).is_none());
         // 折线进出框断成两段
         let runs = clip_open_polyline(
-            &[(-10.0, 50.0), (50.0, 50.0), (50.0, 150.0), (80.0, 150.0), (80.0, 50.0)],
+            &[
+                (-10.0, 50.0),
+                (50.0, 50.0),
+                (50.0, 150.0),
+                (80.0, 150.0),
+                (80.0, 50.0),
+            ],
             rect,
         );
         assert_eq!(runs.len(), 2, "{runs:?}");
         // 多边形半出框裁成半个
-        let poly = clip_polygon(&[(50.0, 0.0), (150.0, 0.0), (150.0, 100.0), (50.0, 100.0)], rect);
+        let poly = clip_polygon(
+            &[(50.0, 0.0), (150.0, 0.0), (150.0, 100.0), (50.0, 100.0)],
+            rect,
+        );
         assert_eq!(poly.len(), 4, "{poly:?}");
         assert!(poly.iter().all(|p| p.0 <= 100.0 && p.0 >= 50.0));
     }

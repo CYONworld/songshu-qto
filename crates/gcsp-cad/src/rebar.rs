@@ -62,16 +62,34 @@ fn normalize(text: &str) -> Vec<char> {
         // DXF %%C/%%c 直径符号、%%D 度、%%P ±、%%% %
         if c == '%' && i + 2 < src.len() && src[i + 1] == '%' {
             match src[i + 2] {
-                'C' | 'c' => { out.push('Φ'); i += 3; continue; }
-                'D' | 'd' => { out.push('°'); i += 3; continue; }
-                'P' | 'p' => { out.push('±'); i += 3; continue; }
-                '%' => { out.push('%'); i += 3; continue; }
+                'C' | 'c' => {
+                    out.push('Φ');
+                    i += 3;
+                    continue;
+                }
+                'D' | 'd' => {
+                    out.push('°');
+                    i += 3;
+                    continue;
+                }
+                'P' | 'p' => {
+                    out.push('±');
+                    i += 3;
+                    continue;
+                }
+                '%' => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
                 _ => {}
             }
         }
         // DXF \U+XXXX Unicode 转义
-        if c == '\\' && i + 6 < src.len()
-            && (src[i + 1] == 'U' || src[i + 1] == 'u') && src[i + 2] == '+'
+        if c == '\\'
+            && i + 6 < src.len()
+            && (src[i + 1] == 'U' || src[i + 1] == 'u')
+            && src[i + 2] == '+'
             && src[i + 3..i + 7].iter().all(|h| h.is_ascii_hexdigit())
         {
             let hex: String = src[i + 3..i + 7].iter().collect();
@@ -104,7 +122,8 @@ fn normalize(text: &str) -> Vec<char> {
     // 数字间的 x/X/* 视为截面乘号（300x600 / 300*600）
     for j in 1..out.len().saturating_sub(1) {
         if (out[j] == 'X' || out[j] == '*')
-            && out[j - 1].is_ascii_digit() && out[j + 1].is_ascii_digit()
+            && out[j - 1].is_ascii_digit()
+            && out[j + 1].is_ascii_digit()
         {
             out[j] = '×';
         }
@@ -114,15 +133,24 @@ fn normalize(text: &str) -> Vec<char> {
     let mut j = 0usize;
     while j < out.len() {
         let rest: String = out[j..].iter().take(4).collect();
-        let grade_len = if rest.starts_with("HRBF") { 4 }
-            else if rest.starts_with("HRB") || rest.starts_with("HPB") || rest.starts_with("CRB") { 3 }
-            else { 0 };
+        let grade_len = if rest.starts_with("HRBF") {
+            4
+        } else if rest.starts_with("HRB") || rest.starts_with("HPB") || rest.starts_with("CRB") {
+            3
+        } else {
+            0
+        };
         if grade_len > 0 {
             let mut k = j + grade_len;
             let mut digits = 0usize;
-            while k < out.len() && out[k].is_ascii_digit() { k += 1; digits += 1; }
+            while k < out.len() && out[k].is_ascii_digit() {
+                k += 1;
+                digits += 1;
+            }
             if digits >= 3 {
-                for slot in out.iter_mut().take(k).skip(j) { *slot = ' '; }
+                for slot in out.iter_mut().take(k).skip(j) {
+                    *slot = ' ';
+                }
                 j = k;
                 continue;
             }
@@ -145,11 +173,17 @@ fn skip_spaces(cs: &[char], mut i: usize) -> usize {
 fn parse_number(cs: &[char], i: usize) -> Option<(f64, usize)> {
     let start = i;
     let mut j = i;
-    while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
-    if j == start { return None; }
+    while j < cs.len() && cs[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
     if j < cs.len() && cs[j] == '.' && j + 1 < cs.len() && cs[j + 1].is_ascii_digit() {
         j += 1;
-        while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
+        while j < cs.len() && cs[j].is_ascii_digit() {
+            j += 1;
+        }
     }
     let s: String = cs[start..j].iter().collect();
     s.parse::<f64>().ok().map(|v| (v, j))
@@ -183,9 +217,16 @@ struct Hit {
 impl Hit {
     fn blank(kind: RebarKind, end: usize) -> Self {
         Self {
-            end, kind, count: None, diameter_mm: None, spacing_mm: None,
-            member: None, section_mm: None, spans: None,
-            confidence: 0.5, note: String::new(),
+            end,
+            kind,
+            count: None,
+            diameter_mm: None,
+            spacing_mm: None,
+            member: None,
+            section_mm: None,
+            spans: None,
+            confidence: 0.5,
+            note: String::new(),
         }
     }
 }
@@ -194,22 +235,28 @@ impl Hit {
 /// 单字母代码（L/Z）必须带跨数或截面才认，避免普通编号误报；
 /// 多字母代码（KL/KZ…）带编号即可认（截面缺失时置信度低）。
 fn try_member(cs: &[char], i: usize) -> Option<Hit> {
-    if prev_is_alnum(cs, i) || !cs[i].is_ascii_alphabetic() { return None; }
+    if prev_is_alnum(cs, i) || !cs[i].is_ascii_alphabetic() {
+        return None;
+    }
     const CODES: &[&str] = &[
-        "WKL", "KZL", "GBZ", "GAZ", "YYZ", "YBZ", "FBZ",
-        "KL", "LL", "XL", "GL", "KZ", "GZ", "LZ", "XZ", "QZ", "AZ", "BZ",
-        "L", "Z",
+        "WKL", "KZL", "GBZ", "GAZ", "YYZ", "YBZ", "FBZ", "KL", "LL", "XL", "GL", "KZ", "GZ", "LZ",
+        "XZ", "QZ", "AZ", "BZ", "L", "Z",
     ];
     let rest: String = cs[i..].iter().take(3).collect();
     let code = CODES.iter().find(|c| rest.starts_with(**c))?;
     let mut j = i + code.len();
     // 编号数字
     let num_start = j;
-    while j < cs.len() && cs[j].is_ascii_digit() { j += 1; }
-    if j == num_start || j - num_start > 3 { return None; }
+    while j < cs.len() && cs[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == num_start || j - num_start > 3 {
+        return None;
+    }
     // 可选字母后缀（KL1A）：单字母且其后不是字母
     let mut member: String = cs[i..j].iter().collect();
-    if j < cs.len() && cs[j].is_ascii_alphabetic()
+    if j < cs.len()
+        && cs[j].is_ascii_alphabetic()
         && (j + 1 >= cs.len() || !cs[j + 1].is_ascii_alphabetic())
     {
         member.push(cs[j]);
@@ -223,7 +270,9 @@ fn try_member(cs: &[char], i: usize) -> Option<Hit> {
     if k < cs.len() && cs[k] == '(' {
         if let Some((v, e)) = parse_number(cs, k + 1) {
             let mut e2 = e;
-            if e2 < cs.len() && (cs[e2] == 'A' || cs[e2] == 'B' || cs[e2] == '跨') { e2 += 1; }
+            if e2 < cs.len() && (cs[e2] == 'A' || cs[e2] == 'B' || cs[e2] == '跨') {
+                e2 += 1;
+            }
             if e2 < cs.len() && cs[e2] == ')' && v.fract() == 0.0 && (1.0..=30.0).contains(&v) {
                 spans = Some(v as u32);
                 j = e2 + 1;
@@ -274,13 +323,13 @@ fn is_grade_letter(c: char) -> bool {
 
 /// 纵筋/箍筋：[G|N]根数Φ直径[@间距[/间距][(肢数)]]，或仅 Φ直径。
 fn try_rebar(cs: &[char], i: usize) -> Option<Hit> {
-    if prev_is_alnum(cs, i) { return None; }
+    if prev_is_alnum(cs, i) {
+        return None;
+    }
     let mut j = i;
     // 构造筋 G / 抗扭筋 N 前缀（G4Φ12、N2Φ14）
     let mut prefix: Option<char> = None;
-    if (cs[j] == 'G' || cs[j] == 'N')
-        && j + 1 < cs.len() && cs[j + 1].is_ascii_digit()
-    {
+    if (cs[j] == 'G' || cs[j] == 'N') && j + 1 < cs.len() && cs[j + 1].is_ascii_digit() {
         prefix = Some(cs[j]);
         j += 1;
     }
@@ -288,11 +337,15 @@ fn try_rebar(cs: &[char], i: usize) -> Option<Hit> {
     let mut count: Option<u32> = None;
     if j < cs.len() && cs[j].is_ascii_digit() {
         let (v, e) = parse_number(cs, j)?;
-        if v.fract() != 0.0 || !(1.0..=200.0).contains(&v) { return None; }
+        if v.fract() != 0.0 || !(1.0..=200.0).contains(&v) {
+            return None;
+        }
         count = Some(v as u32);
         j = skip_spaces(cs, e);
     }
-    if j >= cs.len() { return None; }
+    if j >= cs.len() {
+        return None;
+    }
     // 符号
     let sym = cs[j];
     let grade_letter = if sym == 'Φ' {
@@ -305,7 +358,9 @@ fn try_rebar(cs: &[char], i: usize) -> Option<Hit> {
     j = skip_spaces(cs, j + 1);
     // 直径
     let (diam, e) = parse_number(cs, j)?;
-    if !diameter_plausible(diam) { return None; }
+    if !diameter_plausible(diam) {
+        return None;
+    }
     j = e;
 
     // 箍筋间距 @100/200(2)
@@ -331,8 +386,10 @@ fn try_rebar(cs: &[char], i: usize) -> Option<Hit> {
                 let k5 = skip_spaces(cs, end);
                 if k5 < cs.len() && cs[k5] == '(' {
                     if let Some((v, e3)) = parse_number(cs, k5 + 1) {
-                        if e3 < cs.len() && cs[e3] == ')'
-                            && v.fract() == 0.0 && (1.0..=12.0).contains(&v)
+                        if e3 < cs.len()
+                            && cs[e3] == ')'
+                            && v.fract() == 0.0
+                            && (1.0..=12.0).contains(&v)
                         {
                             legs = Some(v as u32);
                             end = e3 + 1;
@@ -344,11 +401,13 @@ fn try_rebar(cs: &[char], i: usize) -> Option<Hit> {
                 hit.diameter_mm = Some(diam);
                 hit.spacing_mm = Some((s1, s2));
                 hit.confidence = if legs.is_some() { 0.95 } else { 0.9 };
-                if grade_letter { hit.confidence -= 0.05; }
+                if grade_letter {
+                    hit.confidence -= 0.05;
+                }
                 hit.note = match legs {
-                    Some(n) => format!(
-                        "箍筋（{n}肢）；单根长度/根数需结合构件截面与加密区范围人工确认"
-                    ),
+                    Some(n) => {
+                        format!("箍筋（{n}肢）；单根长度/根数需结合构件截面与加密区范围人工确认")
+                    }
                     None => "箍筋/分布筋；单根长度/根数需结合构件尺寸与加密区范围人工确认".into(),
                 };
                 return Some(hit);
@@ -358,7 +417,9 @@ fn try_rebar(cs: &[char], i: usize) -> Option<Hit> {
     }
 
     // 纵筋
-    if prefix.is_some() && count.is_none() { return None; }
+    if prefix.is_some() && count.is_none() {
+        return None;
+    }
     let mut hit = Hit::blank(RebarKind::Longitudinal, j);
     hit.count = count;
     hit.diameter_mm = Some(diam);
@@ -412,7 +473,9 @@ pub fn parse_rebar_annotations(texts: &[CadTextItem]) -> Vec<RebarAnnotation> {
             }
         }
         if found == 0
-            && ["钢筋", "配筋", "箍筋", "纵筋"].iter().any(|k| item.text.contains(k))
+            && ["钢筋", "配筋", "箍筋", "纵筋"]
+                .iter()
+                .any(|k| item.text.contains(k))
         {
             out.push(RebarAnnotation {
                 raw: item.text.trim().to_string(),
@@ -439,9 +502,14 @@ mod tests {
     use super::*;
 
     fn texts(v: &[&str]) -> Vec<CadTextItem> {
-        v.iter().map(|t| CadTextItem {
-            layer: "REBAR".into(), text: t.to_string(), x: 100.0, y: 200.0,
-        }).collect()
+        v.iter()
+            .map(|t| CadTextItem {
+                layer: "REBAR".into(),
+                text: t.to_string(),
+                x: 100.0,
+                y: 200.0,
+            })
+            .collect()
     }
     fn one(t: &str) -> RebarAnnotation {
         let anns = parse_rebar_annotations(&texts(&[t]));
@@ -548,9 +616,7 @@ mod tests {
     #[test]
     fn concentrated_annotation_multiple_hits() {
         // 集中标注：构件+箍筋+上部筋;下部筋 一条文字多条标注
-        let anns = parse_rebar_annotations(&texts(&[
-            "KL1(2) 300×600\nΦ8@100/200(2)\n2Φ25;4Φ22",
-        ]));
+        let anns = parse_rebar_annotations(&texts(&["KL1(2) 300×600\nΦ8@100/200(2)\n2Φ25;4Φ22"]));
         assert_eq!(anns.len(), 4, "{anns:?}");
         assert_eq!(anns[0].kind, RebarKind::MemberSection);
         assert_eq!(anns[1].kind, RebarKind::Stirrup);
@@ -564,8 +630,16 @@ mod tests {
     #[test]
     fn ordinary_text_no_annotation() {
         for t in [
-            "客厅", "卧室 3600×4200", "C25混凝土", "标高 3.600", "M1021",
-            "Φ100钢管", "1:100", "第2层平面图", "A4图纸", "DN100给水管",
+            "客厅",
+            "卧室 3600×4200",
+            "C25混凝土",
+            "标高 3.600",
+            "M1021",
+            "Φ100钢管",
+            "1:100",
+            "第2层平面图",
+            "A4图纸",
+            "DN100给水管",
             "300×600", // 无构件编号的尺寸不认截面
         ] {
             let anns = parse_rebar_annotations(&texts(&[t]));
@@ -592,7 +666,11 @@ mod tests {
     #[test]
     fn demo_texts_parse() {
         let anns = parse_rebar_annotations(&texts(&[
-            "KL1(2) 300×600", "2Φ25", "Φ8@100/200(2)", "KZ1 600x600", "G4Φ12",
+            "KL1(2) 300×600",
+            "2Φ25",
+            "Φ8@100/200(2)",
+            "KZ1 600x600",
+            "G4Φ12",
         ]));
         assert_eq!(anns.len(), 5, "{anns:?}");
         assert!(anns.iter().all(|a| (0.0..=1.0).contains(&a.confidence)));
