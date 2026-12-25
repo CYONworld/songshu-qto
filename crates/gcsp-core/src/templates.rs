@@ -280,6 +280,18 @@ impl CustomTemplate {
                 }
             }
         }
+        // 结算口径：墙/柱/梁模板单位须 m³、门窗须樘、抹灰/地面/墙面须 m²
+        if !self.unit.trim().is_empty() {
+            if let Some(expected) = crate::settlement_unit_for("", &self.name) {
+                if crate::normalize_unit(&self.unit) != expected {
+                    return Err(format!(
+                        "自定义模板「{}」单位应为 {expected}（墙/柱/梁按 m³、门窗按樘、抹灰/模板/地面/墙面按 m²），当前为 {}",
+                        self.name.trim(),
+                        self.unit.trim()
+                    ));
+                }
+            }
+        }
         let probe = self.render_formula(&vec!["1".to_string(); self.params.len()]);
         match crate::formula::parse_formula(&probe) {
             Ok(Some(_)) => Ok(()),
@@ -381,29 +393,48 @@ pub fn build_custom_project(
         }
         if selected[1] {
             rows.push(CalcRow::group(1, Specialty::Civil, "主体结构"));
-            rows.push(CalcRow::item(
-                2,
-                Specialty::Civil,
-                "",
-                "框架柱/梁/板混凝土",
-                "0",
-                "1",
-                "m³",
-                "C30",
-            ));
+            rows.push(
+                CalcRow::item(
+                    2,
+                    Specialty::Civil,
+                    "",
+                    "框架柱/梁/板混凝土",
+                    "0",
+                    "1",
+                    "m³",
+                    "C30；柱/梁按体积 m³ 结算",
+                )
+                .with_item_feature("C30混凝土，柱/梁/板按体积 m³ 结算"),
+            );
+            rows.push(
+                CalcRow::item(
+                    2,
+                    Specialty::Civil,
+                    "",
+                    "柱/梁/板模板（接触面积）",
+                    "0",
+                    "1",
+                    "m²",
+                    "模板按接触面积 m² 结算，非构件体积",
+                )
+                .with_item_feature("模板按接触面积 m² 结算"),
+            );
         }
         if selected[2] {
             rows.push(CalcRow::group(1, Specialty::Civil, "砌体与屋面"));
-            rows.push(CalcRow::item(
-                2,
-                Specialty::Civil,
-                "",
-                "外墙/内墙砌筑",
-                "0",
-                "1",
-                "m³",
-                "扣门窗",
-            ));
+            rows.push(
+                CalcRow::item(
+                    2,
+                    Specialty::Civil,
+                    "",
+                    "外墙/内墙砌筑",
+                    "0",
+                    "1",
+                    "m³",
+                    "扣门窗洞口面积；墙按体积 m³ 结算，门窗按规格以樘计量",
+                )
+                .with_item_feature("墙按体积 m³ 结算，扣门窗洞口面积"),
+            );
         }
     }
     if any_mep {
@@ -462,16 +493,19 @@ pub fn build_custom_project(
         rows.push(CalcRow::group(0, Specialty::Decoration, "装饰装修工程"));
         if selected[6] {
             rows.push(CalcRow::group(1, Specialty::Decoration, "地面与踢脚"));
-            rows.push(CalcRow::item(
-                2,
-                Specialty::Decoration,
-                "S地",
-                "地面铺贴面积",
-                "0",
-                "1",
-                "m²",
-                "",
-            ));
+            rows.push(
+                CalcRow::item(
+                    2,
+                    Specialty::Decoration,
+                    "S地",
+                    "地面铺贴面积",
+                    "0",
+                    "1",
+                    "m²",
+                    "地面按面积 m² 结算",
+                )
+                .with_item_feature("地面按面积 m² 结算"),
+            );
             rows.push(CalcRow::item(
                 2,
                 Specialty::Decoration,
@@ -485,16 +519,19 @@ pub fn build_custom_project(
         }
         if selected[7] {
             rows.push(CalcRow::group(1, Specialty::Decoration, "墙面与天棚"));
-            rows.push(CalcRow::item(
-                2,
-                Specialty::Decoration,
-                "",
-                "墙面抹灰/乳胶漆",
-                "0",
-                "1",
-                "m²",
-                "扣门窗",
-            ));
+            rows.push(
+                CalcRow::item(
+                    2,
+                    Specialty::Decoration,
+                    "",
+                    "墙面抹灰/乳胶漆（墙面面积）",
+                    "0",
+                    "1",
+                    "m²",
+                    "扣门窗洞口面积；墙面抹灰按面积 m² 结算，非墙体体积",
+                )
+                .with_item_feature("墙面抹灰/涂料按面积 m² 结算，扣门窗洞口"),
+            );
             rows.push(CalcRow::item(
                 2,
                 Specialty::Decoration,
@@ -551,7 +588,7 @@ pub fn build_custom_project(
         rows,
         drawings: Vec::new(),
         measurements: Vec::new(),
-        mappings: Vec::new(),
+        mappings: crate::default_mappings(),
         custom_templates: Vec::new(),
         parameters: crate::default_parameters(),
         diff_records: Vec::new(),
@@ -698,7 +735,7 @@ impl WizardKind {
         match self {
             WizardKind::PitEarthwork => "矩形基坑、四面同坡放坡的挖土方",
             WizardKind::PadFoundation => "下阶长方体 + 上阶四棱台的独立基础",
-            WizardKind::BrickWall => "直墙段砌体，按面积扣门窗洞口",
+            WizardKind::BrickWall => "直墙段砌体体积（m³），按洞口面积扣门窗",
             WizardKind::ConcreteSlab => "矩形现浇板/垫层",
             WizardKind::PipeInsulation => "直管段橡塑/岩棉绝热保温",
             WizardKind::RectDuctArea => "矩形截面风管展开面积",
@@ -722,7 +759,11 @@ impl WizardKind {
                 &["四面放坡系数相同", "工作面四边相同", "不含地下水处理与支护"]
             }
             WizardKind::PadFoundation => &["顶面为正方形（顶面宽=长）", "不含垫层与钢筋"],
-            WizardKind::BrickWall => &["门窗按洞口面积全扣", "不含过梁、构造柱体积增减"],
+            WizardKind::BrickWall => &[
+                "门窗洞口面积全扣（面积只作扣减）",
+                "门窗本身按规格以樘计量，不在本行计面积",
+                "不含过梁、构造柱体积增减",
+            ],
             WizardKind::ConcreteSlab => &["按净长×净宽×厚，不扣柱头/洞口（除非改公式）"],
             WizardKind::PipeInsulation => &["绝热系数 1.033 按规范取定", "不含阀门法兰保温增量"],
             WizardKind::RectDuctArea => &["按外周长×长度，不含弯头三通增量（除非改附加系数）"],
@@ -931,16 +972,19 @@ impl WizardKind {
             }
             WizardKind::BrickWall => {
                 let (l, h, d, door, win) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(
-                    level,
-                    Specialty::Civil,
-                    "",
-                    "砌体墙工程量",
-                    format!("({l}*{h}[毛墙] - {door}[扣门] - {win}[扣窗]) * {d}[墙厚]"),
-                    "1",
-                    "m³",
-                    "扣门窗洞口",
-                )]
+                vec![
+                    CalcRow::item(
+                        level,
+                        Specialty::Civil,
+                        "",
+                        "砌体墙工程量",
+                        format!("({l}*{h}[毛墙] - {door}[扣门洞口] - {win}[扣窗洞口]) * {d}[墙厚]"),
+                        "1",
+                        "m³",
+                        "墙按体积 m³ 结算，门窗洞口面积只作扣减；门窗按规格以樘计量",
+                    )
+                    .with_item_feature("墙按体积 m³ 结算，扣门窗洞口面积"),
+                ]
             }
             WizardKind::ConcreteSlab => {
                 let (l, w, h, cnt, loss) = (g(0), g(1), g(2), g(3), g(4));
@@ -1005,28 +1049,31 @@ impl WizardKind {
                         format!("{l}*{w}[长x宽]"),
                         "1",
                         "m²",
-                        "装修三件套",
-                    ),
+                        "装修三件套；地面按面积 m² 结算",
+                    )
+                    .with_item_feature("地面按面积 m² 结算"),
                     CalcRow::item(
                         level,
                         Specialty::Decoration,
                         "",
-                        "房间踢脚线",
-                        format!("(({l}+{w})*2[周长]-0.9[门]) * 0.15[150高]"),
+                        "房间踢脚线面积",
+                        format!("(({l}+{w})*2[周长]-0.9[门洞宽]) * 0.15[150高]"),
                         "1",
                         "m²",
-                        "装修三件套",
-                    ),
+                        "装修三件套；踢脚线按面积 m² 结算",
+                    )
+                    .with_item_feature("踢脚线按面积 m² 结算"),
                     CalcRow::item(
                         level,
                         Specialty::Decoration,
                         "",
-                        "房间墙面涂料",
-                        format!("({l}+{w})*2*{h}[周长x高] - {door}[门] - {win}[窗]"),
+                        "房间墙面涂料（墙面面积）",
+                        format!("({l}+{w})*2*{h}[周长x高] - {door}[扣门洞口] - {win}[扣窗洞口]"),
                         "1",
                         "m²",
-                        "装修三件套",
-                    ),
+                        "装修三件套；墙面涂料按面积 m² 结算，非墙体体积",
+                    )
+                    .with_item_feature("墙面涂料按面积 m² 结算，扣门窗洞口"),
                 ]
             }
             WizardKind::CeilingArea => {
@@ -1427,5 +1474,60 @@ mod tests {
         let mut tpl = slab();
         tpl.params[0] = TemplateParam::default();
         assert!(tpl.validate().is_err(), "参数名与 label 不能全空");
+    }
+
+    #[test]
+    fn settlement_units_wall_column_beam_m3_area_items_m2() {
+        // 新建工程模板：墙/柱/梁 m³，模板/地面/墙面抹灰 m² 且特征区分
+        let doc = build_custom_project("测试".into(), [true; 9], 4, 3);
+        let find = |name: &str| doc.rows.iter().find(|r| r.name.contains(name)).unwrap();
+        assert_eq!(find("框架柱/梁/板混凝土").unit, "m³");
+        assert!(find("框架柱/梁/板混凝土").item_feature.contains("m³"));
+        assert_eq!(find("模板（接触面积）").unit, "m²");
+        assert!(find("模板（接触面积）").item_feature.contains("接触面积"));
+        assert_eq!(find("外墙/内墙砌筑").unit, "m³");
+        assert_eq!(find("地面铺贴").unit, "m²");
+        assert_eq!(find("墙面抹灰").unit, "m²");
+        assert!(find("墙面抹灰").name.contains("墙面面积"));
+        assert!(!doc.mappings.is_empty(), "新建工程带默认映射");
+
+        // 向导：砌体墙 m³（洞口面积只作扣减），房间三件 m²
+        let wall = WizardKind::BrickWall.build_rows(
+            1,
+            &[
+                "42".into(),
+                "3".into(),
+                "0.24".into(),
+                "3.15".into(),
+                "10.8".into(),
+            ],
+        );
+        assert_eq!(wall[0].unit, "m³");
+        assert!(wall[0].item_feature.contains("m³"));
+        assert!(wall[0].note.contains("以樘计量"));
+        let room = WizardKind::RoomDecoration3.build_rows(
+            1,
+            &[
+                "5.4".into(),
+                "4.2".into(),
+                "2.8".into(),
+                "1.89".into(),
+                "4.32".into(),
+            ],
+        );
+        assert!(
+            room.iter()
+                .all(|r| r.unit == "m²" && !r.item_feature.is_empty())
+        );
+
+        // 自定义模板单位口径：砌体墙填 m²、门窗填 m² 拒绝
+        let mut tpl = slab();
+        tpl.name = "砌体墙".into();
+        tpl.unit = "m²".into();
+        assert!(tpl.validate().unwrap_err().contains("m³"));
+        tpl.name = "门窗".into();
+        assert!(tpl.validate().unwrap_err().contains("樘"));
+        tpl.unit = "樘".into();
+        tpl.validate().unwrap();
     }
 }

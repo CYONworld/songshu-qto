@@ -149,6 +149,13 @@ pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResul
         peri,
     );
 
+    // 名称/特征区分面积口径：地面/踢脚/墙面均 m²，墙面非墙体体积（墙按 m³）
+    floor_row.item_feature = "地面按面积 m² 结算".into();
+    skirting_row.item_feature = "踢脚线按面积 m² 结算".into();
+    wall_row.item_feature = "墙面抹灰/涂料按面积 m² 结算，扣门窗洞口；非墙体体积".into();
+    wall_row
+        .note
+        .push_str("；墙面按面积 m² 结算，墙体本身按体积 m³、门窗按规格以樘计量");
     for row in [&mut floor_row, &mut skirting_row, &mut wall_row] {
         row.floor = input.floor.trim().to_string();
     }
@@ -271,6 +278,8 @@ mod tests {
         assert_eq!(res.rows[ROOM_ROW_SKIRTING].name, "客厅踢脚线");
         assert_eq!(res.rows[ROOM_ROW_WALL].name, "客厅墙面");
         assert!(res.rows.iter().all(|r| r.floor == "一层" && r.unit == "m²"));
+        assert!(res.rows.iter().all(|r| r.item_feature.contains("m²")));
+        assert!(res.rows[ROOM_ROW_WALL].item_feature.contains("非墙体体积"));
         assert!(res.rows.iter().all(is_room_linked_row));
         assert!(
             res.rows[ROOM_ROW_FLOOR]

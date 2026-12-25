@@ -224,6 +224,18 @@ pub fn default_parameters() -> Vec<ProjectParameter> {
         ProjectParameter::new("保温厚", 0.03, "m")
             .with_group("安装")
             .with_note("保温层厚度"),
+        ProjectParameter::new("门高", 2.1, "m")
+            .with_group("建筑")
+            .with_note("门占位高度，平面识别无高度时推导门规格（宽×门高），请按门窗表改"),
+        ProjectParameter::new("窗高", 1.5, "m")
+            .with_group("建筑")
+            .with_note("窗占位高度，平面识别无高度时推导窗规格（宽×窗高），请按门窗表改"),
+        ProjectParameter::new("梁宽", 0.25, "m")
+            .with_group("结构")
+            .with_note("梁截面宽占位，梁混凝土体积公式引用，请按梁截面改"),
+        ProjectParameter::new("梁高", 0.6, "m")
+            .with_group("结构")
+            .with_note("梁截面高占位，梁混凝土体积公式引用，请按梁截面改"),
         ProjectParameter::new("踢脚高", 0.1, "m")
             .with_group("装修")
             .with_note("踢脚线高度，房间联动公式引用"),

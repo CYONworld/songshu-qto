@@ -1,7 +1,10 @@
 pub mod check;
 pub mod diff;
+pub mod door_window;
+pub mod feedback;
 pub mod formula;
 pub mod openings;
+pub mod package;
 pub mod params;
 pub mod rooms;
 pub mod summary;
@@ -13,10 +16,25 @@ pub use diff::{
     DrawingDiffSummary, MAX_DIFF_RECORDS, MeasurementDiff, apply_measurement_diff,
     apply_measurement_diff_at, diff_measurements, diff_report_markdown, diff_report_summary,
 };
+pub use door_window::{
+    DoorWindowInput, DoorWindowKind, DoorWindowOptions, DoorWindowSpec, DoorWindowSpecGroup,
+    build_door_window_rows, group_door_window_specs,
+    input_from_measurement as door_window_input_from_measurement,
+};
+pub use feedback::{
+    CandidateFeedback, CandidateKind, DEFAULT_CHECK_THRESHOLD, FeedbackStats, FeedbackStore,
+    MAX_CHECK_THRESHOLD, MAX_FEEDBACK_RECORDS, MAX_THRESHOLD_SHIFT, MIN_CHECK_THRESHOLD,
+    MIN_FEEDBACK_SAMPLES, adjust_threshold, should_default_check,
+};
 pub use openings::{
     OpeningIssue, OpeningIssueKind, OpeningRect, WallDeductionOptions, WallFormulaResult,
     WallSegment, build_wall_deduction_formula, build_wall_row, detect_opening_overlaps,
     detect_wall_crossings,
+};
+pub use package::{
+    MergeStrategy, PACKAGE_FORMAT_VERSION, PACKAGE_KIND, PackageConflict, PackageConflictKind,
+    PackageMergeOutcome, ProjectPackage, export_package, merge_package, package_conflicts,
+    package_row_id,
 };
 pub use params::{
     ProjectParameter, default_parameters, parameter_vars, validate_parameter_name,
@@ -133,7 +151,7 @@ impl MeasureKind {
 }
 
 /// 持久化保存到 .gcsp 的量测来源记录（可重算、可追溯）
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct MeasurementRecord {
     pub id: String,         // 例如 "D01_M001"，同时作为公式稳定引用变量
     pub drawing_id: String, // 例如 "D01"
@@ -145,7 +163,7 @@ pub struct MeasurementRecord {
 }
 
 /// 持久化二维图纸快照（序列化进 .gcsp，跨电脑/重开完整恢复）
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SavedCadDrawing {
     pub id: String,
     pub name: String,
@@ -373,12 +391,293 @@ pub fn apply_mapping_formula(rule: &MappingRule, len: f64, area: f64, count: f64
     })
 }
 
+/// 单位写法归一：`㎡/m2/平方米`→`m²`、`㎥/m3/立方米`→`m³`，其余去空白原样。
+pub fn normalize_unit(unit: &str) -> String {
+    match unit.trim() {
+        "㎡" | "m2" | "M2" | "平方米" => "m²".into(),
+        "㎥" | "m3" | "M3" | "立方米" => "m³".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 结算单位口径（用户纠正）：墙/柱/梁按体积 `m³`，门窗按规格以 `樘`，
+/// 抹灰/模板（接触面积）/地面/墙面/天棚按面积 `m²`。
+/// 由类别 + 清单项名推断应有单位；推断不出（钢筋、水电等）返回 None 不强制。
+/// 名称中「扣门窗」等扣减语不算门窗项；过梁/圈梁/构造柱按 m³；
+/// 梁/柱纵筋、箍筋等钢筋项不强制（kg）。
+pub fn settlement_unit_for(category: &str, item_name: &str) -> Option<&'static str> {
+    let cat = category.trim();
+    let item = item_name.trim();
+    let item_clean = item
+        .replace("扣门窗洞口", "")
+        .replace("扣门窗", "")
+        .replace("扣洞口", "");
+    // 长度类中间量（墙长/地面周长等）不是结算行，不强制
+    if ["长度", "周长", "墙长", "梁长", "柱高"]
+        .iter()
+        .any(|k| item_clean.contains(k))
+    {
+        return None;
+    }
+    if cat.contains("钢筋")
+        || item_clean.contains("纵筋")
+        || item_clean.contains("箍筋")
+        || item_clean.contains("钢筋工程")
+    {
+        return None;
+    }
+    if item_clean.contains("过梁") || item_clean.contains("圈梁") || item_clean.contains("构造柱")
+    {
+        return Some("m³");
+    }
+    let area_item = ["抹灰", "墙面", "地面", "天棚", "吊顶"]
+        .iter()
+        .any(|k| item_clean.contains(k))
+        || (item_clean.contains("模板")
+            && (cat.contains("模板")
+                || item_clean.contains("接触面积")
+                || item_clean.contains("模板工程")));
+    let area_cat = ["抹灰", "墙面", "地面", "天棚", "吊顶", "模板"]
+        .iter()
+        .any(|k| cat.contains(k));
+    if area_item || area_cat {
+        return Some("m²");
+    }
+    let door_window = cat.contains('门')
+        || cat.contains('窗')
+        || ((item_clean.contains('门') || item_clean.contains('窗'))
+            && !item_clean.contains("砌体")
+            && !item_clean.contains("墙体")
+            && !item_clean.contains("混凝土"));
+    if door_window {
+        return Some("樘");
+    }
+    if cat.contains('墙')
+        || cat.contains('柱')
+        || cat.contains('梁')
+        || item_clean.contains('墙')
+        || item_clean.contains('柱')
+        || item_clean.contains('梁')
+    {
+        return Some("m³");
+    }
+    None
+}
+
+/// 默认映射规则（新建工程/旧工程补齐用，顺序即匹配优先级：
+/// 抹灰/模板/地面等面积项在前，避免「墙面抹灰」图层被墙规则截走）。
+/// 口径：墙/柱/梁 m³、门窗 `{COUNT}` 樘（不混加面积，洞口面积只作
+/// 扣减量测）、抹灰/模板/地面 m² 并在名称/备注中区分。
+pub fn default_mappings() -> Vec<MappingRule> {
+    let rule = |id: &str,
+                layer: &str,
+                category: &str,
+                item: &str,
+                unit: &str,
+                formula: &str,
+                note: &str,
+                specialty: Specialty| MappingRule {
+        id: id.into(),
+        layer_pattern: layer.into(),
+        block_pattern: String::new(),
+        category: category.into(),
+        specialty,
+        item_name: item.into(),
+        unit: unit.into(),
+        formula_template: formula.into(),
+        note: note.into(),
+    };
+    let dw_note = "门窗按规格（宽×高mm）以樘计量，公式只用{COUNT}个数；洞口面积只作墙体/抹灰扣减量测，不得混加面积";
+    vec![
+        rule(
+            "DEFAULT-抹灰",
+            "*抹灰*",
+            "墙面抹灰",
+            "墙面抹灰/涂料（墙面面积）",
+            "m²",
+            "{AREA}[墙面净面积]",
+            "抹灰/涂料按墙面面积 m² 结算，非墙体体积；洞口面积须扣除",
+            Specialty::Decoration,
+        ),
+        rule(
+            "DEFAULT-模板",
+            "*模板*",
+            "模板",
+            "柱/梁/板模板（接触面积）",
+            "m²",
+            "{AREA}[模板接触面积]",
+            "模板按接触面积 m² 结算，非构件体积（柱/梁混凝土另按 m³）",
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-地面",
+            "*地面*",
+            "地面",
+            "地面铺贴（地面面积）",
+            "m²",
+            "{AREA}[地面面积]",
+            "地面按面积 m² 结算",
+            Specialty::Decoration,
+        ),
+        rule(
+            "DEFAULT-门窗",
+            "*门窗*",
+            "门窗",
+            "门窗工程量（按规格樘）",
+            "樘",
+            "{COUNT}[樘数]",
+            dw_note,
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-DOOR",
+            "*DOOR*",
+            "门",
+            "门工程量（按规格樘）",
+            "樘",
+            "{COUNT}[樘数]",
+            dw_note,
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-门",
+            "*门*",
+            "门",
+            "门工程量（按规格樘）",
+            "樘",
+            "{COUNT}[樘数]",
+            dw_note,
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-WINDOW",
+            "*WINDOW*",
+            "窗",
+            "窗工程量（按规格樘）",
+            "樘",
+            "{COUNT}[樘数]",
+            dw_note,
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-窗",
+            "*窗*",
+            "窗",
+            "窗工程量（按规格樘）",
+            "樘",
+            "{COUNT}[樘数]",
+            dw_note,
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-WALL",
+            "*WALL*",
+            "墙",
+            "砌体墙工程量",
+            "m³",
+            "{LEN}[墙长]*层高[层高]*墙厚[墙厚]",
+            "墙按体积 m³ 结算；门窗洞口面积只作扣减（扣洞口行中减洞口面积量测），不得按墙面面积结算",
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-墙",
+            "*墙*",
+            "墙",
+            "砌体墙工程量",
+            "m³",
+            "{LEN}[墙长]*层高[层高]*墙厚[墙厚]",
+            "墙按体积 m³ 结算；门窗洞口面积只作扣减（扣洞口行中减洞口面积量测），不得按墙面面积结算",
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-COLUMN",
+            "*COLUMN*",
+            "柱",
+            "柱混凝土工程量",
+            "m³",
+            "{AREA}[柱截面合计]*层高[柱高按层高]",
+            "柱按体积 m³ 结算（截面积×柱高）；柱模板接触面积另按 m²",
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-柱",
+            "*柱*",
+            "柱",
+            "柱混凝土工程量",
+            "m³",
+            "{AREA}[柱截面合计]*层高[柱高按层高]",
+            "柱按体积 m³ 结算（截面积×柱高）；柱模板接触面积另按 m²",
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-BEAM",
+            "*BEAM*",
+            "梁",
+            "梁混凝土工程量",
+            "m³",
+            "{LEN}[梁长]*梁宽[梁宽]*梁高[梁高]",
+            "梁按体积 m³ 结算；梁宽/梁高为工程参数占位，请按截面改；梁模板接触面积另按 m²",
+            Specialty::Civil,
+        ),
+        rule(
+            "DEFAULT-梁",
+            "*梁*",
+            "梁",
+            "梁混凝土工程量",
+            "m³",
+            "{LEN}[梁长]*梁宽[梁宽]*梁高[梁高]",
+            "梁按体积 m³ 结算；梁宽/梁高为工程参数占位，请按截面改；梁模板接触面积另按 m²",
+            Specialty::Civil,
+        ),
+    ]
+}
+
+/// 按类别（+图层名）取一条默认映射模板，供「存为映射」等入口使用，
+/// 避免各处自拟单位（墙/梁误填 m²、门窗混加面积）。
+/// 返回规则的 layer_pattern 已替换为传入图层（空则保留模板模式），
+/// id 置空由调用方编号。类别推断不出返回 None。
+pub fn default_mapping_for_category(category: &str, layer_pattern: &str) -> Option<MappingRule> {
+    let text = format!("{category} {layer_pattern}");
+    let want_category = if text.contains("抹灰") {
+        "墙面抹灰"
+    } else if text.contains("模板") {
+        "模板"
+    } else if text.contains("地面") {
+        "地面"
+    } else if text.contains("门窗") {
+        "门窗"
+    } else if text.contains('门') || text.to_ascii_uppercase().contains("DOOR") {
+        "门"
+    } else if text.contains('窗') || text.to_ascii_uppercase().contains("WINDOW") {
+        "窗"
+    } else if text.contains('墙') || text.to_ascii_uppercase().contains("WALL") {
+        "墙"
+    } else if text.contains('柱') || text.to_ascii_uppercase().contains("COLUMN") {
+        "柱"
+    } else if text.contains('梁') || text.to_ascii_uppercase().contains("BEAM") {
+        "梁"
+    } else {
+        return None;
+    };
+    let mut rule = default_mappings()
+        .into_iter()
+        .find(|m| m.category == want_category)?;
+    if !layer_pattern.trim().is_empty() {
+        rule.layer_pattern = layer_pattern.trim().to_string();
+    }
+    rule.id = String::new();
+    Some(rule)
+}
+
 /// 校验映射规则可否保存/应用：
 /// - layer_pattern 与 block_pattern 至少填一个（否则匹配一切图纸元素）；
 /// - category、item_name、unit 不能为空；
-/// - formula_template 可为空（直接取主量测值）；非空时花括号须配平、
-///   占位符只能是 {LEN}/{AREA}/{COUNT}（及旧 {value}/{id} 等别名），
-///   且占位以 1 代入后公式语法可解析。
+/// - 结算单位口径：墙/柱/梁必须 m³、门窗必须樘、抹灰/模板/地面/墙面
+///   必须 m²（见 [`settlement_unit_for`]）；樘计量公式只能用 {COUNT}，
+///   不得混加 {AREA}/{LEN}/{value}（洞口面积只作扣减量测）；
+/// - formula_template 可为空（直接取主量测值，门窗除外须写 {COUNT}）；
+///   非空时花括号须配平、占位符只能是 {LEN}/{AREA}/{COUNT}
+///   （及旧 {value}/{id} 等别名），且占位以 1 代入后公式语法可解析。
 pub fn validate_mapping(rule: &MappingRule) -> Result<(), String> {
     if rule.layer_pattern.trim().is_empty() && rule.block_pattern.trim().is_empty() {
         return Err("映射规则至少填写图层模式或图块模式之一".into());
@@ -391,6 +690,42 @@ pub fn validate_mapping(rule: &MappingRule) -> Result<(), String> {
     }
     if rule.unit.trim().is_empty() {
         return Err("映射规则单位（unit）不能为空".into());
+    }
+    let expected_unit = settlement_unit_for(&rule.category, &rule.item_name);
+    if let Some(expected) = expected_unit {
+        if normalize_unit(&rule.unit) != expected {
+            return Err(format!(
+                "映射「{}」单位应为 {expected}（墙/柱/梁按 m³、门窗按樘、抹灰/模板/地面/墙面按 m²），当前为 {}",
+                rule.item_name.trim(),
+                rule.unit.trim()
+            ));
+        }
+    }
+    let placeholders = formula::extract_placeholders(rule.formula_template.trim());
+    let kinds: Vec<Option<MappingPlaceholder>> = placeholders
+        .iter()
+        .map(|n| mapping_placeholder_kind(n))
+        .collect();
+    if normalize_unit(&rule.unit) == "樘" {
+        if kinds.iter().any(|k| {
+            matches!(
+                k,
+                Some(MappingPlaceholder::Area)
+                    | Some(MappingPlaceholder::Len)
+                    | Some(MappingPlaceholder::Value)
+            )
+        }) {
+            return Err(
+                "樘计量公式只能用 {COUNT}[樘数] 个数，不得混加 {AREA} 面积/{LEN} 长度/{value} 主量测值；洞口面积只作扣减量测"
+                    .into(),
+            );
+        }
+        if expected_unit == Some("樘") && !kinds.contains(&Some(MappingPlaceholder::Count)) {
+            return Err(
+                "门窗映射公式须用 {COUNT}[樘数] 按个数计量（按规格分组见门窗规格行），不得以面积/主量测值代替"
+                    .into(),
+            );
+        }
     }
     let t = rule.formula_template.trim();
     if t.is_empty() {
@@ -461,7 +796,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CalcRow {
     pub kind: RowKind,
     pub level: u8,
@@ -626,6 +961,12 @@ impl CalcRow {
 }
 
 impl CalcRow {
+    /// 链式设置清单项目特征（规格/结算口径区分，如「墙按体积 m³ 结算」）。
+    pub fn with_item_feature(mut self, feature: impl Into<String>) -> Self {
+        self.item_feature = feature.into();
+        self
+    }
+
     /// 展示用状态：求值出错优先显示「错误」，人工覆盖其次，其余用存储字段。
     pub fn effective_review_status(&self, has_error: bool) -> ReviewStatus {
         if has_error {
@@ -672,7 +1013,7 @@ pub fn builtin_constants() -> Vec<(&'static str, f64, &'static str)> {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectDoc {
     #[serde(default = "default_schema_ver")]
     pub schema_version: u32,
@@ -784,6 +1125,17 @@ impl ProjectDoc {
         }
     }
 
+    /// 映射表为空时填入默认映射（墙/柱/梁 m³、门窗 {COUNT} 樘、
+    /// 抹灰/模板/地面 m²），返回是否填充。旧工程打开后由界面决定是否调用。
+    pub fn ensure_default_mappings(&mut self) -> bool {
+        if self.mappings.is_empty() {
+            self.mappings = default_mappings();
+            true
+        } else {
+            false
+        }
+    }
+
     /// 校验参数表（重名/非法名/非有限值），返回全部问题。
     pub fn validate_parameters(&self) -> Vec<String> {
         validate_parameters(&self.parameters)
@@ -799,7 +1151,7 @@ impl Default for ProjectDoc {
             total_decimals: 3,
             drawings: Vec::new(),
             measurements: Vec::new(),
-            mappings: Vec::new(),
+            mappings: default_mappings(),
             custom_templates: Vec::new(),
             parameters: default_parameters(),
             diff_records: Vec::new(),
@@ -824,8 +1176,9 @@ impl Default for ProjectDoc {
                     "((12.6+8.4)*2*3.0[毛墙] - 1.5*2.1[门] - 1.8*1.5*4[窗]) * 0.24[240墙厚]",
                     "1",
                     "m³",
-                    "240砖墙，扣除门窗洞口",
-                ),
+                    "240砖墙，扣除门窗洞口面积；墙按体积 m³ 结算，门窗本身按规格以樘计量",
+                )
+                .with_item_feature("240厚砖墙，墙按体积 m³ 结算，扣门窗洞口面积"),
                 CalcRow::group(0, Specialty::Mep, "水电安装工程"),
                 CalcRow::item(
                     1,
@@ -856,8 +1209,9 @@ impl Default for ProjectDoc {
                     "5.4*4.2[主客厅] + 1.2*2.4[过道]",
                     "1",
                     "m²",
-                    "供下方找平层引用",
-                ),
+                    "地面按面积 m² 结算，供下方找平层引用",
+                )
+                .with_item_feature("地面按面积 m² 结算"),
                 CalcRow::item(
                     1,
                     Specialty::Decoration,
@@ -1178,7 +1532,11 @@ mod tests {
         assert_eq!(back.parameter_value("层高"), Some(3.3));
         assert_eq!(back.parameter_value("墙厚"), Some(0.24));
         assert!(back.rows[2].locked);
-        assert_eq!(back.mappings[0].category, "墙");
+        assert!(
+            back.mappings
+                .iter()
+                .any(|m| m.id == "M1" && m.category == "墙")
+        );
         assert_eq!(back.custom_templates[0].params[2].name, "厚");
         assert_eq!(back.custom_templates[0].params[2].default_value, "0.12");
         assert_eq!(back.custom_templates[0].version, "1.1");
@@ -1350,12 +1708,94 @@ mod tests {
             unit: "樘".into(),
             label: "门".into(),
         };
-        // COUNT 占位替换为量测 id 保持追溯，AREA 无此量替换为 0
+        // 渲染层仍按占位替换（COUNT 引用量测 id，AREA 无此量为 0），
+        // 但校验层拒绝樘公式混加面积：洞口面积只作扣减量测
         assert_eq!(rule.build_row(1, &meas).formula, "D01_M009[樘]+0[面积]");
+        assert!(validate_mapping(&rule).unwrap_err().contains("不得混加"));
+        // 修正为纯 {COUNT} 后校验通过，公式只引用个数量测
+        let fixed = MappingRule {
+            formula_template: "{COUNT}[樘数]".into(),
+            ..rule.clone()
+        };
+        validate_mapping(&fixed).unwrap();
+        assert_eq!(fixed.build_row(1, &meas).formula, "D01_M009[樘数]");
+        assert_eq!(fixed.build_row(1, &meas).unit, "樘");
+    }
+
+    #[test]
+    fn settlement_units_and_default_mappings() {
+        // 口径分类：墙/柱/梁 m³，门窗樘，抹灰/模板/地面/墙面 m²
+        assert_eq!(settlement_unit_for("墙", "砌体墙工程量"), Some("m³"));
+        assert_eq!(settlement_unit_for("柱", "柱混凝土"), Some("m³"));
+        assert_eq!(settlement_unit_for("梁", "梁混凝土"), Some("m³"));
+        assert_eq!(settlement_unit_for("门窗", "门窗工程量"), Some("樘"));
+        assert_eq!(settlement_unit_for("门", "入户门"), Some("樘"));
         assert_eq!(
-            rule.render_formula("D01_M009"),
-            "D01_M009[樘]+D01_M009[面积]"
+            settlement_unit_for("墙", "墙面抹灰"),
+            Some("m²"),
+            "抹灰优先于墙"
         );
+        assert_eq!(settlement_unit_for("柱", "柱模板（接触面积）"), Some("m²"));
+        assert_eq!(settlement_unit_for("地面", "地面铺贴"), Some("m²"));
+        assert_eq!(
+            settlement_unit_for("墙", "砌体墙（扣门窗）"),
+            Some("m³"),
+            "扣门窗不算门窗项"
+        );
+        assert_eq!(settlement_unit_for("门窗", "门窗过梁"), Some("m³"));
+        assert_eq!(settlement_unit_for("钢筋", "梁/柱纵筋"), None, "钢筋不强制");
+        assert_eq!(settlement_unit_for("水电", "给水管"), None);
+        assert_eq!(normalize_unit("m3"), "m³");
+        assert_eq!(normalize_unit("㎡"), "m²");
+
+        // 默认映射全部通过校验且口径正确；匹配优先级：抹灰图层不被墙截走
+        let defaults = default_mappings();
+        for m in &defaults {
+            validate_mapping(m).unwrap_or_else(|e| panic!("默认映射 {} 应合法: {e}", m.id));
+        }
+        let doc = ProjectDoc::default();
+        assert_eq!(doc.mappings.len(), defaults.len());
+        assert_eq!(doc.find_mapping("墙面抹灰层", None).unwrap().unit, "m²");
+        assert_eq!(doc.find_mapping("WALL-240", None).unwrap().unit, "m³");
+        assert_eq!(doc.find_mapping("柱模板层", None).unwrap().unit, "m²");
+        let dw = doc.find_mapping("门窗层", None).unwrap();
+        assert_eq!(dw.unit, "樘");
+        assert_eq!(dw.formula_template, "{COUNT}[樘数]");
+        assert_eq!(doc.find_mapping("BEAM-KL1", None).unwrap().unit, "m³");
+
+        // 按类别取默认模板（存映射入口）：墙/梁不再误填 m²，门窗纯 COUNT
+        let wall = default_mapping_for_category("墙体", "A-WALL").unwrap();
+        assert_eq!(wall.unit, "m³");
+        assert_eq!(wall.layer_pattern, "A-WALL");
+        assert_eq!(default_mapping_for_category("梁", "KL").unwrap().unit, "m³");
+        let door = default_mapping_for_category("门窗", "DOOR").unwrap();
+        assert_eq!(door.unit, "樘");
+        assert_eq!(door.formula_template, "{COUNT}[樘数]");
+        assert!(default_mapping_for_category("轴线", "AXIS").is_none());
+
+        // 校验强制口径：墙填 m²、门窗填 m²、抹灰填 m³、门窗空公式都拒绝
+        let mut bad = wall.clone();
+        bad.id = "X".into();
+        bad.unit = "m²".into();
+        assert!(validate_mapping(&bad).unwrap_err().contains("m³"));
+        let mut bad_dw = door.clone();
+        bad_dw.layer_pattern = "DOOR*".into();
+        bad_dw.unit = "m²".into();
+        bad_dw.formula_template = "{AREA}".into();
+        assert!(validate_mapping(&bad_dw).unwrap_err().contains("樘"));
+        bad_dw.unit = "樘".into();
+        bad_dw.formula_template = String::new();
+        assert!(validate_mapping(&bad_dw).unwrap_err().contains("{COUNT}"));
+        bad_dw.formula_template = "{value}".into();
+        assert!(validate_mapping(&bad_dw).unwrap_err().contains("不得混加"));
+
+        // 旧工程映射为空时可补齐默认
+        let mut old = ProjectDoc {
+            mappings: Vec::new(),
+            ..Default::default()
+        };
+        assert!(old.ensure_default_mappings());
+        assert!(!old.ensure_default_mappings());
     }
 
     #[test]

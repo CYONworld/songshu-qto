@@ -1437,6 +1437,92 @@ mod tests {
     }
 
     #[test]
+    fn bill_and_summary_keep_tang_m3_m2_separate() {
+        use gcsp_core::door_window::{
+            DoorWindowInput, DoorWindowKind, DoorWindowOptions, build_door_window_rows,
+        };
+        // 门窗按规格樘（两规格两行）、墙 m³、墙面抹灰 m²：清单不得混加
+        let mut rows = vec![CalcRow::group(0, Specialty::Civil, "土建")];
+        rows.extend(
+            build_door_window_rows(
+                1,
+                &[
+                    DoorWindowInput::new(DoorWindowKind::Door, 0.9).with_count(3),
+                    DoorWindowInput::new(DoorWindowKind::Door, 1.0).with_count(2),
+                    DoorWindowInput::new(DoorWindowKind::Window, 1.5).with_count(4),
+                ],
+                &DoorWindowOptions::default(),
+            )
+            .unwrap(),
+        );
+        rows.push(
+            CalcRow::item(
+                1,
+                Specialty::Civil,
+                "",
+                "砌体墙",
+                "42*层高*墙厚",
+                "1",
+                "m³",
+                "",
+            )
+            .with_item_feature("墙按体积 m³ 结算，扣门窗洞口面积"),
+        );
+        rows.push(
+            CalcRow::item(
+                1,
+                Specialty::Decoration,
+                "",
+                "墙面抹灰（墙面面积）",
+                "100",
+                "1",
+                "m²",
+                "",
+            )
+            .with_item_feature("墙面抹灰按面积 m² 结算"),
+        );
+        let doc = ProjectDoc {
+            rows,
+            parameters: gcsp_core::default_parameters(),
+            ..Default::default()
+        };
+        let bill = bill_of_quantities_rows(&doc);
+        assert_eq!(bill.len(), 5, "{bill:?}");
+        let door900 = bill.iter().find(|b| b.item_name == "门 900×2100").unwrap();
+        assert_eq!(door900.unit, "樘");
+        assert_eq!(door900.quantity, 3.0);
+        assert!(door900.item_feature.contains("规格900×2100mm"));
+        assert!(door900.item_feature.contains("按樘计量"));
+        let door1000 = bill.iter().find(|b| b.item_name == "门 1000×2100").unwrap();
+        assert_eq!((door1000.unit.as_str(), door1000.quantity), ("樘", 2.0));
+        let win = bill.iter().find(|b| b.item_name == "窗 1500×1500").unwrap();
+        assert_eq!((win.unit.as_str(), win.quantity), ("樘", 4.0));
+        let wall = bill.iter().find(|b| b.item_name == "砌体墙").unwrap();
+        assert_eq!(wall.unit, "m³");
+        assert!((wall.quantity - 30.24).abs() < 1e-9, "42*3*0.24");
+        let plaster = bill.iter().find(|b| b.item_name.contains("抹灰")).unwrap();
+        assert_eq!((plaster.unit.as_str(), plaster.quantity), ("m²", 100.0));
+        // 汇总按专业+单位：樘与 m³/m² 分开合计
+        let summary = gcsp_core::summarize_by_specialty(&doc);
+        let tang: f64 = summary
+            .iter()
+            .filter(|e| e.unit == "樘")
+            .map(|e| e.quantity)
+            .sum();
+        assert_eq!(tang, 9.0);
+        assert!(summary.iter().any(|e| e.unit == "m³"));
+        assert!(summary.iter().any(|e| e.unit == "m²"));
+
+        // xlsx 清单/汇总 sheet 实际写出樘与规格名
+        let path = std::env::temp_dir().join("gcsp_export_tang_test.xlsx");
+        export_to_xlsx(&doc, &path).expect("export with door/window specs");
+        let strings = xlsx_entry_text(&path, "xl/sharedStrings.xml");
+        for expected in ["门 900×2100", "樘", "m³", "m²"] {
+            assert!(strings.contains(expected), "sharedStrings 缺 {expected}");
+        }
+    }
+
+    #[test]
     fn audit_rows_and_diff_sheet_export() {
         use gcsp_core::{DiffKind, apply_measurement_diff_at};
         let meas = MeasurementRecord {

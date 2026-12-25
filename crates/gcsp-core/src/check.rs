@@ -3,7 +3,10 @@
 //! 单位冲突（明显不一致时）、负数异常，以及求值错误/前向引用。
 
 use crate::formula::{BinOp, Expr, collect_vars, parse_formula};
-use crate::{ProjectDoc, RowKind, builtin_constants, evaluate_tree, validate_parameters};
+use crate::{
+    ProjectDoc, RowKind, builtin_constants, evaluate_tree, normalize_unit, settlement_unit_for,
+    validate_parameters,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +521,23 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
             }
         }
 
+        // 结算单位口径：墙/柱/梁 m³、门窗樘、抹灰/模板/地面/墙面 m²
+        if let Some(expected) = settlement_unit_for("", &row.name) {
+            if !row.unit.trim().is_empty() && normalize_unit(&row.unit) != expected {
+                issues.push(Issue::new(
+                    IssueSeverity::Warning,
+                    IssueKind::UnitConflict,
+                    Some(idx),
+                    row.var_name.trim(),
+                    format!(
+                        "{} 单位为 {}，按结算口径应为 {expected}（墙/柱/梁按 m³、门窗按规格以樘、抹灰/模板/地面/墙面按 m²；洞口面积只作扣减）",
+                        row_display(doc, idx),
+                        row.unit.trim()
+                    ),
+                ));
+            }
+        }
+
         let mut row_edges: Vec<usize> = Vec::new();
         for (field, text) in [("公式", &row.formula), ("系数", &row.count_expr)] {
             if field == "公式" && text.trim().is_empty() {
@@ -953,6 +973,45 @@ mod tests {
             .filter_map(|i| i.row_index)
             .collect();
         assert_eq!(unit_rows, vec![0, 3], "{issues:?}");
+    }
+
+    #[test]
+    fn settlement_unit_warning_wall_m2_door_area() {
+        let doc = doc_with(vec![
+            // 墙按 m²、门窗按 m²、抹灰按 m³：三行都应警告
+            CalcRow::item(1, Specialty::Civil, "", "砌体墙", "42*3", "1", "m²", ""),
+            CalcRow::item(
+                1,
+                Specialty::Civil,
+                "",
+                "门 900×2100",
+                "1.89",
+                "1",
+                "m²",
+                "",
+            ),
+            CalcRow::item(
+                1,
+                Specialty::Decoration,
+                "",
+                "墙面抹灰",
+                "100",
+                "1",
+                "m³",
+                "",
+            ),
+            // 正确口径：墙 m³、门樘、墙面 m²、梁/柱纵筋 kg 不警告
+            CalcRow::item(1, Specialty::Civil, "", "柱混凝土", "2", "1", "m³", ""),
+            CalcRow::item(1, Specialty::Civil, "", "窗 1500×1500", "4", "1", "樘", ""),
+            CalcRow::item(1, Specialty::Rebar, "", "梁纵筋", "100", "1", "kg", ""),
+        ]);
+        let issues = check_project(&doc);
+        let rows: Vec<_> = issues
+            .iter()
+            .filter(|i| i.kind == IssueKind::UnitConflict && i.message.contains("结算口径"))
+            .filter_map(|i| i.row_index)
+            .collect();
+        assert_eq!(rows, vec![0, 1, 2], "{issues:?}");
     }
 
     #[test]

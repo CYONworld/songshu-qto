@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 pub struct WallDeductionOptions {
     /// 墙高表达式，墙长量测时用；默认引用工程参数「层高」
     pub height_expr: String,
-    /// 墙厚表达式；默认引用工程参数「墙厚」。留空 = 只算净墙面面积（m²）
+    /// 墙厚表达式；默认引用工程参数「墙厚」（墙按体积 m³ 结算）。
+    /// 留空 = 只算净墙面面积（m²，抹灰/涂料用，非墙体结算）
     pub thickness_expr: String,
     /// 小于等于此面积（m²）的洞口不扣除（如清单规则 0.3m² 以内孔洞不扣）；
     /// 默认 0 = 全部扣除。被跳过的洞口记入结果 `skipped_opening_ids` 并提示。
@@ -245,7 +246,7 @@ pub fn build_wall_row(
     height_value_m: Option<f64>,
 ) -> Result<(CalcRow, WallFormulaResult), String> {
     let result = build_wall_deduction_formula(wall, openings, opts, height_value_m)?;
-    let note = if result.deducted_opening_ids.is_empty() {
+    let mut note = if result.deducted_opening_ids.is_empty() {
         "墙体量测生成，无洞口扣除".to_string()
     } else {
         format!(
@@ -254,7 +255,25 @@ pub fn build_wall_row(
             result.deducted_opening_ids.join("、")
         )
     };
-    let row = CalcRow::item_from_measurement(
+    // 结算口径区分：含墙厚 = 墙体积 m³；厚度留空 = 净墙面面积 m²
+    // （抹灰/涂料用），名称/特征明示，避免墙按面积结算的误读
+    let name = name.into();
+    let (name, feature) = if result.unit == "m³" {
+        note.push_str("；墙按体积 m³ 结算，洞口面积只作扣减，门窗按规格以樘计量");
+        (name, "墙按体积 m³ 结算，扣门窗洞口面积".to_string())
+    } else {
+        note.push_str("；净墙面面积 m² 供抹灰/涂料，非墙体体积结算（墙按 m³）");
+        let distinguished = ["墙面", "抹灰", "涂料", "面积"]
+            .iter()
+            .any(|k| name.contains(k));
+        let name = if distinguished {
+            name
+        } else {
+            format!("{name}墙面面积")
+        };
+        (name, "墙面抹灰/涂料按面积 m² 结算，扣门窗洞口".to_string())
+    };
+    let mut row = CalcRow::item_from_measurement(
         level,
         Specialty::Civil,
         name,
@@ -263,6 +282,7 @@ pub fn build_wall_row(
         note,
         wall,
     );
+    row.item_feature = feature;
     Ok((row, result))
 }
 
@@ -524,6 +544,25 @@ mod tests {
         assert!(kinds.contains(&OpeningIssueKind::NonAreaOpening));
         assert!(kinds.contains(&OpeningIssueKind::DuplicateOpening));
         assert!((res.net_area_m2.unwrap() - 27.9).abs() < 1e-9);
+        // 厚度留空的行是墙面面积（m²），名称/特征与墙体积行区分
+        let (area_row, _) = build_wall_row(1, "一层砌体墙", &wall, &[], &opts, None).unwrap();
+        assert_eq!(area_row.unit, "m²");
+        assert_eq!(area_row.name, "一层砌体墙墙面面积");
+        assert!(area_row.item_feature.contains("墙面抹灰"));
+        assert!(area_row.note.contains("非墙体体积"));
+        // 含墙厚默认行：墙体积 m³
+        let (vol_row, _) = build_wall_row(
+            1,
+            "一层砌体墙",
+            &wall,
+            &[],
+            &WallDeductionOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(vol_row.unit, "m³");
+        assert_eq!(vol_row.name, "一层砌体墙");
+        assert!(vol_row.item_feature.contains("m³"));
     }
 
     #[test]
