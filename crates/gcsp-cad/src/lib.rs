@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod pdf;
+pub mod rebar;
+
+pub use rebar::{parse_rebar_annotations, rebar_unit_weight_kg_per_m, RebarAnnotation, RebarKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CadPrimitive {
@@ -360,6 +363,130 @@ fn detect_proxy_objects(drawing: &Drawing) -> ProxyDetection {
     ProxyDetection { proxy_entity_count, proxy_object_count, custom_classes, tangent_like, warning }
 }
 
+/// 一条图纸文字（DXF TEXT/MTEXT、PDF 文字）：内容 + 插入点（图纸坐标）。
+/// 平法标注解析（rebar 模块）与文字定位都以此为输入。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CadTextItem {
+    pub layer: String,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// 文字条数上限，防异常图纸文字爆炸拖垮工程文件（超限后只计数不存内容）
+pub const MAX_CAD_TEXT_ITEMS: usize = 20_000;
+
+/// 清理 DXF 文字内容：%%C→Φ、%%D→°、%%P→±、%%%→%；
+/// MTEXT 格式码简化处理：\P 换行、{\f...;} 等字体/颜色/高度码去掉、
+/// \S 分式保留内容、\{ \} \\ \~ 还原、\U+XXXX 解码、分组花括号去掉。
+/// 修复 UTF-8 文字被按 WINDOWS_1252/Latin1 误读的乱码（dxf crate 对
+/// R2007 前 DXF 默认 1252 解码）：字符全在 Latin1/1252 特殊集内、且按
+/// 原字节重组后是合法 UTF-8 多字节时，还原为正确文本；否则原样返回。
+fn repair_utf8_mojibake(raw: &str) -> String {
+    const CP1252_SPECIALS: &[(char, u8)] = &[
+        ('€', 0x80), ('‚', 0x82), ('ƒ', 0x83), ('„', 0x84), ('…', 0x85),
+        ('†', 0x86), ('‡', 0x87), ('ˆ', 0x88), ('‰', 0x89), ('Š', 0x8A),
+        ('‹', 0x8B), ('Œ', 0x8C), ('Ž', 0x8E), ('\u{2018}', 0x91),
+        ('\u{2019}', 0x92), ('\u{201C}', 0x93), ('\u{201D}', 0x94),
+        ('•', 0x95), ('–', 0x96), ('—', 0x97), ('˜', 0x98), ('™', 0x99),
+        ('š', 0x9A), ('›', 0x9B), ('œ', 0x9C), ('ž', 0x9E), ('Ÿ', 0x9F),
+    ];
+    let mut bytes: Vec<u8> = Vec::with_capacity(raw.len());
+    for c in raw.chars() {
+        if (c as u32) <= 0xFF {
+            bytes.push(c as u8);
+        } else if let Some((_, b)) = CP1252_SPECIALS.iter().find(|(ch, _)| *ch == c) {
+            bytes.push(*b);
+        } else {
+            return raw.to_string(); // 含真 Unicode 字符，不是这类乱码
+        }
+    }
+    if !bytes.iter().any(|b| *b >= 0xC2) {
+        return raw.to_string();
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(s) if s != raw => s.to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+pub fn clean_cad_text(raw: &str) -> String {
+    let repaired = repair_utf8_mojibake(raw);
+    let src: Vec<char> = repaired.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < src.len() {
+        let c = src[i];
+        if c == '%' && i + 2 < src.len() && src[i + 1] == '%' {
+            match src[i + 2] {
+                'C' | 'c' => { out.push('Φ'); i += 3; continue; }
+                'D' | 'd' => { out.push('°'); i += 3; continue; }
+                'P' | 'p' => { out.push('±'); i += 3; continue; }
+                '%' => { out.push('%'); i += 3; continue; }
+                'O' | 'o' | 'U' | 'u' => { i += 3; continue; } // 上/下划线开关
+                _ => {}
+            }
+        }
+        if c == '\\' && i + 1 < src.len() {
+            let n = src[i + 1];
+            match n {
+                'P' => { out.push('\n'); i += 2; continue; }
+                '~' => { out.push(' '); i += 2; continue; }
+                '\\' | '{' | '}' => { out.push(n); i += 2; continue; }
+                'L' | 'l' | 'O' | 'o' | 'K' | 'k' => { i += 2; continue; } // 下划线/上划线/删除线开关
+                'U' | 'u' if i + 6 < src.len() && src[i + 2] == '+'
+                    && src[i + 3..i + 7].iter().all(|h| h.is_ascii_hexdigit()) =>
+                {
+                    let hex: String = src[i + 3..i + 7].iter().collect();
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                    i += 7;
+                    continue;
+                }
+                // \S分式;：保留内容（# 为斜杠式分式分隔，统一成 /）
+                'S' => {
+                    let mut j = i + 2;
+                    while j < src.len() && src[j] != ';' {
+                        out.push(if src[j] == '#' { '/' } else { src[j] });
+                        j += 1;
+                    }
+                    i = if j < src.len() { j + 1 } else { j };
+                    continue;
+                }
+                // \f字体; \F字体; \C颜色; \H高度; \W宽度; \Q倾斜; \T字距; \A对齐; \p段落;
+                'f' | 'F' | 'C' | 'H' | 'W' | 'Q' | 'T' | 'A' | 'p' => {
+                    let mut j = i + 2;
+                    // 找分号结尾；无分号时只跳过紧跟的参数字符（数字/./x/+-）
+                    while j < src.len() && src[j] != ';' && j - i <= 64 {
+                        j += 1;
+                    }
+                    if j < src.len() && src[j] == ';' {
+                        i = j + 1;
+                    } else {
+                        let mut k = i + 2;
+                        while k < src.len()
+                            && (src[k].is_ascii_digit() || matches!(src[k], '.' | 'x' | 'X' | '+' | '-'))
+                        {
+                            k += 1;
+                        }
+                        i = k;
+                    }
+                    continue;
+                }
+                _ => { i += 1; continue; } // 未知转义：丢反斜杠，保留后字
+            }
+        }
+        if c == '{' || c == '}' {
+            i += 1; // MTEXT 分组括号
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CadDocument {
     pub display_name: String,
@@ -391,6 +518,10 @@ pub struct CadDocument {
     /// 此时 count_blocks 退回 LayerStat.block_counts 汇总（不可按位置排除）
     #[serde(default)]
     pub block_instances: Vec<BlockInstance>,
+    /// 图纸文字内容+插入点（DXF TEXT/MTEXT、PDF 文字，上限 MAX_CAD_TEXT_ITEMS）；
+    /// 平法标注解析输入。旧工程文件无此字段时为空。
+    #[serde(default)]
+    pub text_items: Vec<CadTextItem>,
 }
 
 fn default_unit_scale() -> f64 { 0.001 }
@@ -886,6 +1017,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
 
     let mut primitives = Vec::new();
     let mut block_instances: Vec<BlockInstance> = Vec::new();
+    let mut text_items: Vec<CadTextItem> = Vec::new();
     let mut layers: BTreeMap<String, LayerStat> = BTreeMap::new();
     let mut diag = ImportDiagnostics::default();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -967,9 +1099,30 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                     x: ins.location.x, y: ins.location.y,
                 });
             }
-            EntityType::Text(_) | EntityType::MText(_) => {
+            EntityType::Text(t) => {
                 diag.text_count += 1;
                 stat.text_count += 1;
+                let text = clean_cad_text(&t.value);
+                if !text.is_empty() && text_items.len() < MAX_CAD_TEXT_ITEMS {
+                    text_items.push(CadTextItem {
+                        layer: layer_name.clone(), text,
+                        x: t.location.x, y: t.location.y,
+                    });
+                }
+            }
+            EntityType::MText(m) => {
+                diag.text_count += 1;
+                stat.text_count += 1;
+                // MTEXT 长文本拆在 extended_text（组码 3）+ text（组码 1）
+                let mut raw = m.extended_text.concat();
+                raw.push_str(&m.text);
+                let text = clean_cad_text(&raw);
+                if !text.is_empty() && text_items.len() < MAX_CAD_TEXT_ITEMS {
+                    text_items.push(CadTextItem {
+                        layer: layer_name.clone(), text,
+                        x: m.insertion_point.x, y: m.insertion_point.y,
+                    });
+                }
             }
             // 天正等自定义实体的代理图形：单独计数并警告，不产生可计量几何
             EntityType::ProxyEntity(_) => { diag.proxy_entity_count += 1; }
@@ -1022,7 +1175,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         display_name, source_sha256: sha, primitives, layers,
         bounds: full_bounds, view_bounds: Some(view_bounds),
         raw_entity_count: raw_count, diagnostics: diag, note: final_note,
-        scale, unit_source, unit_label, insunits_code, block_instances,
+        scale, unit_source, unit_label, insunits_code, block_instances, text_items,
     })
 }
 
@@ -1067,7 +1220,7 @@ pub fn build_demo_drawing() -> CadDocument {
         closed_regions: Vec::new(), block_counts: door_blk, visible: true, semantic: LayerSemantic::Quantifiable,
     });
     layers.insert("NOTE_文字说明".into(), LayerStat {
-        layer_name: "NOTE_文字说明".into(), entity_count: 4, text_count: 4, total_length_raw: 0.0,
+        layer_name: "NOTE_文字说明".into(), entity_count: 5, text_count: 5, total_length_raw: 0.0,
         closed_regions: Vec::new(), block_counts: BTreeMap::new(), visible: true, semantic: LayerSemantic::NonQuantifiable,
     });
     CadDocument {
@@ -1076,14 +1229,22 @@ pub fn build_demo_drawing() -> CadDocument {
         primitives, layers,
         bounds: (0.0, 0.0, 9000.0, 4200.0),
         view_bounds: Some((0.0, 0.0, 9000.0, 4200.0)),
-        raw_entity_count: 15,
-        diagnostics: ImportDiagnostics { geometry_count: 9, closed_count: 4, block_count: 2, text_count: 4, ignored_layer_count: 1, unsupported_count: 0, ..Default::default() },
+        raw_entity_count: 16,
+        diagnostics: ImportDiagnostics { geometry_count: 9, closed_count: 4, block_count: 2, text_count: 5, ignored_layer_count: 1, unsupported_count: 0, ..Default::default() },
         note: "内置示例图纸（单位 mm）".into(),
         scale: 0.001, unit_source: UnitSource::Manual, unit_label: "mm".into(),
         insunits_code: None,
         block_instances: vec![
             BlockInstance { layer: "DOOR".into(), name: "DOOR_900".into(), x: 4500.0, y: 0.0 },
             BlockInstance { layer: "DOOR".into(), name: "DOOR_900".into(), x: 7200.0, y: 4200.0 },
+        ],
+        // 平法标注示例（rebar 解析演示）：梁集中标注 + 柱截面 + 构造筋
+        text_items: vec![
+            CadTextItem { layer: "NOTE_文字说明".into(), text: "KL1(2) 300×600".into(), x: 2700.0, y: 3900.0 },
+            CadTextItem { layer: "NOTE_文字说明".into(), text: "Φ8@100/200(2)".into(), x: 2700.0, y: 3600.0 },
+            CadTextItem { layer: "NOTE_文字说明".into(), text: "2Φ25".into(), x: 2700.0, y: 3300.0 },
+            CadTextItem { layer: "NOTE_文字说明".into(), text: "KZ1 600x600".into(), x: 1200.0, y: 1600.0 },
+            CadTextItem { layer: "NOTE_文字说明".into(), text: "G4Φ12".into(), x: 7200.0, y: 3600.0 },
         ],
     }
 }
@@ -3108,5 +3269,70 @@ mod tests {
         let unclosed = items.iter().find(|i| i.kind == UncertainKind::UnclosedRing).unwrap();
         assert_eq!((unclosed.layer.as_deref(), unclosed.count), (Some("WALL"), 1));
         assert!(unclosed.center.is_some());
+    }
+
+    #[test]
+    fn clean_cad_text_mtext_codes() {
+        assert_eq!(clean_cad_text("2%%C25"), "2Φ25");
+        assert_eq!(clean_cad_text("{\\fSimSun|b0|i0;KL1(2) 300×600}"), "KL1(2) 300×600");
+        assert_eq!(clean_cad_text("第一行\\P第二行"), "第一行\n第二行");
+        assert_eq!(clean_cad_text("{\\C1;\\H2.5x;Φ8@100/200(2)}"), "Φ8@100/200(2)");
+        assert_eq!(clean_cad_text("\\U+03A68@100"), "Φ8@100");
+        // UTF-8 被 1252 误读的乱码修复；真 Latin1 不误伤
+        assert_eq!(clean_cad_text("300Ã—600"), "300×600");
+        assert_eq!(clean_cad_text("café"), "café");
+    }
+
+    #[test]
+    fn dxf_text_mtext_import_and_rebar() {
+        // 手写 DXF：LINE + TEXT(2%%C25) + MTEXT(带格式码的集中标注)
+        let dxf = concat!(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nTABLES\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nBLOCKS\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nENTITIES\n",
+            "  0\nLINE\n  8\nWALL\n 10\n0.0\n 20\n0.0\n 11\n9000.0\n 21\n0.0\n",
+            "  0\nTEXT\n  8\nREBAR\n 10\n100.0\n 20\n200.0\n 40\n300.0\n  1\n2%%C25\n",
+            "  0\nMTEXT\n  8\nREBAR\n 10\n500.0\n 20\n600.0\n 40\n300.0\n 41\n0.0\n 71\n1\n 72\n1\n",
+            "  1\n{\\fSimSun;KL1(2) 300×600}\\PΦ8@100/200(2)\n",
+            "  0\nENDSEC\n  0\nEOF\n",
+        );
+        let path = std::env::temp_dir().join("gcsp_text_import_test.dxf");
+        std::fs::write(&path, dxf).unwrap();
+        let doc = load_cad_file(&path).expect("load dxf with text");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(doc.diagnostics.text_count, 2);
+        assert_eq!(doc.text_items.len(), 2, "{:?}", doc.text_items);
+        assert_eq!(doc.text_items[0].text, "2Φ25");
+        assert_eq!((doc.text_items[0].x, doc.text_items[0].y), (100.0, 200.0));
+        assert_eq!(doc.text_items[0].layer, "REBAR");
+        assert!(doc.text_items[1].text.contains("KL1(2) 300×600"), "{:?}", doc.text_items[1]);
+        assert!(doc.text_items[1].text.contains("Φ8@100/200(2)"));
+        assert_eq!((doc.text_items[1].x, doc.text_items[1].y), (500.0, 600.0));
+        // 文字可直接喂平法解析：纵筋 + 构件截面 + 箍筋
+        let anns = parse_rebar_annotations(&doc.text_items);
+        assert_eq!(anns.len(), 3, "{anns:?}");
+        assert_eq!(anns[0].kind, RebarKind::Longitudinal);
+        assert_eq!(anns[1].kind, RebarKind::MemberSection);
+        assert_eq!(anns[2].kind, RebarKind::Stirrup);
+        // 序列化往返保留文字
+        let restored = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(restored.text_items, doc.text_items);
+    }
+
+    #[test]
+    fn old_json_text_items_default_and_demo_rebar() {
+        // 旧工程无 text_items 字段 -> 默认空
+        let doc = build_demo_drawing();
+        let mut v: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("text_items");
+        let restored = CadDocument::from_json(&v.to_string()).unwrap();
+        assert!(restored.text_items.is_empty());
+        // demo 平法文字可解析出 5 条标注
+        assert_eq!(doc.text_items.len(), 5);
+        let anns = parse_rebar_annotations(&doc.text_items);
+        assert_eq!(anns.len(), 5, "{anns:?}");
+        assert!(anns.iter().any(|a| a.member.as_deref() == Some("KL1")));
+        assert!(anns.iter().any(|a| a.kind == RebarKind::Stirrup));
     }
 }

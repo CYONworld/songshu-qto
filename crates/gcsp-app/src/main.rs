@@ -4,11 +4,12 @@ mod tray;
 
 use gcsp_cad::{
     BlockCount, CadDocument, CadRenderOptions, ComponentCategory, DrawingUnit, LayerSemantic,
-    UncertainItem, block_indices_near, build_demo_drawing, category_summaries,
-    classify_layer_category, closed_region_refs, count_blocks, layer_bounds, load_cad_file,
-    measure_closed_area_at, measure_distance, nearest_closed_region, pad_bounds,
-    region_global_number, render_cad_preview_png_with_blocks, screen_to_world, snap_point,
-    uncertain_items, view_transform,
+    RebarAnnotation, RebarKind, UncertainItem, block_indices_near, build_demo_drawing,
+    category_summaries, classify_layer_category, closed_region_refs, count_blocks, layer_bounds,
+    load_cad_file, measure_closed_area_at, measure_distance, nearest_closed_region, pad_bounds,
+    parse_rebar_annotations, rebar_unit_weight_kg_per_m, region_global_number,
+    render_cad_preview_png_with_blocks, screen_to_world, snap_point, uncertain_items,
+    view_transform,
 };
 use gcsp_core::templates::{
     DIVISION_OPTIONS, WizardKind, build_custom_project, parse_params_from_formula,
@@ -38,6 +39,12 @@ fn fmt_qty(v: f64, d: u8) -> String {
 /// 低于下限时内容会被压缩溢出到相邻行（视频问题），故所有入口统一钳制。
 const MIN_ROW_H: f64 = 34.0;
 const MAX_ROW_H: f64 = 56.0;
+
+/// 汇总页分页大小：只构建当前页 View，减少整树重建节点数。
+/// windows-reactor 0.101 的 ListView items 为 eager 构建（无 virtual_source），
+/// ItemsRepeater 虽有 VirtualSource，但需独立有界滚动视口，与汇总页
+/// 外层 ScrollViewer+卡片分组结构冲突，故用分页方案。
+const SUMMARY_PAGE_SIZE: usize = 60;
 
 /// 常用工程参数预设 (参数名, 默认值, 单位, 说明)。
 /// 参数存入 core 的 `ProjectDoc.parameters`（层高/墙厚/保温系数等），
@@ -299,6 +306,12 @@ enum AppMsg {
     ImportCadClosedRegion(String, usize, bool),
     ImportCadBlockCount(String, String),
     GenerateComponentRows,
+    // 平法钢筋识别：扫描当前图纸文字标注 / 勾选 / 确认生成钢筋行
+    ScanRebarAnnotations,
+    ToggleRebarChecked(usize),
+    SetAllRebarChecked(bool),
+    ConfirmGenerateRebarRows,
+    CloseRebarPanel,
 
     // beta.3 计算书：搜索/状态筛选/行状态/公式检查/自定义模板
     EditRowSearch(String),
@@ -344,8 +357,8 @@ enum AppMsg {
     // 汇总分组行定位：到计算书行 / 到图纸来源
     LocateSummaryRow(usize),
     LocateSummaryDrawing(usize),
-    /// 汇总页虚拟化：展开显示更多分组行
-    ShowMoreSummary,
+    /// 汇总页分页：上一页(-1)/下一页(+1)，每页只构建 60 行 View
+    SummaryPageDelta(i32),
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -414,21 +427,6 @@ fn msg_meta4(s: Rc<str>) -> AppMsg {
 fn msg_mapping_new(s: Rc<str>) -> AppMsg {
     AppMsg::EditMappingField(usize::MAX, 0, s.to_string())
 }
-fn msg_col0(v: f64) -> AppMsg {
-    AppMsg::SetColWidth(0, v)
-}
-fn msg_col1(v: f64) -> AppMsg {
-    AppMsg::SetColWidth(1, v)
-}
-fn msg_col2(v: f64) -> AppMsg {
-    AppMsg::SetColWidth(2, v)
-}
-fn msg_col4(v: f64) -> AppMsg {
-    AppMsg::SetColWidth(4, v)
-}
-fn msg_col5(v: f64) -> AppMsg {
-    AppMsg::SetColWidth(5, v)
-}
 
 fn dynamic_table_cols(cw: &[f64; 6]) -> [GridLength; 9] {
     [
@@ -457,6 +455,31 @@ fn row_source_short(row: &CalcRow) -> String {
         "仅公式".into()
     } else {
         "—".into()
+    }
+}
+
+/// 平法标注类型中文名（cad 层 RebarKind）
+#[allow(unreachable_patterns)]
+fn rebar_kind_label(kind: &RebarKind) -> &'static str {
+    match kind {
+        RebarKind::Longitudinal => "纵筋",
+        RebarKind::Stirrup => "箍筋",
+        RebarKind::MemberSection => "构件截面",
+        RebarKind::Other => "其他",
+        _ => "其他",
+    }
+}
+
+/// 置信度归一到百分数（cad 层约定 0..=1；若已是百分数则原样）
+fn rebar_confidence_pct(c: f64) -> f64 {
+    if c <= 1.0 { c * 100.0 } else { c }
+}
+
+fn fmt_rebar_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
     }
 }
 
@@ -724,10 +747,8 @@ struct GcspApp {
     /// beta.6 汇总页缓存：分组汇总在 recalc_cache 时算好排序，view 只读，
     /// 不再每帧 summarize+sort（大工程整树重建时避免重影/卡顿）
     cached_summary_entries: Vec<SummaryEntry>,
-    /// 汇总页虚拟化已展开行数上限（默认 120，点「显示更多」递增）
-    summary_show_limit: usize,
-    /// 分隔条拖拽布局应用节流时刻（beta.6 修拖拽旧帧残影）
-    last_layout_apply: Option<Instant>,
+    /// 汇总页分页页码（0 起，每页 60 行，只构建当前页 View 减整树节点）
+    summary_page: usize,
     selected_row_idx: Option<usize>,
     focus_group_idx: Option<usize>,
     focus_only: bool,
@@ -794,7 +815,11 @@ struct GcspApp {
     show_params: bool,
     /// 参数值输入草稿（与 doc.parameters 同序；打字中间态如 "3." 不回写覆盖）
     param_value_drafts: Vec<String>,
-    settings_save_at: Option<Instant>,
+    /// 平法钢筋识别结果（扫描当前图纸 text_items 得到）+ 每条勾选状态；
+    /// rebar_scanned_for 记录扫描时图纸 id，切换图纸后旧结果不展示/不生成
+    rebar_annotations: Vec<RebarAnnotation>,
+    rebar_checked: Vec<bool>,
+    rebar_scanned_for: Option<String>,
 }
 
 impl GcspApp {
@@ -843,31 +868,28 @@ impl GcspApp {
         let _ = std::fs::remove_file(Self::autosave_draft_path());
     }
 
-    /// 设置滑块高频回调节流落盘，避免每帧写文件+全量重建造成重影闪烁
-    fn save_settings_throttled(&mut self) {
-        let due = self
-            .settings_save_at
-            .map(|t| t.elapsed() >= Duration::from_millis(400))
-            .unwrap_or(true);
-        if due {
-            self.settings_save_at = Some(Instant::now());
-            tray::save_settings(&self.settings);
-        }
-    }
-
     fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool) {
-        // 关键修复：旧实现每 45ms 向 UI 线程发一条消息，每条消息都触发整棵视图树重建，
-        // 空闲时也以约 22fps 全量重渲染，导致界面卡死/未响应。
-        // 现在在后台线程内循环采样，仅当拖拽状态变化时才发消息给 UI。
+        // 关键修复：windows-reactor 每条消息整树重建。分隔条拖拽中
+        // （changed 且 finished=false）绝不向 UI 发消息——后台线程内
+        // 持续采样并吞掉中间值，布局/settings 保持不变，松手
+        // （finished=true）才发一条消息一次性应用+落盘。滚轮缩放
+        // 事件照常转发；分隔条悬停高亮仅在进/出时发一条。
         context.spawn_background(move |_| {
             let mut fast = fast;
+            let mut prev_active: Option<u8> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(if fast { 16 } else { 60 }));
                 let tick = tray::sample_edge_drag();
-                if tick.changed.is_some() || tick.active_mode != 0 || tick.wheel.is_some() {
+                let finished = matches!(tick.changed, Some((.., true)));
+                let dragging = matches!(tick.changed, Some((.., false)));
+                let hover_changed =
+                    !dragging && prev_active.map(|p| p != tick.active_mode).unwrap_or(false);
+                if finished || tick.wheel.is_some() || hover_changed {
                     return AppMsg::DragPollTick(tick);
                 }
-                fast = false;
+                prev_active = Some(tick.active_mode);
+                // 拖拽中保持快采样等松手；悬停/空闲降回慢采样
+                fast = dragging;
             }
         });
     }
@@ -1695,6 +1717,220 @@ impl GcspApp {
         );
     }
 
+    /// 钢筋平法识别：扫描当前图纸文字标注（cad 层 parse_rebar_annotations），
+    /// 结果存入状态供右侧列表勾选；无文字/无标注时状态栏明确提示。
+    fn scan_rebar_annotations(&mut self) {
+        let Some(cad) = &self.cad_doc else {
+            self.status_text = "请先导入图纸，再进行钢筋平法识别".into();
+            return;
+        };
+        let d_id = self.active_drawing_id();
+        if cad.text_items.is_empty() {
+            self.rebar_annotations.clear();
+            self.rebar_checked.clear();
+            self.rebar_scanned_for = Some(d_id);
+            self.status_text = "钢筋平法识别：当前图纸无文字标注（text_items 为空），无法识别平法钢筋；若为天正图纸，请 LCZH 导出 T3/DXF 后重新导入".into();
+            return;
+        }
+        let n_text = cad.text_items.len();
+        let anns = parse_rebar_annotations(&cad.text_items);
+        // 默认勾选纵筋/箍筋/构件截面，Other 类需人工判断默认不勾
+        self.rebar_checked = anns
+            .iter()
+            .map(|a| !matches!(&a.kind, RebarKind::Other))
+            .collect();
+        let n = anns.len();
+        let n_checked = self.rebar_checked.iter().filter(|&&c| c).count();
+        self.rebar_annotations = anns;
+        self.rebar_scanned_for = Some(d_id);
+        self.status_text = if n == 0 {
+            format!(
+                "钢筋平法识别：扫描 {n_text} 条文字，未识别到平法钢筋标注（如 4Φ20、Φ8@200、KL1 300×600）；请确认导入的是结构图且文字未被代理对象吞掉"
+            )
+        } else {
+            format!(
+                "钢筋平法识别：扫描 {n_text} 条文字，识别 {n} 条标注（默认勾选 {n_checked} 条），请在右侧列表核对勾选后点「确认生成钢筋行」"
+            )
+        };
+    }
+
+    /// 按勾选的平法标注生成钢筋计算行：纵筋 根数×长度占位×单位重；
+    /// 箍筋 按间距估根数（构件长度占位）；构件截面记录截面面积。
+    /// 长度等占位必须人工确认；重复生成先清旧 [平法识别] 行
+    /// （人工覆盖/锁定行保留，与按构件生成同一策略）。
+    fn generate_rebar_rows(&mut self) {
+        const MARK: &str = "[平法识别]";
+        let d_id = self.active_drawing_id();
+        if self.cad_doc.is_none() || self.rebar_scanned_for.as_deref() != Some(d_id.as_str()) {
+            self.status_text =
+                "钢筋平法识别：请先点「钢筋平法识别」扫描当前图纸，再确认生成".into();
+            return;
+        }
+        let selected: Vec<RebarAnnotation> = self
+            .rebar_annotations
+            .iter()
+            .zip(self.rebar_checked.iter())
+            .filter(|(_, &c)| c)
+            .map(|(a, _)| a.clone())
+            .collect();
+        if selected.is_empty() {
+            self.status_text =
+                "钢筋平法识别：未勾选任何标注，未生成钢筋行（可在列表中勾选或点全选）".into();
+            return;
+        }
+        self.push_undo();
+        let retained_manual = self
+            .doc
+            .rows
+            .iter()
+            .filter(|r| r.note.contains(MARK) && r.requires_manual_confirm())
+            .count();
+        self.doc
+            .rows
+            .retain(|r| !r.note.contains(MARK) || r.requires_manual_confirm());
+        let active_floor = self
+            .active_drawing_idx
+            .and_then(|i| self.doc.drawings.get(i))
+            .map(|d| d.floor.trim().to_string())
+            .unwrap_or_default();
+        let mut rows: Vec<CalcRow> = Vec::new();
+        let mut grp = CalcRow::group(0, Specialty::Rebar, "钢筋平法识别（自动生成）");
+        grp.note = format!(
+            "{MARK} 来源图纸 {d_id} 文字标注；长度/根数/箍筋单根长为占位，必须人工确认后修改公式，重复生成自动替换旧行"
+        );
+        rows.push(grp);
+        for ann in &selected {
+            let member = ann
+                .member
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty());
+            let prefix = member.map(|m| format!("{m} ")).unwrap_or_default();
+            let dia = ann.diameter_mm.filter(|v| v.is_finite() && *v > 0.0);
+            let dia_txt = dia
+                .map(|d| format!("Φ{}", fmt_rebar_num(d)))
+                .unwrap_or_else(|| "Φ?".into());
+            // 无直径时以 Φ10 单位重占位并在备注标明，避免公式为 0 被误当已算
+            let unit_weight = dia.map(rebar_unit_weight_kg_per_m).unwrap_or(0.617);
+            let mut extra = String::new();
+            if dia.is_none() && !matches!(&ann.kind, RebarKind::MemberSection) {
+                extra.push_str("；直径未识别，单位重按 Φ10 占位请按实际改");
+            }
+            let (name, formula, unit) = match &ann.kind {
+                RebarKind::Longitudinal => {
+                    let count = ann.count.filter(|&c| c > 0);
+                    if count.is_none() {
+                        extra.push_str("；根数未识别按 1 根占位请按实际改");
+                    }
+                    (
+                        format!("{prefix}纵筋 {dia_txt}（{}）", ann.raw),
+                        format!(
+                            "{}[根数]*1[单根长度m,请按实际改]*{unit_weight:.3}[{dia_txt}单位重kg/m]",
+                            count.unwrap_or(1)
+                        ),
+                        "kg",
+                    )
+                }
+                RebarKind::Stirrup => {
+                    let spacing = ann
+                        .spacing_mm
+                        .map(|(dense, _)| dense)
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                    if spacing.is_none() {
+                        extra.push_str("；间距未识别按 200mm 占位请按实际改");
+                    }
+                    extra.push_str("；箍筋根数按构件长度/间距+1 估算，加密区未计请人工核对");
+                    (
+                        format!(
+                            "{prefix}箍筋 {dia_txt}@{}（{}）",
+                            fmt_rebar_num(spacing.unwrap_or(200.0)),
+                            ann.raw
+                        ),
+                        format!(
+                            "(1[构件长度m,请按实际改]*1000/{}[间距mm]+1[根数估算])*1[单根箍筋长度m,请按实际改]*{unit_weight:.3}[{dia_txt}单位重kg/m]",
+                            fmt_rebar_num(spacing.unwrap_or(200.0))
+                        ),
+                        "kg",
+                    )
+                }
+                RebarKind::MemberSection => match ann.section_mm {
+                    Some((b, h)) => (
+                        format!(
+                            "{prefix}构件截面 {}×{}（{}）",
+                            fmt_rebar_num(b),
+                            fmt_rebar_num(h),
+                            ann.raw
+                        ),
+                        format!(
+                            "{}[截面宽mm]*{}[截面高mm]/1000000",
+                            fmt_rebar_num(b),
+                            fmt_rebar_num(h)
+                        ),
+                        "m²",
+                    ),
+                    None => {
+                        extra.push_str("；截面尺寸未识别请按实际填写");
+                        (
+                            format!("{prefix}构件截面（{}）", ann.raw),
+                            "0[截面待填,请按实际改]".into(),
+                            "m²",
+                        )
+                    }
+                },
+                _ => {
+                    extra.push_str("；未分类标注，公式请按实际填写");
+                    (
+                        format!("{prefix}钢筋标注（{}）", ann.raw),
+                        "0[请按实际填写公式]".into(),
+                        "kg",
+                    )
+                }
+            };
+            let spans_txt = ann
+                .spans
+                .map(|sp| format!("；跨数 {sp}"))
+                .unwrap_or_default();
+            let ann_note = if ann.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!("；识别备注：{}", ann.note.trim())
+            };
+            let mut row = CalcRow::item(
+                1,
+                Specialty::Rebar,
+                "",
+                name,
+                formula,
+                "1",
+                unit,
+                format!(
+                    "{MARK} 来源图纸 {d_id} 文字标注「{}」图层[{}] 置信度{:.0}%{spans_txt}{ann_note}；长度需人工确认{extra}",
+                    ann.raw,
+                    ann.layer,
+                    rebar_confidence_pct(ann.confidence)
+                ),
+            );
+            row.source_label = Some(format!("{d_id} / 平法标注「{}」", ann.raw));
+            row.floor = active_floor.clone();
+            rows.push(row);
+        }
+        let item_cnt = selected.len();
+        let start = self.doc.rows.len();
+        self.doc.rows.extend(rows);
+        self.selected_row_idx = Some(start);
+        self.tab = WorkspaceTab::TreeTable;
+        self.recalc_cache();
+        self.load_row_into_draft(start);
+        self.status_text = format!(
+            "已按平法识别生成钢筋行 {item_cnt} 项（旧 [平法识别] 行已替换{}）；公式中长度/根数为占位，请逐行人工确认修改",
+            if retained_manual > 0 {
+                format!("，{retained_manual} 条人工覆盖/锁定旧行保留待处理")
+            } else {
+                String::new()
+            }
+        );
+    }
+
     /// 按构件生成计算式：墙/柱/梁/门窗/其他分类汇总量测 -> 分组行，
     /// 公式引用量测变量 + 可编辑参数占位（墙高/墙厚/柱高…注释说明）。
     /// 重复生成先清除旧的自动生成行（备注标记），量测记录复用更新不堆叠。
@@ -2281,8 +2517,7 @@ impl Component for GcspApp {
             is_dirty: false,
             cached_evals: Vec::new(),
             cached_summary_entries: Vec::new(),
-            summary_show_limit: 120,
-            last_layout_apply: None,
+            summary_page: 0,
             cached_summary: String::new(),
             selected_row_idx: Some(2),
             focus_group_idx: None,
@@ -2335,7 +2570,9 @@ impl Component for GcspApp {
             sidebar_collapsed: false,
             show_params: false,
             param_value_drafts: Vec::new(),
-            settings_save_at: None,
+            rebar_annotations: Vec::new(),
+            rebar_checked: Vec::new(),
+            rebar_scanned_for: None,
         };
         app.recalc_cache();
         app.load_row_into_draft(2);
@@ -2358,32 +2595,26 @@ impl Component for GcspApp {
                 tray::sync_layout_snapshot(&self.settings, self.show_settings);
             }
             AppMsg::DragPollTick(tick) => {
+                // 拖拽中（finished=false）的 tick 只可能因滚轮事件被转发：
+                // 不应用布局、不改 settings、不写状态文本，避免整树重建重影；
+                // 松手 finished 一次性应用 + 落盘 + 同步 tray 布局快照。
                 let mut fast = tick.active_mode != 0;
                 if self.active_drag_edge != tick.active_mode {
                     self.active_drag_edge = tick.active_mode;
                 }
                 if let Some((lw, rw, pct, dh, finished)) = tick.changed {
-                    // beta.6 修拖拽残影：布局变化节流到约 30fps 且忽略 <1px 微动，
-                    // 减少整树重建频率；松手（finished）必应用并落盘。
-                    let delta = (lw - self.settings.left_width).abs()
-                        + (rw - self.settings.right_width).abs()
-                        + (pct - self.settings.left_tree_pct).abs()
-                        + (dh - self.settings.detail_height).abs();
-                    let due = self
-                        .last_layout_apply
-                        .map(|t| t.elapsed() >= Duration::from_millis(33))
-                        .unwrap_or(true);
-                    if finished || (due && delta >= 1.0) {
-                        self.last_layout_apply = Some(Instant::now());
+                    if finished {
                         self.settings.left_width = lw;
                         self.settings.right_width = rw;
                         self.settings.left_tree_pct = pct;
                         self.settings.detail_height = dh;
+                        tray::save_settings(&self.settings);
+                        tray::sync_layout_snapshot(
+                            &self.settings,
+                            self.show_settings || self.show_new_proj_bar,
+                        );
                     }
                     fast = !finished;
-                    if finished {
-                        tray::save_settings(&self.settings);
-                    }
                 }
                 if let Some((delta, _cx, _cy)) = tick.wheel {
                     if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
@@ -2459,16 +2690,18 @@ impl Component for GcspApp {
                 tray::save_settings(&self.settings);
                 tray::sync_layout_snapshot(&self.settings, self.show_settings);
             }
+            // 步进按钮点击才发一条消息：应用目标值并立即落盘（无滑块高频回调）
             AppMsg::SetRowHeight(h) => {
                 // 行高下限：再小文字/编辑框会被压缩溢出重叠（视频问题）
                 self.settings.row_height = h.clamp(MIN_ROW_H, MAX_ROW_H);
-                self.save_settings_throttled();
+                tray::save_settings(&self.settings);
             }
             AppMsg::SetColWidth(idx, w) => {
                 if idx < 6 {
                     let min_w = [56.0, 110.0, 180.0, 86.0, 78.0, 64.0][idx];
-                    self.settings.col_widths[idx] = w.clamp(min_w, 680.0);
-                    self.save_settings_throttled();
+                    let max_w = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0][idx];
+                    self.settings.col_widths[idx] = w.clamp(min_w, max_w);
+                    tray::save_settings(&self.settings);
                 }
             }
             AppMsg::SwitchTab(t) => {
@@ -2842,8 +3075,11 @@ impl Component for GcspApp {
             AppMsg::DeleteProjectParam(idx) => {
                 self.delete_project_param(idx);
             }
-            AppMsg::ShowMoreSummary => {
-                self.summary_show_limit = self.summary_show_limit.saturating_add(200);
+            AppMsg::SummaryPageDelta(delta) => {
+                let total = self.cached_summary_entries.len();
+                let page_count = total.div_ceil(SUMMARY_PAGE_SIZE).max(1);
+                let cur = self.summary_page.min(page_count - 1) as i64;
+                self.summary_page = (cur + delta as i64).clamp(0, page_count as i64 - 1) as usize;
             }
             AppMsg::LocateSummaryRow(idx) => {
                 if idx < self.doc.rows.len() {
@@ -3060,6 +3296,9 @@ impl Component for GcspApp {
                 self.update(AppMsg::CadLoaded(Ok(build_demo_drawing())), context);
             }
             AppMsg::CadLoaded(Ok(cad)) => {
+                self.rebar_annotations.clear();
+                self.rebar_checked.clear();
+                self.rebar_scanned_for = None;
                 self.push_undo();
                 let d_id = format!("D{:02}", self.doc.drawings.len() + 1);
                 let payload_json = cad.to_json().unwrap_or_default();
@@ -3106,6 +3345,9 @@ impl Component for GcspApp {
             }
             AppMsg::CadLoaded(Err(e)) => self.status_text = e,
             AppMsg::SelectSavedDrawing(idx) => {
+                self.rebar_annotations.clear();
+                self.rebar_checked.clear();
+                self.rebar_scanned_for = None;
                 self.cad_highlight_layer = None;
                 self.restore_drawing_at(idx);
             }
@@ -3320,6 +3562,23 @@ impl Component for GcspApp {
             }
             AppMsg::GenerateComponentRows => {
                 self.generate_component_rows();
+            }
+            AppMsg::ScanRebarAnnotations => self.scan_rebar_annotations(),
+            AppMsg::ToggleRebarChecked(i) => {
+                if let Some(c) = self.rebar_checked.get_mut(i) {
+                    *c = !*c;
+                }
+            }
+            AppMsg::SetAllRebarChecked(on) => {
+                for c in &mut self.rebar_checked {
+                    *c = on;
+                }
+            }
+            AppMsg::ConfirmGenerateRebarRows => self.generate_rebar_rows(),
+            AppMsg::CloseRebarPanel => {
+                self.rebar_annotations.clear();
+                self.rebar_checked.clear();
+                self.rebar_scanned_for = None;
             }
             AppMsg::ImportCadLayerLength(lname) => {
                 let scale = self.cad_scale_len();
@@ -4015,7 +4274,11 @@ impl Component for GcspApp {
                 } else if let Some((idx, start_x, start_w)) = self.col_drag {
                     let min_w = [56.0, 110.0, 180.0, 86.0, 78.0, 64.0][idx];
                     let max_w = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0][idx];
-                    self.settings.col_widths[idx] = (start_w + (x - start_x)).clamp(min_w, max_w);
+                    // beta.7 重影：列宽量化到 4px 步进，微动不触发整树重建
+                    let w = ((start_w + (x - start_x)).clamp(min_w, max_w) / 4.0).round() * 4.0;
+                    if (w - self.settings.col_widths[idx]).abs() >= 4.0 {
+                        self.settings.col_widths[idx] = w;
+                    }
                 }
             }
             AppMsg::ColDragReleased => {
@@ -4167,7 +4430,7 @@ impl Component for GcspApp {
         let pal = ThemePalette::for_mode(self.settings.is_dark);
         // 主题色同步（修深色切换整屏变暗文字不可见）：同一帧把窗口
         // RequestedTheme + 标题栏主题切到与调色板一致，原生控件
-        // （TextBox/ComboBox/Slider/滚动条/Button 状态色）随之切换，
+        // （TextBox/ComboBox/滚动条/Button 状态色）随之切换，
         // 不再出现深色背景配浅色主题文字的中间态。
         context.window_visuals(WindowVisuals::new().theme(if self.settings.is_dark {
             WindowTheme::Dark
@@ -4395,10 +4658,24 @@ impl Component for GcspApp {
         )
         .grid_row(0);
 
+        // 面板展开固定行高：设置/新建/确认条所在行给固定 Pixel 高，
+        // 展开时高度恒定不随内容压缩下方表格（表格行 Star 只在展开/
+        // 收起瞬间变化一次）；收起为 0 不留空白占位（取舍：不常驻
+        // 预留 96px）。sub_h 优先级与 sub_bar 内容优先级一致，
+        // 内容超出固定高时裁剪（height=min=max 锁定）。
+        let sub_h = if self.pending_unsaved.is_some() {
+            64.0
+        } else if self.show_new_proj_bar {
+            104.0
+        } else if self.show_settings {
+            96.0
+        } else {
+            0.0
+        };
         let sub_bar: Grid = if self.pending_unsaved.is_some() {
             // v1.2.0: 未保存拦截确认条
             round_card(
-                pal.grp1_bg, pal.warn, Thickness::new(12.0, 8.0, 12.0, 8.0), 8.0,
+                pal.grp1_bg, pal.warn, Thickness::new(12.0, 6.0, 12.0, 6.0), 8.0,
                 Grid::new().columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]).column_spacing(8.0).children((
                     TextBlock::new().text("⚠ 当前工程有未保存修改，草稿已自动保存。继续将放弃未保存内容（可从草稿文件恢复），确定吗？").text_wrapping(TextWrapping::Wrap).foreground(Brush::Solid(pal.warn)).font_size(12.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
                     Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 5.0, 10.0, 5.0)).content(btn_txt("放弃未保存并继续", pal.text_acc)).on_click(context.message(AppMsg::ConfirmDiscardPending)).grid_column(1),
@@ -4449,23 +4726,45 @@ impl Component for GcspApp {
                         Button::new().background(Brush::Solid(if (row_h - 44.0).abs() < 1.5 { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("宽松", pal.text_pri)).on_click(context.message(AppMsg::SetRowHeight(44.0))),
                         Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("重置尺寸", pal.text_acc)).on_click(context.message(AppMsg::ResetPanelSizes)),
                     )),
-                    Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Star(1.0)]).column_spacing(6.0).children((
-                        TextBlock::new().text("行高").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
-                        Slider::new().minimum(MIN_ROW_H).maximum(MAX_ROW_H).value(row_h).on_value_changed(context.callback(AppMsg::SetRowHeight)).grid_column(1),
-                        TextBlock::new().text("编号宽").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(2),
-                        Slider::new().minimum(56.0).maximum(140.0).value(self.settings.col_widths[0]).on_value_changed(context.callback(msg_col0)).grid_column(3),
-                        TextBlock::new().text("名称宽").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(4),
-                        Slider::new().minimum(110.0).maximum(360.0).value(self.settings.col_widths[1]).on_value_changed(context.callback(msg_col1)).grid_column(5),
-                        TextBlock::new().text("公式宽").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(6),
-                        Slider::new().minimum(180.0).maximum(680.0).value(self.settings.col_widths[2]).on_value_changed(context.callback(msg_col2)).grid_column(7),
-                        TextBlock::new().text("工程量").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(8),
-                        Slider::new().minimum(78.0).maximum(180.0).value(self.settings.col_widths[4]).on_value_changed(context.callback(msg_col4)).grid_column(9),
-                        TextBlock::new().text("代码宽").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(10),
-                        Slider::new().minimum(64.0).maximum(140.0).value(self.settings.col_widths[5]).on_value_changed(context.callback(msg_col5)).grid_column(11),
-                    )),
+                    // 步进按钮组（替代 Slider）：点击才发一条消息应用+落盘，
+                    // 彻底消除滑块拖动高频回调导致的整树重建重影
+                    {
+                        let stepper = |label: &str, value: f64, min_v: f64, max_v: f64, minus: AppMsg, plus: AppMsg, col: i32| -> View {
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(3.0).grid_column(col).children((
+                                TextBlock::new().text(label).foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(7.0, 3.0, 7.0, 3.0)).is_enabled(value > min_v + 0.5)
+                                    .content(btn_txt_small("−", pal.text_pri)).on_click(context.message(minus)),
+                                TextBlock::new().text(format!("{value:.0}")).foreground(fg_pri.clone()).font_size(12.0)
+                                    .min_width(34.0).horizontal_alignment(HorizontalAlignment::Center).vertical_alignment(VerticalAlignment::Center),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(7.0, 3.0, 7.0, 3.0)).is_enabled(value < max_v - 0.5)
+                                    .content(btn_txt_small("+", pal.text_pri)).on_click(context.message(plus)),
+                            )).into()
+                        };
+                        let cw = self.settings.col_widths;
+                        Grid::new().columns([GridLength::Star(1.0), GridLength::Star(1.0), GridLength::Star(1.0), GridLength::Star(1.0), GridLength::Star(1.0), GridLength::Star(1.0)]).column_spacing(6.0).children(vec![
+                            stepper("行高", row_h, MIN_ROW_H, MAX_ROW_H,
+                                AppMsg::SetRowHeight((row_h - 2.0).clamp(MIN_ROW_H, MAX_ROW_H)),
+                                AppMsg::SetRowHeight((row_h + 2.0).clamp(MIN_ROW_H, MAX_ROW_H)), 0),
+                            stepper("编号宽", cw[0], 56.0, 140.0,
+                                AppMsg::SetColWidth(0, (cw[0] - 10.0).clamp(56.0, 140.0)),
+                                AppMsg::SetColWidth(0, (cw[0] + 10.0).clamp(56.0, 140.0)), 1),
+                            stepper("名称宽", cw[1], 110.0, 360.0,
+                                AppMsg::SetColWidth(1, (cw[1] - 10.0).clamp(110.0, 360.0)),
+                                AppMsg::SetColWidth(1, (cw[1] + 10.0).clamp(110.0, 360.0)), 2),
+                            stepper("公式宽", cw[2], 180.0, 680.0,
+                                AppMsg::SetColWidth(2, (cw[2] - 10.0).clamp(180.0, 680.0)),
+                                AppMsg::SetColWidth(2, (cw[2] + 10.0).clamp(180.0, 680.0)), 3),
+                            stepper("工程量", cw[4], 78.0, 180.0,
+                                AppMsg::SetColWidth(4, (cw[4] - 10.0).clamp(78.0, 180.0)),
+                                AppMsg::SetColWidth(4, (cw[4] + 10.0).clamp(78.0, 180.0)), 4),
+                            stepper("代码宽", cw[5], 64.0, 140.0,
+                                AppMsg::SetColWidth(5, (cw[5] - 10.0).clamp(64.0, 140.0)),
+                                AppMsg::SetColWidth(5, (cw[5] + 10.0).clamp(64.0, 140.0)), 5),
+                        ])
+                    },
                 )),
             )
-        } else { Grid::new() }.grid_row(1);
+        } else { Grid::new() }.height(sub_h).min_height(sub_h).max_height(sub_h).grid_row(1);
 
         // 2. 左侧栏：工程目录树（支持折叠+显示明细）+ 图纸集列表 + 常用常量
         let mut tree_nav_btns: Vec<View> = Vec::new();
@@ -5262,8 +5561,46 @@ impl Component for GcspApp {
                 }
 
                 // 分组汇总：读 recalc_cache 缓存（已按楼层→专业→清单项排序），
-                // view 不再每帧重算；虚拟化只渲染 summary_show_limit 行。
+                // view 不再每帧重算；分页只构建当前页 60 行 View，
+                // 减少整树重建节点（ListView 为 eager 构建、ItemsRepeater
+                // 需独立滚动视口与本页卡片结构冲突，故分页，见常量注释）。
                 let entries = &self.cached_summary_entries;
+                let total_entries = entries.len();
+                let page_count = total_entries.div_ceil(SUMMARY_PAGE_SIZE).max(1);
+                let page = self.summary_page.min(page_count - 1);
+                let page_start = page * SUMMARY_PAGE_SIZE;
+                let page_end = (page_start + SUMMARY_PAGE_SIZE).min(total_entries);
+                let page_entries = &entries[page_start..page_end];
+                let pager = |pal: &ThemePalette| -> View {
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .children((
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_bg))
+                                .is_enabled(page > 0)
+                                .content(btn_txt_small("上一页", pal.text_pri))
+                                .on_click(context.message(AppMsg::SummaryPageDelta(-1))),
+                            TextBlock::new()
+                                .text(format!(
+                                    "第 {}/{} 页 · 共 {} 个清单项 · 本页 {}–{}",
+                                    page + 1,
+                                    page_count,
+                                    total_entries,
+                                    if total_entries == 0 { 0 } else { page_start + 1 },
+                                    page_end
+                                ))
+                                .foreground(fg_mut.clone())
+                                .font_size(11.5)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_bg))
+                                .is_enabled(page + 1 < page_count)
+                                .content(btn_txt_small("下一页", pal.text_pri))
+                                .on_click(context.message(AppMsg::SummaryPageDelta(1))),
+                        ))
+                        .into()
+                };
                 let spec_of = |e: &gcsp_core::SummaryEntry| {
                     e.row_indices
                         .first()
@@ -5285,10 +5622,12 @@ impl Component for GcspApp {
                             .font_size(12.5)
                             .into(),
                     );
+                } else {
+                    group_items.push(pager(&pal));
                 }
                 let mut last_floor = String::new();
                 let mut last_spec = String::new();
-                for entry in entries.iter().take(self.summary_show_limit) {
+                for entry in page_entries {
                     if entry.floor != last_floor {
                         last_floor = entry.floor.clone();
                         last_spec.clear();
@@ -5400,28 +5739,8 @@ impl Component for GcspApp {
                             .into(),
                     );
                 }
-                if entries.len() > self.summary_show_limit {
-                    group_items.push(
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(6.0)
-                            .children((
-                                TextBlock::new()
-                                    .text(format!(
-                                        "（共 {} 个清单项，已显示前 {} 个）",
-                                        entries.len(),
-                                        self.summary_show_limit
-                                    ))
-                                    .foreground(fg_mut.clone())
-                                    .font_size(11.0)
-                                    .vertical_alignment(VerticalAlignment::Center),
-                                Button::new()
-                                    .background(Brush::Solid(pal.btn_bg))
-                                    .content(btn_txt_small("显示更多", pal.text_acc))
-                                    .on_click(context.message(AppMsg::ShowMoreSummary)),
-                            ))
-                            .into(),
-                    );
+                if page_count > 1 {
+                    group_items.push(pager(&pal));
                 }
 
                 let errs = self.check_issues.iter().filter(|i| i.is_error()).count();
@@ -5522,6 +5841,7 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, -0.18))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除高亮", pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("⚙ 按构件生成计算式", pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("重新导入(差异对比)", pal.text_pri)).on_click(context.message(AppMsg::PickReimportCad)),
                             )),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
@@ -5620,6 +5940,83 @@ impl Component for GcspApp {
                     let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((canvas_click,))).grid_column(0);
 
                     let mut extract_items: Vec<View> = Vec::new();
+                    // ---- 平法钢筋识别结果（扫描后置顶展示，勾选后确认生成） ----
+                    if self.rebar_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
+                        let n_checked = self.rebar_checked.iter().filter(|&&c| c).count();
+                        let mut items: Vec<View> = vec![
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                TextBlock::new().text(format!("钢筋平法识别（{} 条，已勾选 {}）", self.rebar_annotations.len(), n_checked))
+                                    .foreground(fg_acc.clone()).font_size(12.5).vertical_alignment(VerticalAlignment::Center),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("全选", pal.text_pri))
+                                    .on_click(context.message(AppMsg::SetAllRebarChecked(true))),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("全不选", pal.text_pri))
+                                    .on_click(context.message(AppMsg::SetAllRebarChecked(false))),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("关闭", pal.text_pri))
+                                    .on_click(context.message(AppMsg::CloseRebarPanel)),
+                            )).into(),
+                        ];
+                        if self.rebar_annotations.is_empty() {
+                            items.push(TextBlock::new()
+                                .text("未识别到平法钢筋标注（或当前图纸无文字标注），详见状态栏提示")
+                                .foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
+                        }
+                        for (ai, ann) in self.rebar_annotations.iter().take(100).enumerate() {
+                            let checked = self.rebar_checked.get(ai).copied().unwrap_or(false);
+                            let mut detail: Vec<String> = vec![format!("[{}] {}", rebar_kind_label(&ann.kind), ann.raw)];
+                            if let Some(m) = ann.member.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                                detail.push(format!("构件 {m}"));
+                            }
+                            if let Some(c) = ann.count.filter(|&c| c > 0) {
+                                detail.push(format!("{c} 根"));
+                            }
+                            if let Some(dia) = ann.diameter_mm.filter(|v| *v > 0.0) {
+                                detail.push(format!("Φ{}", fmt_rebar_num(dia)));
+                            }
+                            if let Some((dense, sparse)) = ann.spacing_mm {
+                                match sparse {
+                                    Some(sparse) => detail.push(format!(
+                                        "@{}/{}",
+                                        fmt_rebar_num(dense),
+                                        fmt_rebar_num(sparse)
+                                    )),
+                                    None => detail.push(format!("@{}", fmt_rebar_num(dense))),
+                                }
+                            }
+                            if let Some((b, h)) = ann.section_mm {
+                                detail.push(format!("截面 {}×{}", fmt_rebar_num(b), fmt_rebar_num(h)));
+                            }
+                            if let Some(spans) = ann.spans {
+                                detail.push(format!("{spans} 跨"));
+                            }
+                            detail.push(format!("置信度 {:.0}%", rebar_confidence_pct(ann.confidence)));
+                            detail.push(format!("图层[{}]", ann.layer));
+                            items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                Button::new().background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                    .content(btn_txt_small(if checked { "☑" } else { "☐" }, if checked { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::ToggleRebarChecked(ai))),
+                                TextBlock::new().text(detail.join(" · "))
+                                    .foreground(if checked { fg_pri.clone() } else { fg_mut.clone() })
+                                    .font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
+                            )).into());
+                        }
+                        if self.rebar_annotations.len() > 100 {
+                            items.push(TextBlock::new()
+                                .text(format!("（共 {} 条，只显示前 100 条；其余保持默认勾选状态，可用全选/全不选调整）", self.rebar_annotations.len()))
+                                .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
+                        }
+                        if !self.rebar_annotations.is_empty() {
+                            items.push(Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
+                                .background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+                                .content(btn_txt(&format!("确认生成钢筋行（{n_checked} 条）"), pal.text_acc))
+                                .on_click(context.message(AppMsg::ConfirmGenerateRebarRows)).into());
+                            items.push(TextBlock::new()
+                                .text("生成公式中单根长度/构件长度为占位 1m，必须人工确认修改；重复生成自动替换旧 [平法识别] 行")
+                                .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
+                        }
+                        extract_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                            StackPanel::new().spacing(4.0).children(items)).into());
+                    }
                     // ---- 右侧三段式 ① 选中对象卡 ----
                     {
                         let sel_txt = match &self.cad_selected_region {
@@ -6329,15 +6726,7 @@ impl Component for GcspApp {
             Border::new().grid_column(3)
         };
 
-        let sub_h = if self.show_settings {
-            96.0
-        } else if self.show_new_proj_bar {
-            104.0
-        } else if self.pending_unsaved.is_some() {
-            52.0
-        } else {
-            0.0
-        };
+        // sub_h 已在 sub_bar 处按固定 Pixel 高算好（见上方说明）
         let root_grid = Grid::new()
             .rows([
                 GridLength::Auto,

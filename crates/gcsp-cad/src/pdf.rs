@@ -7,14 +7,19 @@
 //! - PDF 没有真实图纸比例：scale 暂记 0.001（mm），unit_source=Inferred，
 //!   note 明确提示须两点校准/手动比例后才能算量。
 //! - 图层按「颜色+线宽」分组命名，如 PDF-红-0.50（线宽单位 pt，含 CTM 缩放）。
-//! - 只解析路径/颜色/线宽/变换与图片 XObject 检测；文字不转几何（仅计数），
-//!   裁剪路径（W/W*）、虚线、透明度、页面 /Rotate、填充图案不处理。
+//! - 文字（Tj/TJ/'/"）提取内容+位置存入 CadDocument.text_items（图层「PDF文字」），
+//!   不转几何；字符串尝试 UTF-16BE/UTF-8/Latin1 解码（子集字体无 ToUnicode 时
+//!   可能为乱码，平法解析置信度会自然降低，需人工确认）。
+//! - 页面 /Rotate（可继承，归一化 0/90/180/270）已处理：几何与文字变换到
+//!   旋转后页面坐标；CropBox（无则 MediaBox）外几何裁掉（线段 Liang-Barsky、
+//!   闭合多边形 Sutherland–Hodgman）。
+//! - 裁剪路径（W/W*）、虚线、透明度、填充图案不处理。
 //! - 无矢量路径但有图片（扫描件）直接报错，提示转 DXF，不做 OCR/矢量化。
 
 use crate::{
     calc_poly_metrics, classify_layer_semantic, points_bounds, polygon_centroid,
-    robust_view_bounds, CadDocument, CadPrimitive, ClosedRegionItem, ImportDiagnostics,
-    LayerStat, UnitSource,
+    robust_view_bounds, CadDocument, CadPrimitive, CadTextItem, ClosedRegionItem,
+    ImportDiagnostics, LayerStat, UnitSource, MAX_CAD_TEXT_ITEMS,
 };
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -108,6 +113,13 @@ struct Interp<'a> {
     painted: Vec<PaintedPath>,
     image_count: usize,
     text_count: usize,
+    /// 已提取文字（内容, 页面空间 pt 坐标），上限 MAX_CAD_TEXT_ITEMS
+    texts: Vec<(String, Pt)>,
+    /// 文本矩阵 / 行矩阵 / 行距 / 字号（文字定位用，近似）
+    text_matrix: Matrix,
+    text_line_matrix: Matrix,
+    text_leading: f64,
+    font_size: f64,
     unsupported_count: usize,
     form_stack: Vec<ObjectId>,
     form_depth: usize,
@@ -198,6 +210,80 @@ fn lookup_resource<'a>(
     None
 }
 
+/// PDF 字符串字节解码：BOM/零字节分布判 UTF-16BE/LE，其次 UTF-8，最后 Latin1。
+/// 无 ToUnicode 的子集字体编码不在此列（可能乱码，属已知限制）。
+fn decode_pdf_string(bytes: &[u8]) -> String {
+    let cleaned = |s: String| -> String {
+        s.chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]])).collect();
+        return cleaned(String::from_utf16_lossy(&units));
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+        return cleaned(String::from_utf16_lossy(&units));
+    }
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        let pairs = bytes.len() / 2;
+        let be_zeros = bytes.chunks_exact(2).filter(|p| p[0] == 0 && p[1] != 0).count();
+        let le_zeros = bytes.chunks_exact(2).filter(|p| p[1] == 0 && p[0] != 0).count();
+        if be_zeros * 5 >= pairs * 3 {
+            let units: Vec<u16> = bytes.chunks_exact(2)
+                .map(|p| u16::from_be_bytes([p[0], p[1]])).collect();
+            return cleaned(String::from_utf16_lossy(&units));
+        }
+        if le_zeros * 5 >= pairs * 3 {
+            let units: Vec<u16> = bytes.chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            return cleaned(String::from_utf16_lossy(&units));
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return cleaned(s.to_string());
+    }
+    cleaned(bytes.iter().map(|b| *b as char).collect())
+}
+
+/// 从文字显示操作的操作数提取字符串：Tj/' 取字符串， " 取最后一个字符串，
+/// TJ 数组拼接各字符串（大负字距调整视为词间空格）。
+fn extract_show_text(operator: &str, operands: &[Object]) -> Option<String> {
+    let as_text = |o: &Object| -> Option<String> {
+        match o {
+            Object::String(bytes, _) => Some(decode_pdf_string(bytes)),
+            _ => None,
+        }
+    };
+    match operator {
+        "TJ" => {
+            let arr = operands.first()?.as_array().ok()?;
+            let mut out = String::new();
+            for o in arr {
+                match o {
+                    Object::String(bytes, _) => out.push_str(&decode_pdf_string(bytes)),
+                    _ => {
+                        if let Ok(adj) = o.as_float_f64() {
+                            if adj < -200.0 && !out.ends_with(' ') && !out.is_empty() {
+                                out.push(' ');
+                            }
+                        }
+                    }
+                }
+            }
+            let out = out.trim().to_string();
+            if out.is_empty() { None } else { Some(out) }
+        }
+        "\"" => operands.iter().rev().find_map(as_text).filter(|s| !s.is_empty()),
+        _ => operands.iter().find_map(as_text).filter(|s| !s.is_empty()),
+    }
+}
+
 impl<'a> Interp<'a> {
     fn new(doc: &'a Document) -> Self {
         Self {
@@ -210,6 +296,11 @@ impl<'a> Interp<'a> {
             painted: Vec::new(),
             image_count: 0,
             text_count: 0,
+            texts: Vec::new(),
+            text_matrix: Matrix::IDENTITY,
+            text_line_matrix: Matrix::IDENTITY,
+            text_leading: 0.0,
+            font_size: 0.0,
             unsupported_count: 0,
             form_stack: Vec::new(),
             form_depth: 0,
@@ -218,6 +309,31 @@ impl<'a> Interp<'a> {
 
     fn xform(&self, x: f64, y: f64) -> Pt {
         self.state.ctm.apply(x, y)
+    }
+
+    /// Td 语义（近似）：行矩阵原点按文本空间偏移 (tx, ty) 移动
+    fn text_move(&mut self, tx: f64, ty: f64) {
+        let (e, f) = self.text_line_matrix.apply(tx, ty);
+        self.text_line_matrix.e = e;
+        self.text_line_matrix.f = f;
+        self.text_matrix = self.text_line_matrix;
+    }
+
+    /// 显示一段文字：记录内容与当前文本原点（页面空间 pt），并粗略推进原点
+    fn show_text(&mut self, operator: &str, operands: &[Object]) {
+        self.text_count += 1;
+        let Some(text) = extract_show_text(operator, operands) else { return };
+        let pos = self.state.ctm.apply(self.text_matrix.e, self.text_matrix.f);
+        if pos.0.is_finite() && pos.1.is_finite() && self.texts.len() < MAX_CAD_TEXT_ITEMS {
+            self.texts.push((text.clone(), pos));
+        }
+        // 推进：字宽未知，按 0.5×字号/字符粗估（只影响同行后续文字的近似位置）
+        if self.font_size > 0.0 {
+            let dx = text.chars().count() as f64 * self.font_size * 0.5;
+            let (e, f) = self.text_matrix.apply(dx, 0.0);
+            self.text_matrix.e = e;
+            self.text_matrix.f = f;
+        }
     }
 
     fn push_pt(sub: &mut Subpath, p: Pt) {
@@ -584,14 +700,61 @@ impl<'a> Interp<'a> {
                     // 内联图片（lopdf 把 BI..ID..EI 解成一个 BI 操作）
                     self.image_count += 1;
                 }
-                "Tj" | "TJ" | "'" | "\"" => {
-                    self.text_count += 1;
+                // ---- 文字状态与显示（内容+位置提取，不转几何）----
+                "BT" => {
+                    self.text_matrix = Matrix::IDENTITY;
+                    self.text_line_matrix = Matrix::IDENTITY;
+                }
+                "Td" => {
+                    if let Some(v) = nums_exact(operands, 2) {
+                        self.text_move(v[0], v[1]);
+                    }
+                }
+                "TD" => {
+                    if let Some(v) = nums_exact(operands, 2) {
+                        self.text_leading = -v[1];
+                        self.text_move(v[0], v[1]);
+                    }
+                }
+                "Tm" => {
+                    if let Some(v) = nums_exact(operands, 6) {
+                        let m = Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] };
+                        self.text_matrix = m;
+                        self.text_line_matrix = m;
+                    }
+                }
+                "TL" => {
+                    if let Some(v) = nums_exact(operands, 1) {
+                        self.text_leading = v[0];
+                    }
+                }
+                "T*" => {
+                    let leading = self.text_leading;
+                    self.text_move(0.0, -leading);
+                }
+                "Tf" => {
+                    if let Some(size) = operands.get(1).and_then(|o| o.as_float_f64().ok()) {
+                        if size.is_finite() && size > 0.0 {
+                            self.font_size = size;
+                        }
+                    }
+                }
+                "Tj" | "TJ" => self.show_text(op.operator.as_str(), operands),
+                "'" => {
+                    let leading = self.text_leading;
+                    self.text_move(0.0, -leading);
+                    self.show_text(op.operator.as_str(), operands);
+                }
+                "\"" => {
+                    let leading = self.text_leading;
+                    self.text_move(0.0, -leading);
+                    self.show_text(op.operator.as_str(), operands);
                 }
                 "sh" => {
                     self.unsupported_count += 1;
                 }
-                // W/W* 裁剪、d 虚线、J/j/M/i/ri、CS/cs 色彩空间、BT/ET/Tf/Td/Tm
-                // 等文字与状态操作：不产生几何，忽略（文字仅计数，见上）
+                // W/W* 裁剪、d 虚线、J/j/M/i/ri、CS/cs 色彩空间、ET/Tc/Tw/Tz/Tr/Ts
+                // 等状态操作：不产生几何，忽略
                 _ => {}
             }
         }
@@ -695,8 +858,17 @@ fn color_idx(rgb: Rgb) -> i16 {
         .unwrap_or(7)
 }
 
-/// 页面盒（CropBox 优先，其次 MediaBox；均可从 Pages 祖先继承）：(x0, y0, x1, y1) pt
-fn inherited_page_box(doc: &Document, page_id: ObjectId) -> Option<(f64, f64, f64, f64)> {
+/// 页面盒与旋转：CropBox 优先、无则 MediaBox 兜底，/Rotate 归一化 0/90/180/270；
+/// 三者均可从 Pages 祖先继承（各自独立取最近祖先的值）。
+struct PageFrame {
+    /// 有效页面盒 (x0, y0, x1, y1) pt（裁剪范围）
+    rect: (f64, f64, f64, f64),
+    rotate: i32,
+    /// 是否有显式 CropBox（note 提示用）
+    has_crop_box: bool,
+}
+
+fn inherited_page_frame(doc: &Document, page_id: ObjectId) -> Option<PageFrame> {
     let parse_box = |obj: &Object| -> Option<(f64, f64, f64, f64)> {
         let arr = resolve(doc, obj)?.as_array().ok()?;
         let v: Vec<f64> = arr
@@ -710,7 +882,7 @@ fn inherited_page_box(doc: &Document, page_id: ObjectId) -> Option<(f64, f64, f6
             None
         }
     };
-    let (mut crop, mut media) = (None, None);
+    let (mut crop, mut media, mut rotate) = (None, None, None);
     let mut cur_id = Some(page_id);
     for _ in 0..16 {
         let Some(id) = cur_id else { break };
@@ -721,12 +893,143 @@ fn inherited_page_box(doc: &Document, page_id: ObjectId) -> Option<(f64, f64, f6
         if media.is_none() {
             media = dict.get(b"MediaBox").ok().and_then(|o| parse_box(o));
         }
+        if rotate.is_none() {
+            rotate = dict
+                .get(b"Rotate")
+                .ok()
+                .and_then(|o| resolve(doc, o))
+                .and_then(|o| o.as_float_f64().ok())
+                .filter(|v| v.is_finite());
+        }
         cur_id = dict
             .get(b"Parent")
             .ok()
             .and_then(|o| o.as_reference().ok());
     }
-    crop.or(media)
+    let rect = crop.or(media)?;
+    // 归一化到 0/90/180/270（规范要求 90 的倍数，非倍数吸附到最近直角）
+    let r = rotate.unwrap_or(0.0).rem_euclid(360.0);
+    let rotate = (((r + 45.0) / 90.0).floor() as i32 * 90).rem_euclid(360);
+    Some(PageFrame { rect, rotate, has_crop_box: crop.is_some() })
+}
+
+impl PageFrame {
+    /// 旋转后显示尺寸 (宽, 高) pt：90/270 时宽高互换
+    fn display_size_pt(&self) -> (f64, f64) {
+        let (w, h) = (self.rect.2 - self.rect.0, self.rect.3 - self.rect.1);
+        if self.rotate == 90 || self.rotate == 270 { (h, w) } else { (w, h) }
+    }
+
+    /// 页面空间 pt -> 旋转后显示坐标 pt（原点左上、y 向下，与纸面阅读方向一致）。
+    /// /Rotate 为顺时针旋转角。
+    fn to_display_pt(&self, x: f64, y: f64) -> Pt {
+        let (x0, y0, x1, y1) = self.rect;
+        let (w, h) = (x1 - x0, y1 - y0);
+        let (u, v) = (x - x0, y - y0); // u 向右、v 向上（自盒左下）
+        match self.rotate {
+            90 => (v, u),
+            180 => (w - u, v),
+            270 => (h - v, w - u),
+            _ => (u, h - v),
+        }
+    }
+}
+
+/// Liang-Barsky 线段裁剪到矩形，完全在外返回 None
+fn clip_segment(p: Pt, q: Pt, rect: (f64, f64, f64, f64)) -> Option<(Pt, Pt)> {
+    let (xmin, ymin, xmax, ymax) = rect;
+    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (pp, qq) in [(-dx, p.0 - xmin), (dx, xmax - p.0), (-dy, p.1 - ymin), (dy, ymax - p.1)] {
+        if pp.abs() <= 1e-12 {
+            if qq < 0.0 { return None; } // 与边平行且在外
+        } else {
+            let t = qq / pp;
+            if pp < 0.0 {
+                if t > t1 { return None; }
+                t0 = t0.max(t);
+            } else {
+                if t < t0 { return None; }
+                t1 = t1.min(t);
+            }
+        }
+    }
+    Some((
+        (p.0 + t0 * dx, p.1 + t0 * dy),
+        (p.0 + t1 * dx, p.1 + t1 * dy),
+    ))
+}
+
+/// 开放折线按段裁剪：返回若干条保留的折线段（框外部分断开）
+fn clip_open_polyline(pts: &[Pt], rect: (f64, f64, f64, f64)) -> Vec<Vec<Pt>> {
+    let mut runs: Vec<Vec<Pt>> = Vec::new();
+    let mut cur: Vec<Pt> = Vec::new();
+    for w in pts.windows(2) {
+        match clip_segment(w[0], w[1], rect) {
+            Some((a, b)) => {
+                let continues = cur.last().map(|l: &Pt| {
+                    (l.0 - a.0).abs() <= 1e-9 && (l.1 - a.1).abs() <= 1e-9
+                }).unwrap_or(false);
+                if !continues {
+                    if cur.len() >= 2 { runs.push(std::mem::take(&mut cur)); } else { cur.clear(); }
+                    cur.push(a);
+                }
+                if cur.last().map(|l| (l.0 - b.0).abs() > 1e-9 || (l.1 - b.1).abs() > 1e-9).unwrap_or(true) {
+                    cur.push(b);
+                }
+            }
+            None => {
+                if cur.len() >= 2 { runs.push(std::mem::take(&mut cur)); } else { cur.clear(); }
+            }
+        }
+    }
+    if cur.len() >= 2 { runs.push(cur); }
+    runs
+}
+
+/// Sutherland–Hodgman 多边形裁剪到矩形
+fn clip_polygon(pts: &[Pt], rect: (f64, f64, f64, f64)) -> Vec<Pt> {
+    let (xmin, ymin, xmax, ymax) = rect;
+    // 四条裁剪边：(inside 判定, 求交)
+    type Edge = (fn(Pt, f64) -> bool, fn(Pt, Pt, f64) -> Pt, f64);
+    let edges: [Edge; 4] = [
+        (|p, v| p.0 >= v, |a, b, v| {
+            let t = if (b.0 - a.0).abs() > 1e-12 { (v - a.0) / (b.0 - a.0) } else { 0.0 };
+            (v, a.1 + t * (b.1 - a.1))
+        }, xmin),
+        (|p, v| p.0 <= v, |a, b, v| {
+            let t = if (b.0 - a.0).abs() > 1e-12 { (v - a.0) / (b.0 - a.0) } else { 0.0 };
+            (v, a.1 + t * (b.1 - a.1))
+        }, xmax),
+        (|p, v| p.1 >= v, |a, b, v| {
+            let t = if (b.1 - a.1).abs() > 1e-12 { (v - a.1) / (b.1 - a.1) } else { 0.0 };
+            (a.0 + t * (b.0 - a.0), v)
+        }, ymin),
+        (|p, v| p.1 <= v, |a, b, v| {
+            let t = if (b.1 - a.1).abs() > 1e-12 { (v - a.1) / (b.1 - a.1) } else { 0.0 };
+            (a.0 + t * (b.0 - a.0), v)
+        }, ymax),
+    ];
+    let mut poly: Vec<Pt> = pts.to_vec();
+    for (inside, intersect, v) in edges {
+        if poly.is_empty() { break; }
+        let mut out: Vec<Pt> = Vec::with_capacity(poly.len() + 1);
+        let mut prev = *poly.last().unwrap();
+        let mut prev_in = inside(prev, v);
+        for &cur in &poly {
+            let cur_in = inside(cur, v);
+            if cur_in {
+                if !prev_in { out.push(intersect(prev, cur, v)); }
+                out.push(cur);
+            } else if prev_in {
+                out.push(intersect(prev, cur, v));
+            }
+            prev = cur;
+            prev_in = cur_in;
+        }
+        poly = out;
+    }
+    poly
 }
 
 fn page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<&'a Dictionary> {
@@ -770,6 +1073,8 @@ pub(crate) fn load_pdf_document(
         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut y_offset_mm = 0.0f64;
     let mut image_total = 0usize;
+    let mut text_items: Vec<CadTextItem> = Vec::new();
+    let (mut any_rotate, mut any_crop_box, mut clipped_any) = (false, false, false);
 
     for (page_idx, (_page_no, page_id)) in pages.iter().enumerate() {
         let resources = page_resources(&doc, *page_id);
@@ -795,119 +1100,156 @@ pub(crate) fn load_pdf_document(
         image_total += interp.image_count;
         diag.unsupported_count += interp.unsupported_count + interp.image_count;
 
-        // y 翻转基准：页盒顶边；无页盒时用本页路径的最高点
-        let (origin_x_pt, top_pt, page_h_pt) = match inherited_page_box(&doc, *page_id) {
-            Some((x0, y0, _x1, y1)) => (x0, y1, y1 - y0),
+        // 页面框：CropBox 优先、MediaBox 兜底，/Rotate 旋转到显示坐标；
+        // 无页盒时用本页路径范围兜底（不旋转、不裁剪）
+        let frame = match inherited_page_frame(&doc, *page_id) {
+            Some(f) => f,
             None => {
-                let (mut lo_x, mut lo_y, mut hi_y) =
-                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (
+                    f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY,
+                );
                 for p in &interp.painted {
-                    for s in &p.subpaths {
-                        for &(x, y) in &s.pts {
+                    for sub in &p.subpaths {
+                        for &(x, y) in &sub.pts {
                             lo_x = lo_x.min(x);
                             lo_y = lo_y.min(y);
+                            hi_x = hi_x.max(x);
                             hi_y = hi_y.max(y);
                         }
                     }
                 }
-                if lo_x.is_finite() {
-                    (lo_x, hi_y, (hi_y - lo_y).max(0.0))
+                let rect = if lo_x.is_finite() && hi_x > lo_x && hi_y > lo_y {
+                    (lo_x, lo_y, hi_x, hi_y)
                 } else {
-                    (0.0, 0.0, 0.0)
-                }
+                    (0.0, 0.0, 612.0, 792.0)
+                };
+                PageFrame { rect, rotate: 0, has_crop_box: false }
             }
         };
+        if frame.rotate != 0 { any_rotate = true; }
+        if frame.has_crop_box { any_crop_box = true; }
+        let page_h_pt = frame.display_size_pt().1;
         let to_mm = |x_pt: f64, y_pt: f64| -> Pt {
-            (
-                (x_pt - origin_x_pt) * PT_TO_MM,
-                y_offset_mm + (top_pt - y_pt) * PT_TO_MM,
-            )
+            let (dx, dy) = frame.to_display_pt(x_pt, y_pt);
+            (dx * PT_TO_MM, y_offset_mm + dy * PT_TO_MM)
         };
+
+        // 文字：同几何变换到旋转后页面坐标（mm），图层「PDF文字」
+        for (text, (tx, ty)) in &interp.texts {
+            if text_items.len() >= MAX_CAD_TEXT_ITEMS { break; }
+            let (x, y) = to_mm(*tx, *ty);
+            if x.is_finite() && y.is_finite() {
+                text_items.push(CadTextItem {
+                    layer: "PDF文字".into(), text: text.clone(), x, y,
+                });
+            }
+        }
 
         for painted in &interp.painted {
             let layer = layer_name(painted.color, painted.width_pt);
             let cidx = color_idx(painted.color);
             for sub in &painted.subpaths {
-                let mut pts: Vec<Pt> = Vec::with_capacity(sub.pts.len());
-                for &(x, y) in &sub.pts {
-                    let p = to_mm(x, y);
-                    if !p.0.is_finite() || !p.1.is_finite() {
-                        continue;
-                    }
-                    if let Some(&last) = pts.last() {
-                        if (last.0 - p.0).abs() <= 1e-9 && (last.1 - p.1).abs() <= 1e-9 {
+                // 先按页面框裁剪（页面空间 pt），再旋转/转 mm
+                if sub.pts.iter().any(|&(x, y)| {
+                    x < frame.rect.0 || x > frame.rect.2 || y < frame.rect.1 || y > frame.rect.3
+                }) {
+                    clipped_any = true;
+                }
+                let first_last_closed = sub.pts.len() >= 3 && {
+                    let (f, l) = (sub.pts[0], sub.pts[sub.pts.len() - 1]);
+                    (f.0 - l.0).abs() <= 1e-7 && (f.1 - l.1).abs() <= 1e-7
+                };
+                let is_closed_shape = sub.closed || painted.fill || first_last_closed;
+                let pieces: Vec<(Vec<Pt>, bool)> = if is_closed_shape {
+                    let mut poly = sub.pts.clone();
+                    if first_last_closed { poly.pop(); }
+                    let clipped = clip_polygon(&poly, frame.rect);
+                    if clipped.len() >= 3 { vec![(clipped, true)] } else { Vec::new() }
+                } else {
+                    clip_open_polyline(&sub.pts, frame.rect)
+                        .into_iter().map(|run| (run, false)).collect()
+                };
+                for (piece, piece_closed) in pieces {
+                    let mut pts: Vec<Pt> = Vec::with_capacity(piece.len());
+                    for &(x, y) in &piece {
+                        let p = to_mm(x, y);
+                        if !p.0.is_finite() || !p.1.is_finite() {
                             continue;
                         }
+                        if let Some(&last) = pts.last() {
+                            if (last.0 - p.0).abs() <= 1e-9 && (last.1 - p.1).abs() <= 1e-9 {
+                                continue;
+                            }
+                        }
+                        pts.push(p);
                     }
-                    pts.push(p);
-                }
-                // 首尾重合视为闭合（CAD 导出的墙线常如此），去掉重复尾点
-                let mut closed = sub.closed || painted.fill;
-                if pts.len() >= 3 {
-                    let (f, l) = (pts[0], pts[pts.len() - 1]);
-                    if (f.0 - l.0).abs() <= 1e-7 && (f.1 - l.1).abs() <= 1e-7 {
-                        pts.pop();
-                        closed = true;
+                    let mut closed = piece_closed;
+                    if pts.len() >= 3 {
+                        let (f, l) = (pts[0], pts[pts.len() - 1]);
+                        if (f.0 - l.0).abs() <= 1e-7 && (f.1 - l.1).abs() <= 1e-7 {
+                            pts.pop();
+                            closed = true;
+                        }
                     }
-                }
-                if pts.len() < 2 {
-                    continue;
-                }
-                if closed && pts.len() < 3 && !painted.stroke {
-                    continue; // 纯填充的退化路径无面积
-                }
-                let stat = layers.entry(layer.clone()).or_insert_with(|| LayerStat {
-                    layer_name: layer.clone(),
-                    visible: true,
-                    ..Default::default()
-                });
-                stat.entity_count += 1;
-                for &(x, y) in &pts {
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-                if closed && pts.len() >= 3 {
-                    let (peri, area) = calc_poly_metrics(&pts, true);
-                    stat.total_length_raw += peri;
-                    if area > 1e-6 {
-                        diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(
-                            layer.clone(),
-                            area,
-                            peri,
-                            polygon_centroid(&pts),
-                            points_bounds(&pts),
-                        ));
+                    if pts.len() < 2 {
+                        continue;
                     }
-                    primitives.push(CadPrimitive::Polyline {
-                        layer: layer.clone(),
-                        pts,
-                        closed: true,
-                        color_idx: cidx,
+                    if closed && pts.len() < 3 && !painted.stroke {
+                        continue; // 纯填充的退化路径无面积
+                    }
+                    let stat = layers.entry(layer.clone()).or_insert_with(|| LayerStat {
+                        layer_name: layer.clone(),
+                        visible: true,
+                        ..Default::default()
                     });
-                } else if pts.len() == 2 {
-                    let (x1, y1) = pts[0];
-                    let (x2, y2) = pts[1];
-                    stat.total_length_raw += ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
-                    primitives.push(CadPrimitive::Line {
-                        layer: layer.clone(),
-                        x1,
-                        y1,
-                        x2,
-                        y2,
-                        color_idx: cidx,
-                    });
-                } else {
-                    let (peri, _) = calc_poly_metrics(&pts, false);
-                    stat.total_length_raw += peri;
-                    primitives.push(CadPrimitive::Polyline {
-                        layer: layer.clone(),
-                        pts,
-                        closed: false,
-                        color_idx: cidx,
-                    });
+                    stat.entity_count += 1;
+                    for &(x, y) in &pts {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                    if closed && pts.len() >= 3 {
+                        let (peri, area) = calc_poly_metrics(&pts, true);
+                        stat.total_length_raw += peri;
+                        if area > 1e-6 {
+                            diag.closed_count += 1;
+                            stat.closed_regions.push(ClosedRegionItem::new(
+                                layer.clone(),
+                                area,
+                                peri,
+                                polygon_centroid(&pts),
+                                points_bounds(&pts),
+                            ));
+                        }
+                        primitives.push(CadPrimitive::Polyline {
+                            layer: layer.clone(),
+                            pts,
+                            closed: true,
+                            color_idx: cidx,
+                        });
+                    } else if pts.len() == 2 {
+                        let (x1, y1) = pts[0];
+                        let (x2, y2) = pts[1];
+                        stat.total_length_raw += ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
+                        primitives.push(CadPrimitive::Line {
+                            layer: layer.clone(),
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            color_idx: cidx,
+                        });
+                    } else {
+                        let (peri, _) = calc_poly_metrics(&pts, false);
+                        stat.total_length_raw += peri;
+                        primitives.push(CadPrimitive::Polyline {
+                            layer: layer.clone(),
+                            pts,
+                            closed: false,
+                            color_idx: cidx,
+                        });
+                    }
                 }
             }
         }
@@ -932,6 +1274,15 @@ pub(crate) fn load_pdf_document(
         );
     }
 
+    if !text_items.is_empty() {
+        let stat = layers.entry("PDF文字".to_string()).or_insert_with(|| LayerStat {
+            layer_name: "PDF文字".into(),
+            visible: true,
+            ..Default::default()
+        });
+        stat.entity_count += text_items.len();
+        stat.text_count += text_items.len();
+    }
     diag.geometry_count = primitives.len();
     for stat in layers.values_mut() {
         let blk_sum: usize = stat.block_counts.values().sum();
@@ -961,6 +1312,20 @@ pub(crate) fn load_pdf_document(
          注意：PDF 无真实比例，当前尺寸只是纸面尺寸，算量前需两点校准/手动比例确认后再算量。",
         PAGE_GAP_MM as i64
     );
+    if any_rotate {
+        note.push_str("页面 /Rotate 旋转已处理（几何与文字已变换到旋转后页面坐标）。");
+    }
+    if any_crop_box {
+        note.push_str("CropBox 裁剪已处理（框外几何已裁掉）。");
+    } else if clipped_any {
+        note.push_str("页面框（MediaBox）外几何已裁掉。");
+    }
+    if !text_items.is_empty() {
+        note.push_str(&format!(
+            "提取文字 {} 条（图层「PDF文字」，可做平法标注解析；子集字体无编码映射时可能乱码）。",
+            text_items.len()
+        ));
+    }
     if diag.unsupported_count > 0 {
         note.push_str(&format!(
             "另有 {} 个图片/不支持对象已忽略（栅格底图不参与算量）。",
@@ -984,6 +1349,7 @@ pub(crate) fn load_pdf_document(
         unit_label: "mm".into(),
         insunits_code: None,
         block_instances: Vec::new(),
+        text_items,
     })
 }
 
@@ -995,10 +1361,17 @@ mod tests {
     /// 手写最小 PDF：按页给内容流（可选一张图片 XObject），算好 xref 偏移。
     /// 页盒固定 Letter 612×792pt。
     fn build_pdf(pages: &[(&str, bool)]) -> Vec<u8> {
+        let pages: Vec<(&str, bool, &str)> = pages.iter().map(|(c, i)| (*c, *i, "")).collect();
+        build_pdf_ex(&pages, "")
+    }
+
+    /// build_pdf_ex：每页可加页面字典条目（如 "/Rotate 90"、"/CropBox [..]"），
+    /// pages_extra 加到 Pages 根节点（测继承）。
+    fn build_pdf_ex(pages: &[(&str, bool, &str)], pages_extra: &str) -> Vec<u8> {
         // 对象编号：1=Catalog 2=Pages，其后每页 Page/Contents[/Image]
         let mut ids: Vec<(usize, usize, Option<usize>)> = Vec::new();
         let mut next = 3usize;
-        for (_, has_image) in pages {
+        for (_, has_image, _) in pages {
             let page_id = next;
             let content_id = next + 1;
             let image_id = if *has_image { Some(next + 2) } else { None };
@@ -1014,13 +1387,14 @@ mod tests {
         objects.insert(
             2,
             format!(
-                "<< /Type /Pages /Kids [{}] /Count {} >>",
+                "<< /Type /Pages /Kids [{}] /Count {} {} >>",
                 kids.join(" "),
-                pages.len()
+                pages.len(),
+                pages_extra
             )
             .into_bytes(),
         );
-        for (i, (content, _)) in pages.iter().enumerate() {
+        for (i, (content, _, page_extra)) in pages.iter().enumerate() {
             let (page_id, content_id, image_id) = ids[i];
             let resources = match image_id {
                 Some(img) => format!("<< /XObject << /Im1 {img} 0 R >> >>"),
@@ -1029,7 +1403,7 @@ mod tests {
             objects.insert(
                 page_id,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] {page_extra} \
                      /Resources {resources} /Contents {content_id} 0 R >>"
                 )
                 .into_bytes(),
@@ -1199,5 +1573,133 @@ mod tests {
         assert_eq!(doc.primitives.len(), 1);
         assert_eq!(doc.diagnostics.unsupported_count, 1);
         assert!(doc.note.contains("图片"), "{}", doc.note);
+    }
+
+    #[test]
+    fn pdf_rotate_90_swaps_rect_width_height() {
+        // 矩形 144×72pt（宽>高）；/Rotate 90 后显示宽高互换（72×144pt）
+        let content = "1 0 0 RG 0.5 w 72 72 144 72 re S\n";
+        let path = write_temp_pdf(
+            "gcsp_pdf_rotate90_test.pdf",
+            &build_pdf_ex(&[(content, false, "/Rotate 90")], ""),
+        );
+        let doc = load_cad_file(&path).expect("load rotated pdf");
+        let _ = std::fs::remove_file(&path);
+        assert!(doc.note.contains("Rotate"), "{}", doc.note);
+        assert!(doc.note.contains("旋转已处理"), "{}", doc.note);
+        let region = &doc.layers["PDF-红-0.50"].closed_regions[0];
+        let (w, h) = (region.bounds.2 - region.bounds.0, region.bounds.3 - region.bounds.1);
+        // 72pt=25.4mm 宽、144pt=50.8mm 高，面积不变
+        assert!((w - 25.4).abs() < 1e-9 && (h - 50.8).abs() < 1e-9, "{region:?}");
+        assert!((region.area_raw - 50.8 * 25.4).abs() < 1e-6, "{region:?}");
+        // 位置：u=72..216,v=72..144 -> 显示 x=v=72..144pt=25.4..50.8mm，y=u=25.4..76.2mm
+        assert!((region.bounds.0 - 25.4).abs() < 1e-9 && (region.bounds.1 - 25.4).abs() < 1e-9, "{region:?}");
+    }
+
+    #[test]
+    fn pdf_rotate_inherited_and_180() {
+        // /Rotate 放 Pages 根节点（继承）+ 180 度：矩形位置翻到对角
+        let content = "1 0 0 RG 0.5 w 72 72 144 72 re S\n";
+        let path = write_temp_pdf(
+            "gcsp_pdf_rotate180_test.pdf",
+            &build_pdf_ex(&[(content, false, "")], "/Rotate 180"),
+        );
+        let doc = load_cad_file(&path).expect("load rotate180 pdf");
+        let _ = std::fs::remove_file(&path);
+        let region = &doc.layers["PDF-红-0.50"].closed_regions[0];
+        // 显示 x = 612-(72..216)=396..540pt=139.7..190.5mm，y=v=72..144pt=25.4..50.8mm
+        assert!((region.bounds.0 - 139.7).abs() < 1e-9 && (region.bounds.2 - 190.5).abs() < 1e-9, "{region:?}");
+        assert!((region.bounds.1 - 25.4).abs() < 1e-9 && (region.bounds.3 - 50.8).abs() < 1e-9, "{region:?}");
+    }
+
+    #[test]
+    fn pdf_cropbox_clips_line_and_polygon() {
+        // CropBox [72 72 288 288]（216×216pt）：横线穿框被裁、框外线丢弃、
+        // 矩形伸出框外被裁成 72×72pt
+        let content = concat!(
+            "0 0 0 RG 1 w 0 180 m 612 180 l S\n",
+            "0 600 m 612 600 l S\n",
+            "1 0 0 RG 0.5 w 216 216 144 144 re S\n",
+        );
+        let path = write_temp_pdf(
+            "gcsp_pdf_cropbox_test.pdf",
+            &build_pdf_ex(&[(content, false, "/CropBox [72 72 288 288]")], ""),
+        );
+        let doc = load_cad_file(&path).expect("load cropbox pdf");
+        let _ = std::fs::remove_file(&path);
+        assert!(doc.note.contains("CropBox"), "{}", doc.note);
+        assert!(doc.note.contains("裁剪已处理"), "{}", doc.note);
+        // 只剩裁后横线 + 裁后矩形
+        assert_eq!(doc.primitives.len(), 2, "{:?}", doc.primitives);
+        let line = doc.primitives.iter().find_map(|p| match p {
+            CadPrimitive::Line { x1, y1, x2, y2, .. } => Some((*x1, *y1, *x2, *y2)),
+            _ => None,
+        }).expect("clipped line");
+        // x: 72..288pt 相对框左 0..216pt = 0..76.2mm；y: 框高216-(180-72)=108pt=38.1mm
+        assert!(line.0.abs() < 1e-9 && (line.2 - 76.2).abs() < 1e-9, "{line:?}");
+        assert!((line.1 - 38.1).abs() < 1e-9 && (line.3 - 38.1).abs() < 1e-9, "{line:?}");
+        let region = &doc.layers["PDF-红-0.50"].closed_regions[0];
+        assert!((region.area_raw - 25.4 * 25.4).abs() < 1e-6, "{region:?}");
+        assert!((region.bounds.2 - 76.2).abs() < 1e-9, "{region:?}");
+    }
+
+    #[test]
+    fn pdf_text_extraction_operators_and_decoding() {
+        // 几何线 + Tj/TJ/'/" 四种文字操作 + UTF-16BE 十六进制串(2Φ25) + Latin1
+        let content = concat!(
+            "0 0 0 RG 1 w 72 72 m 216 72 l S\n",
+            "BT /F1 12 Tf 72 720 Td (KL1\\(2\\) 300x600) Tj ET\n",
+            "BT /F1 12 Tf 72 690 Td [(G4) -300 (12)] TJ ET\n",
+            "BT /F1 12 Tf 14 TL 72 660 Td (N2) ' ET\n",
+            "BT /F1 12 Tf 14 TL 72 630 Td 1 2 (4C25) \" ET\n",
+            "BT /F1 12 Tf 72 600 Td <FEFF003203A600320035> Tj ET\n",
+            "BT /F1 12 Tf 72 570 Td (caf\\351) Tj ET\n",
+        );
+        let path = write_temp_pdf("gcsp_pdf_text_test.pdf", &build_pdf(&[(content, false)]));
+        let doc = load_cad_file(&path).expect("load pdf with text");
+        let _ = std::fs::remove_file(&path);
+        let texts: Vec<&str> = doc.text_items.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["KL1(2) 300x600", "G4 12", "N2", "4C25", "2Φ25", "café"], "{texts:?}");
+        assert!(doc.text_items.iter().all(|t| t.layer == "PDF文字"));
+        // 首条位置：72,720pt -> x=25.4mm，y=(792-720)pt=25.4mm
+        assert!((doc.text_items[0].x - 25.4).abs() < 1e-9, "{:?}", doc.text_items[0]);
+        assert!((doc.text_items[0].y - 25.4).abs() < 1e-9, "{:?}", doc.text_items[0]);
+        assert!(doc.layers.contains_key("PDF文字"));
+        assert_eq!(doc.layers["PDF文字"].text_count, 6);
+        assert!(doc.note.contains("提取文字 6 条"), "{}", doc.note);
+        // 提取文字可喂平法解析（KL1 构件、4C25、2Φ25 至少 3 条）
+        let anns = crate::parse_rebar_annotations(&doc.text_items);
+        assert!(anns.len() >= 3, "{anns:?}");
+    }
+
+    #[test]
+    fn pdf_string_decode_variants() {
+        assert_eq!(decode_pdf_string(b"KL1"), "KL1");
+        // UTF-16BE 无 BOM（零字节分布判定）
+        assert_eq!(decode_pdf_string(&[0, b'2', 0x03, 0xA6, 0, b'2', 0, b'5']), "2Φ25");
+        // UTF-8
+        assert_eq!(decode_pdf_string("Φ8@100".as_bytes()), "Φ8@100");
+        // Latin1
+        assert_eq!(decode_pdf_string(&[b'c', b'a', b'f', 0xE9]), "café");
+    }
+
+    #[test]
+    fn clip_helpers_unit() {
+        let rect = (0.0, 0.0, 100.0, 100.0);
+        // 线段穿框
+        let (a, b) = clip_segment((-50.0, 50.0), (150.0, 50.0), rect).unwrap();
+        assert_eq!((a, b), ((0.0, 50.0), (100.0, 50.0)));
+        // 完全在外
+        assert!(clip_segment((-50.0, 150.0), (150.0, 150.0), rect).is_none());
+        // 折线进出框断成两段
+        let runs = clip_open_polyline(
+            &[(-10.0, 50.0), (50.0, 50.0), (50.0, 150.0), (80.0, 150.0), (80.0, 50.0)],
+            rect,
+        );
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        // 多边形半出框裁成半个
+        let poly = clip_polygon(&[(50.0, 0.0), (150.0, 0.0), (150.0, 100.0), (50.0, 100.0)], rect);
+        assert_eq!(poly.len(), 4, "{poly:?}");
+        assert!(poly.iter().all(|p| p.0 <= 100.0 && p.0 >= 50.0));
     }
 }
