@@ -3,13 +3,15 @@
 mod tray;
 
 use gcsp_cad::{
-    BlockCount, CadDocument, CadRenderOptions, ComponentCategory, DrawingUnit, GeoCandidate,
-    GeoKind, LayerSemantic, RebarAnnotation, RebarKind, UncertainItem, block_indices_near,
-    build_demo_drawing, category_summaries, classify_layer_category, closed_region_refs,
-    count_blocks, detect_geometry_candidates, layer_bounds, load_cad_file, measure_closed_area_at,
-    measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
-    rebar_unit_weight_kg_per_m, region_global_number, render_cad_preview_png_with_blocks,
-    scale_sanity_warnings, screen_to_world, snap_point, uncertain_items, view_transform,
+    BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, ComponentCategory,
+    DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerSemantic, LayerStat,
+    RebarAnnotation, RebarKind, UncertainItem, UnitSource, block_indices_near, build_demo_drawing,
+    category_summaries, classify_layer_category, closed_region_refs, count_blocks,
+    detect_geometry_candidates, layer_bounds, load_cad_file, load_cad_file_typed,
+    measure_closed_area_at, measure_distance, nearest_closed_region, pad_bounds,
+    parse_rebar_annotations, rebar_unit_weight_kg_per_m, region_global_number,
+    render_cad_preview_png_with_blocks, scale_sanity_warnings, screen_to_world, snap_point,
+    uncertain_items, view_transform,
 };
 use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::templates::{
@@ -49,6 +51,15 @@ const SUMMARY_PAGE_SIZE: usize = 60;
 /// beta.8 计算书表格窗口化：每页只构建 80 行 View（此前全行构建，
 /// 大工程整树重建是拖拽分隔条卡顿主因之一）
 const TABLE_PAGE_SIZE: usize = 80;
+
+/// 小屏适配阈值（DIP）：1366x768@125% 逻辑约 1093x614，低于此宽进入
+/// 窄屏派生布局（自动折叠常用常量区/公式模板区、列宽按比例压缩、
+/// 工具栏文案缩短、画布宽按可用空间收缩）。只派生 effective 值，
+/// 绝不改写用户 settings；窗口拉宽后自动恢复用户设置。
+const NARROW_W_DIP: f64 = 1180.0;
+/// 计算书 6 列宽下限（与 SetColWidth/dynamic_table_cols 钳制一致），
+/// 窄屏压缩时只压下限以上的可压缩部分。
+const COL_MIN_W: [f64; 6] = [56.0, 110.0, 180.0, 86.0, 78.0, 64.0];
 
 /// 常用工程参数预设 (参数名, 默认值, 单位, 说明)。
 /// 参数存入 core 的 `ProjectDoc.parameters`（层高/墙厚/保温系数等），
@@ -185,6 +196,9 @@ enum CadTool {
     Pick,
     MeasureLength,
     MeasureArea,
+    /// 手动描面积：依次点多边形顶点，点「完成描面积」按鞋带公式算面积
+    /// （扫描 PDF 手动量测/无闭合环时用，不依赖识别结果）
+    MeasurePolygon,
     BlockExclude,
 }
 
@@ -194,6 +208,7 @@ impl CadTool {
             CadTool::Pick => "拾取",
             CadTool::MeasureLength => "测长(两点)",
             CadTool::MeasureArea => "点选面积",
+            CadTool::MeasurePolygon => "描面积",
             CadTool::BlockExclude => "图块排除",
         }
     }
@@ -303,9 +318,26 @@ enum AppMsg {
     PickImportCad,
     /// beta.10 多图纸批量导入（文件对话框多选）
     PickImportCadBatch,
-    CadBatchLoaded(Vec<Result<CadDocument, String>>),
+    /// 批量导入结果 (文件名, 结果)，文件名供扫描 PDF 手动入口标注来源
+    CadBatchLoaded(Vec<(String, Result<CadDocument, String>)>),
     LoadDemoCad,
     CadLoaded(Result<CadDocument, String>),
+    /// 扫描 PDF 手动量测入口 (文件名, cad 层错误文案)：不只报错，
+    /// 引导两点校准 + 手动描量测（见 scan_pdf_notice 横幅）
+    CadScanPdfDetected(String, String),
+    DismissScanPdfNotice,
+    /// 创建空白手动量测图纸（无图片底图，网格参考 + 校准后描量测）
+    CreateManualSheet,
+    /// 两点校准开关：开启后画布依次点两点，再填实际距离应用
+    ToggleCalib,
+    EditCalibMeters(String),
+    ApplyCalib,
+    /// 手动输入比例 scale（米/图纸单位，如 0.001）并应用到当前图纸
+    EditManualScale(String),
+    ApplyManualScale,
+    FinishPolygonMeasure,
+    UndoPolygonPoint,
+    ClearPolygonPoints,
     SelectSavedDrawing(usize),
     ToggleCadLayerVisible(String),
     ToggleCadLayerSemantic(String),
@@ -460,11 +492,31 @@ fn msg_meta3(s: Rc<str>) -> AppMsg {
 fn msg_meta4(s: Rc<str>) -> AppMsg {
     AppMsg::EditDrawingMeta(4, s.to_string())
 }
+fn msg_calib_meters(s: Rc<str>) -> AppMsg {
+    AppMsg::EditCalibMeters(s.to_string())
+}
+fn msg_manual_scale(s: Rc<str>) -> AppMsg {
+    AppMsg::EditManualScale(s.to_string())
+}
 fn msg_mapping_new(s: Rc<str>) -> AppMsg {
     AppMsg::EditMappingField(usize::MAX, 0, s.to_string())
 }
 
-fn dynamic_table_cols(cw: &[f64; 6]) -> [GridLength; 9] {
+/// 手动描面积（鞋带公式，图纸单位² x scale² -> m²）；顶点 <3 返回 0
+fn polygon_area_m2(pts: &[(f64, f64)], scale: f64) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..pts.len() {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
+        sum += x1 * y2 - x2 * y1;
+    }
+    (sum * 0.5).abs() * scale * scale
+}
+
+fn dynamic_table_cols(cw: &[f64; 6], narrow: bool) -> [GridLength; 9] {
     [
         GridLength::Pixel(cw[0].clamp(56.0, 140.0)),
         GridLength::Pixel(cw[1].clamp(110.0, 360.0)),
@@ -472,10 +524,82 @@ fn dynamic_table_cols(cw: &[f64; 6]) -> [GridLength; 9] {
         GridLength::Pixel(cw[3].clamp(86.0, 140.0)), // v1.2.0: 单位列最小 86px，m³+下拉箭头不裁切
         GridLength::Pixel(cw[4].clamp(78.0, 180.0)),
         GridLength::Pixel(cw[5].clamp(64.0, 140.0)),
-        GridLength::Pixel(150.0), // beta.3 来源列
-        GridLength::Pixel(92.0),  // beta.3 状态列
+        // beta.3 来源/状态列：窄屏同步压缩（短文本+省略号），给公式列让宽
+        GridLength::Pixel(if narrow { 104.0 } else { 150.0 }),
+        GridLength::Pixel(if narrow { 72.0 } else { 92.0 }),
         GridLength::Star(1.0),
     ]
+}
+
+/// 扫描 PDF 手动量测占位图纸：空白网格画布（10000x6250 画布单位，
+/// 与画布 960x600 同宽高比），无图片底图、不做 OCR、不声称识别文字。
+/// 用户对照原 PDF（另行打开）先两点校准比例，再用测长/描面积手动
+/// 量测；网格层设为不可计量，不参与自动生成/构件汇总。
+/// TODO(cad): 若 cad 层后续能把扫描 PDF 页渲染为底图并随
+/// CadDocument 持久化，这里应改为带底图的图纸，描点与图面一一对应；
+/// 当前只能按比例在空白网格上描，精度取决于用户对照描绘。
+fn manual_sheet_document(source_name: &str) -> CadDocument {
+    let (w, h) = (10000.0, 6250.0);
+    let mut primitives = vec![CadPrimitive::Polyline {
+        layer: "手动量测网格".into(),
+        pts: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
+        closed: true,
+        color_idx: 8,
+    }];
+    let mut x = 1000.0;
+    while x < w {
+        primitives.push(CadPrimitive::Line {
+            layer: "手动量测网格".into(),
+            x1: x,
+            y1: 0.0,
+            x2: x,
+            y2: h,
+            color_idx: 8,
+        });
+        x += 1000.0;
+    }
+    let mut y = 1000.0;
+    while y < h {
+        primitives.push(CadPrimitive::Line {
+            layer: "手动量测网格".into(),
+            x1: 0.0,
+            y1: y,
+            x2: w,
+            y2: y,
+            color_idx: 8,
+        });
+        y += 1000.0;
+    }
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        "手动量测网格".to_string(),
+        LayerStat {
+            layer_name: "手动量测网格".into(),
+            entity_count: primitives.len(),
+            visible: true,
+            semantic: LayerSemantic::NonQuantifiable,
+            ..Default::default()
+        },
+    );
+    CadDocument {
+        display_name: format!("{source_name}（手动量测）"),
+        source_sha256: String::new(),
+        primitives,
+        layers,
+        bounds: (0.0, 0.0, w, h),
+        view_bounds: Some((0.0, 0.0, w, h)),
+        raw_entity_count: 0,
+        diagnostics: ImportDiagnostics::default(),
+        note: "扫描PDF手动量测：无图片底图、无OCR识别；须先两点校准比例，再测长/描面积手动量测，数值待人工复核".into(),
+        // 未校准前 1 画布单位暂按 1m 显示，单位名明确提示须校准，
+        // 避免误把未校准数值当真实工程量入表。
+        scale: 1.0,
+        unit_source: UnitSource::Inferred,
+        unit_label: "未校准".into(),
+        insunits_code: None,
+        block_instances: Vec::new(),
+        text_items: Vec::new(),
+    }
 }
 
 /// 来源列短文本：量测 id 优先，完整标签在公式区/详情显示
@@ -889,6 +1013,25 @@ struct GcspApp {
     /// 预览模式拖动中只存目标值供状态栏/分隔条高亮，settings 布局冻结，
     /// 松手才应用；None=未在预览拖拽
     drag_preview: Option<(u8, f64, f64, f64, f64)>,
+    /// 窗口客户区尺寸 DIP（拖拽轮询采样带回，0=尚未取得）：
+    /// 窄屏派生布局的唯一窗口尺寸来源，不落盘、不改 settings
+    client_size_dip: (f64, f64),
+    /// 画布悬停闭合环 (图层, 环序号, 全局编号#N)：指针移动节流计算，
+    /// 仅变化时更新并重绘；经 CadRenderOptions.hover_region 传 cad 层，
+    /// 与 selected 独立，不覆盖用户选中
+    cad_hover_region: Option<(String, usize, usize)>,
+    cad_last_hover_check: Option<Instant>,
+    /// 扫描 PDF 手动入口横幅 (文件名, cad 层错误文案)，关闭或创建
+    /// 手动量测图纸后清除；不做 OCR、不声称识别了文字
+    scan_pdf_notice: Option<(String, String)>,
+    /// 两点校准状态：开启后画布点两点得图纸单位距离，再填实际米数
+    calib_active: bool,
+    calib_first: Option<(f64, f64)>,
+    calib_raw_dist: Option<f64>,
+    calib_meters_input: String,
+    manual_scale_input: String,
+    /// 描面积已点顶点（图纸世界坐标），完成/清空后置空
+    cad_poly_pts: Vec<(f64, f64)>,
 }
 
 impl GcspApp {
@@ -937,7 +1080,12 @@ impl GcspApp {
         let _ = std::fs::remove_file(Self::autosave_draft_path());
     }
 
-    fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool, preview: bool) {
+    fn schedule_drag_poll(
+        context: &ComponentContext<Self>,
+        fast: bool,
+        preview: bool,
+        known_client: (f64, f64),
+    ) {
         // beta.8 拖拽节流实时跟随（修 beta.7 吞消息松手跳变/迟滞）：
         // 后台 8ms 采样，布局值变化 >=1.5px（百分比 >=0.4）且距上次
         // 发送 >=16ms（约 60fps 上限）才向 UI 发一条纯布局消息；
@@ -950,6 +1098,13 @@ impl GcspApp {
         context.spawn_background(move |_| {
             let mut fast = fast;
             let mut prev_active: Option<u8> = None;
+            // 窗口尺寸变化也要唤醒 UI 重排（窄屏派生布局）：与 app 已知
+            // 尺寸差 >=8 DIP 才发消息，避免每轮轮询都整树重建
+            let mut prev_client: Option<(f64, f64)> = if known_client.0 > 0.0 {
+                Some(known_client)
+            } else {
+                None
+            };
             let mut last_sent: Option<(f64, f64, f64, f64)> = None;
             let mut last_at = Instant::now() - Duration::from_millis(100);
             loop {
@@ -977,7 +1132,17 @@ impl GcspApp {
                     }
                     _ => false,
                 };
-                if finished || layout_due || tick.wheel.is_some() || hover_changed {
+                let size_changed = tick.client_w_dip > 0.0
+                    && prev_client
+                        .map(|(pw, ph)| {
+                            (tick.client_w_dip - pw).abs() >= 8.0
+                                || (tick.client_h_dip - ph).abs() >= 8.0
+                        })
+                        .unwrap_or(true);
+                if tick.client_w_dip > 0.0 {
+                    prev_client = Some((tick.client_w_dip, tick.client_h_dip));
+                }
+                if finished || layout_due || tick.wheel.is_some() || hover_changed || size_changed {
                     return AppMsg::DragPollTick(tick);
                 }
                 if dragging && last_sent.is_none() {
@@ -1503,6 +1668,98 @@ impl GcspApp {
         String::new()
     }
 
+    // ---------- 小屏适配（派生 effective 值，不改用户 settings） ----------
+    /// 可用宽度 DIP：优先窗口客户区实测；尚未取得（启动初期）时用
+    /// 现有布局状态推导（边距+左栏+分隔+画布/表格+右栏），推导值
+    /// 按完整布局估算，不会误触发窄屏折叠。
+    fn avail_width_dip(&self) -> f64 {
+        if self.client_size_dip.0 > 0.0 {
+            return self.client_size_dip.0;
+        }
+        let left = if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.settings.left_width.clamp(160.0, 360.0) + 8.0
+        };
+        let right = if self.settings.show_wizard {
+            self.settings.right_width.clamp(200.0, 480.0) + 8.0
+        } else {
+            0.0
+        };
+        let table_w: f64 = self.settings.col_widths.iter().sum::<f64>() + 150.0 + 92.0 + 24.0;
+        // 未实测前不误触发窄屏折叠（启动初期短暂折叠再恢复更差）：
+        // 推导值下限取阈值，窄屏只由真实客户区宽度触发。
+        (16.0 + left + (self.cad_canvas_w + 12.0).max(table_w) + right).max(NARROW_W_DIP)
+    }
+
+    fn is_narrow(&self) -> bool {
+        self.avail_width_dip() < NARROW_W_DIP
+    }
+
+    /// 窄屏自动折叠常用常量区（用户设置保留，拉宽恢复）
+    fn eff_show_constants(&self) -> bool {
+        self.settings.show_constants && !self.is_narrow()
+    }
+
+    /// 窄屏自动折叠公式模板区（右栏，用户设置保留，拉宽恢复）
+    fn eff_show_wizard(&self) -> bool {
+        self.settings.show_wizard && !self.is_narrow()
+    }
+
+    fn eff_left_w(&self) -> f64 {
+        if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.settings.left_width.clamp(160.0, 360.0)
+        }
+    }
+
+    /// 中央区可用宽（扣除边距/左栏/分隔/右栏 effective 宽）
+    fn eff_center_w(&self) -> f64 {
+        let right = if self.eff_show_wizard() {
+            self.settings.right_width.clamp(200.0, 480.0) + 8.0
+        } else {
+            0.0
+        };
+        let left = self.eff_left_w() + if self.sidebar_collapsed { 0.0 } else { 8.0 };
+        (self.avail_width_dip() - 16.0 - left - right).max(320.0)
+    }
+
+    /// 列宽压缩：中央区放不下用户列宽+来源/状态列时，只把下限以上
+    /// 部分按同一比例缩至下限；放得下时原样返回用户列宽。
+    fn eff_col_widths(&self) -> [f64; 6] {
+        let user = self.settings.col_widths;
+        if !self.is_narrow() {
+            return user;
+        }
+        // 来源/状态列窄屏固定 104/72（dynamic_table_cols），卡片内边距约 24
+        let budget = self.eff_center_w() - 24.0 - 104.0 - 72.0;
+        let user_sum: f64 = user.iter().sum();
+        if user_sum <= budget {
+            return user;
+        }
+        let floor_sum: f64 = COL_MIN_W.iter().sum();
+        let shrinkable = (user_sum - floor_sum).max(1.0);
+        let factor = ((budget - floor_sum) / shrinkable).clamp(0.0, 1.0);
+        let mut out = user;
+        for i in 0..6 {
+            out[i] = COL_MIN_W[i] + (user[i] - COL_MIN_W[i]).max(0.0) * factor;
+        }
+        out
+    }
+
+    /// 画布显示宽 effective：窄屏按中央区画布列份额收缩（下限 460，
+    /// 不超过用户所选 640/800/960）；宽屏即用户值。指针反算/拖拽/
+    /// 滚轮/渲染显示必须共用此值，否则点击坐标错位。
+    fn eff_canvas_w(&self) -> f64 {
+        if !self.is_narrow() {
+            return self.cad_canvas_w;
+        }
+        // 窄屏画布列与右侧量测列比例 1.9:1（view 中同步），扣卡片内衬 12
+        let share = self.eff_center_w() * (1.9 / 2.9) - 12.0;
+        share.clamp(460.0, self.cad_canvas_w)
+    }
+
     fn cad_render_options(&self) -> CadRenderOptions {
         CadRenderOptions {
             zoom: self.cad_zoom,
@@ -1511,6 +1768,14 @@ impl GcspApp {
             highlight_layer: self.cad_highlight_layer.clone(),
             focus_bounds: self.cad_focus_bounds,
             selected_region: self.cad_selected_region.clone(),
+            // 悬停环（cad 层 hover_region）：app 指针移动节流拾取后传入，
+            // 徽章类别色+琥珀框；与 selected 独立，不覆盖用户选中。
+            hover_region: self
+                .cad_hover_region
+                .as_ref()
+                .map(|(l, i, _)| (l.clone(), *i)),
+            // 徽章聚合策略 Auto：环数 >100 只画选中+悬停（cad 层默认）
+            badge_mode: BadgeMode::Auto,
             show_region_badges: true,
             category_filter: self.cad_category_filter,
             fast_preview: self.cad_drag.map(|d| d.4).unwrap_or(false),
@@ -1570,8 +1835,9 @@ impl GcspApp {
     /// 点击画布（显示坐标 DIP）：按当前工具拾取/测长/点选面积/图块排除，含吸附提示。
     /// 拖拽松手未超阈值时也走这里。
     fn pick_cad_at(&mut self, sx: f64, sy: f64) {
-        let px = sx / self.cad_canvas_w * 960.0;
-        let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
+        let cv_w = self.eff_canvas_w();
+        let px = sx / cv_w * 960.0;
+        let py = sy / (cv_w * 0.625) * 600.0;
         let opts = self.cad_render_options();
         let Some(cad) = self.cad_doc.clone() else {
             return;
@@ -1595,6 +1861,27 @@ impl GcspApp {
             None => "吸附：无（容差内无端点/交点/圆心）".into(),
         };
         let (ex, ey) = snap.as_ref().map(|sp| (sp.x, sp.y)).unwrap_or((wx, wy));
+        // 两点校准优先于测量工具：依次点已知实际距离的两端
+        if self.calib_active {
+            match self.calib_first.take() {
+                None => {
+                    self.calib_first = Some((ex, ey));
+                    self.calib_raw_dist = None;
+                    self.status_text = format!(
+                        "两点校准：已取第 1 点 ({ex:.1}, {ey:.1})，{}；再点第 2 点（两点应为图纸上已知实际距离的两端）",
+                        self.cad_snap_text
+                    );
+                }
+                Some(a) => {
+                    let raw = ((ex - a.0).powi(2) + (ey - a.1).powi(2)).sqrt();
+                    self.calib_raw_dist = Some(raw);
+                    self.status_text = format!(
+                        "两点校准：两点图纸距离 {raw:.2} 单位。请在校准栏填两点实际距离（米）后点「应用校准」；填错可重新点两点"
+                    );
+                }
+            }
+            return;
+        }
         let scale = self.cad_scale_len();
         let d_id = self.active_drawing_id();
         match self.cad_tool {
@@ -1659,6 +1946,21 @@ impl GcspApp {
                         "未点中闭合区域：请点在闭合环内部（点选面积要求点在环内）".into();
                 }
             },
+            CadTool::MeasurePolygon => {
+                self.cad_poly_pts.push((ex, ey));
+                let n = self.cad_poly_pts.len();
+                let area_txt = if n >= 3 {
+                    format!(
+                        "，当前闭合面积约 {:.3}m²",
+                        polygon_area_m2(&self.cad_poly_pts, scale)
+                    )
+                } else {
+                    String::new()
+                };
+                self.status_text = format!(
+                    "描面积：已点 {n} 个顶点{area_txt}；继续点顶点，点工具栏「完成描面积」确认入待确认区（可撤销上一点/清空）"
+                );
+            }
             CadTool::BlockExclude => {
                 let hits = block_indices_near(&cad, wx, wy, pick_tol);
                 match hits.first() {
@@ -1748,8 +2050,9 @@ impl GcspApp {
             .unwrap_or_else(|| cad.effective_view_bounds());
         let span_x = (base.2 - base.0).max(1.0);
         let span_y = (base.3 - base.1).max(1.0);
-        let dx_px = dx_dip / self.cad_canvas_w * 960.0;
-        let dy_px = dy_dip / (self.cad_canvas_w * 0.625) * 600.0;
+        let cv_w = self.eff_canvas_w();
+        let dx_px = dx_dip / cv_w * 960.0;
+        let dy_px = dy_dip / (cv_w * 0.625) * 600.0;
         if scale > 0.0 {
             self.cad_pan_x -= dx_px / (scale * span_x);
             self.cad_pan_y += dy_px / (scale * span_y);
@@ -1831,12 +2134,13 @@ impl GcspApp {
             return;
         }
         let factor = 1.0015f64.powi(delta); // 每格120 -> 约1.20倍
+        let cv_w = self.eff_canvas_w();
         let (sx, sy) = match self.cad_hover {
             Some((x, y, t)) if t.elapsed() < Duration::from_secs(3) => (x, y),
-            _ => (self.cad_canvas_w * 0.5, self.cad_canvas_w * 0.625 * 0.5),
+            _ => (cv_w * 0.5, cv_w * 0.625 * 0.5),
         };
-        let px = sx / self.cad_canvas_w * 960.0;
-        let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
+        let px = sx / cv_w * 960.0;
+        let py = sy / (cv_w * 0.625) * 600.0;
         let Some(cad) = self.cad_doc.clone() else {
             return;
         };
@@ -2945,7 +3249,7 @@ impl Component for GcspApp {
             std::thread::sleep(Duration::from_millis(500));
             AppMsg::InitTray
         });
-        Self::schedule_drag_poll(context, false, settings.drag_preview_line);
+        Self::schedule_drag_poll(context, false, settings.drag_preview_line, (0.0, 0.0));
         let mut app = Self {
             settings,
             show_settings: false,
@@ -3024,6 +3328,16 @@ impl Component for GcspApp {
             geo_selected: None,
             table_page: 0,
             drag_preview: None,
+            client_size_dip: (0.0, 0.0),
+            cad_hover_region: None,
+            cad_last_hover_check: None,
+            scan_pdf_notice: None,
+            calib_active: false,
+            calib_first: None,
+            calib_raw_dist: None,
+            calib_meters_input: String::new(),
+            manual_scale_input: String::new(),
+            cad_poly_pts: Vec::new(),
         };
         app.recalc_cache();
         app.load_row_into_draft(2);
@@ -3085,12 +3399,20 @@ impl Component for GcspApp {
                         self.show_settings || self.show_new_proj_bar,
                     );
                 }
+                if tick.client_w_dip > 0.0 {
+                    self.client_size_dip = (tick.client_w_dip, tick.client_h_dip);
+                }
                 if let Some((delta, _cx, _cy)) = tick.wheel {
                     if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
                         self.cad_wheel_zoom(delta);
                     }
                 }
-                Self::schedule_drag_poll(context, fast, self.settings.drag_preview_line);
+                Self::schedule_drag_poll(
+                    context,
+                    fast,
+                    self.settings.drag_preview_line,
+                    self.client_size_dip,
+                );
             }
             AppMsg::ToggleSettingsPanel => {
                 self.show_settings = !self.show_settings;
@@ -3114,6 +3436,11 @@ impl Component for GcspApp {
             }
             AppMsg::ToggleWizardPanel => {
                 self.settings.show_wizard = !self.settings.show_wizard;
+                if self.is_narrow() && self.settings.show_wizard {
+                    self.status_text =
+                        "窄屏模式：公式模板区已自动折叠（设置已保留，拉宽窗口后自动恢复显示）"
+                            .into();
+                }
                 tray::save_settings(&self.settings);
                 tray::sync_layout_snapshot(
                     &self.settings,
@@ -3134,6 +3461,11 @@ impl Component for GcspApp {
             AppMsg::ToggleConstants => {
                 self.settings.show_constants = !self.settings.show_constants;
                 tray::save_settings(&self.settings);
+                if self.is_narrow() && self.settings.show_constants {
+                    self.status_text =
+                        "窄屏模式：常用常量区已自动折叠（设置已保留，拉宽窗口后自动恢复显示）"
+                            .into();
+                }
             }
             AppMsg::ToggleDragPreviewLine => {
                 self.settings.drag_preview_line = !self.settings.drag_preview_line;
@@ -3792,7 +4124,18 @@ impl Component for GcspApp {
                         .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
                         .pick_file();
                     match picked {
-                        Some(path) => AppMsg::CadLoaded(load_cad_file(&path)),
+                        Some(path) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "扫描PDF".into());
+                            match load_cad_file_typed(&path) {
+                                Err(e) if e.is_scanned_pdf() => {
+                                    AppMsg::CadScanPdfDetected(name, e.to_string())
+                                }
+                                other => AppMsg::CadLoaded(other.map_err(|e| e.to_string())),
+                            }
+                        }
                         None => AppMsg::CadLoaded(Err("已取消导入图纸".into())),
                     }
                 });
@@ -3804,10 +4147,23 @@ impl Component for GcspApp {
                         .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
                         .pick_files();
                     match picked {
-                        Some(paths) if !paths.is_empty() => {
-                            AppMsg::CadBatchLoaded(paths.iter().map(|p| load_cad_file(p)).collect())
-                        }
-                        _ => AppMsg::CadBatchLoaded(vec![Err("已取消批量导入".into())]),
+                        Some(paths) if !paths.is_empty() => AppMsg::CadBatchLoaded(
+                            paths
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        p.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| "图纸".into()),
+                                        load_cad_file(p),
+                                    )
+                                })
+                                .collect(),
+                        ),
+                        _ => AppMsg::CadBatchLoaded(vec![(
+                            String::new(),
+                            Err("已取消批量导入".into()),
+                        )]),
                     }
                 });
             }
@@ -3815,7 +4171,7 @@ impl Component for GcspApp {
                 let total = results.len();
                 let mut ok_names: Vec<String> = Vec::new();
                 let mut errs: Vec<String> = Vec::new();
-                for r in results {
+                for (fname, r) in results {
                     match r {
                         Ok(cad) => {
                             ok_names.push(cad.display_name.clone());
@@ -3823,7 +4179,18 @@ impl Component for GcspApp {
                             // 最后一张成为当前图纸；撤销栈每张一条可逐步回退
                             self.update(AppMsg::CadLoaded(Ok(cad)), context);
                         }
-                        Err(e) => errs.push(e),
+                        Err(e) => {
+                            // 扫描 PDF 不只报错：挂手动量测入口横幅
+                            // （TODO(cad): 改按可区分错误类型判断）
+                            if e.contains("扫描") {
+                                self.scan_pdf_notice = Some((fname.clone(), e.clone()));
+                            }
+                            errs.push(if fname.is_empty() {
+                                e
+                            } else {
+                                format!("{fname}：{e}")
+                            });
+                        }
                     }
                 }
                 self.status_text = format!(
@@ -3837,6 +4204,12 @@ impl Component for GcspApp {
                         format!("：{}", errs.join("；"))
                     }
                 );
+                if self.scan_pdf_notice.is_some() {
+                    self.tab = WorkspaceTab::Cad;
+                    self.status_text.push_str(
+                        "。其中扫描 PDF 可走手动量测：见图纸页横幅「创建手动量测图纸」+ 两点校准 + 描面积（无 OCR）",
+                    );
+                }
             }
             AppMsg::LoadDemoCad => {
                 self.update(AppMsg::CadLoaded(Ok(build_demo_drawing())), context);
@@ -3873,7 +4246,11 @@ impl Component for GcspApp {
                 self.cad_highlight_layer = None;
                 self.cad_focus_bounds = None;
                 self.cad_selected_region = None;
+                self.cad_hover_region = None;
                 self.cad_measure_first = None;
+                self.cad_poly_pts.clear();
+                self.calib_first = None;
+                self.calib_raw_dist = None;
                 self.cad_pending = None;
                 self.cad_excluded_blocks.clear();
                 self.diff_report.clear();
@@ -3893,7 +4270,145 @@ impl Component for GcspApp {
                 self.refresh_cad_caches();
                 self.rerender_cad_preview();
             }
-            AppMsg::CadLoaded(Err(e)) => self.status_text = e,
+            AppMsg::CadLoaded(Err(e)) => {
+                // 兜底：其他入口的扫描 PDF 错误同样走手动量测引导
+                // （TODO(cad): 改按可区分错误类型判断，不靠文案）
+                if e.contains("扫描") {
+                    self.update(AppMsg::CadScanPdfDetected("扫描PDF".into(), e), context);
+                } else {
+                    self.status_text = e;
+                }
+            }
+            AppMsg::CadScanPdfDetected(name, err) => {
+                self.scan_pdf_notice = Some((name.clone(), err));
+                self.tab = WorkspaceTab::Cad;
+                self.status_text = format!(
+                    "「{name}」是扫描 PDF（仅图片、无矢量几何，未做 OCR、未识别文字）。可作为图片图纸手动量测：点横幅「创建手动量测图纸」，对照原 PDF 先两点校准比例，再用测长/描面积量测；或转 DXF/DWG 后重新导入自动取量"
+                );
+            }
+            AppMsg::DismissScanPdfNotice => {
+                self.scan_pdf_notice = None;
+                self.status_text = "已关闭扫描 PDF 手动量测提示".into();
+            }
+            AppMsg::CreateManualSheet => {
+                let name = self
+                    .scan_pdf_notice
+                    .take()
+                    .map(|(n, _)| n)
+                    .unwrap_or_else(|| "扫描PDF".into());
+                self.update(AppMsg::CadLoaded(Ok(manual_sheet_document(&name))), context);
+                self.calib_active = true;
+                self.cad_tool = CadTool::MeasureLength;
+                self.status_text = "已创建手动量测图纸（空白网格、无图片底图、无 OCR）。请对照原 PDF：先在画布点已知实际距离的两端做两点校准并填实际米数应用，再用测长/描面积手动量测；未校准前数值不可入表".into();
+            }
+            AppMsg::ToggleCalib => {
+                self.calib_active = !self.calib_active;
+                self.calib_first = None;
+                if !self.calib_active {
+                    self.calib_raw_dist = None;
+                }
+                self.status_text = if self.calib_active {
+                    "两点校准已开启：在画布依次点已知实际距离的两端，再填实际距离（米）点「应用校准」".into()
+                } else {
+                    "两点校准已取消".into()
+                };
+            }
+            AppMsg::EditCalibMeters(v) => self.calib_meters_input = v,
+            AppMsg::EditManualScale(v) => self.manual_scale_input = v,
+            AppMsg::ApplyCalib => {
+                let meters: Result<f64, _> = self.calib_meters_input.trim().parse();
+                match (self.calib_raw_dist, meters) {
+                    (Some(raw), Ok(m)) if raw > 0.0 && m.is_finite() && m > 0.0 => {
+                        let scale = m / raw;
+                        if let Some(cad) = &mut self.cad_doc {
+                            match cad.set_manual_scale(scale, "校准") {
+                                Ok(()) => {
+                                    self.persist_active_cad_into_doc();
+                                    self.is_dirty = true;
+                                    self.refresh_cad_caches();
+                                    self.calib_active = false;
+                                    self.calib_first = None;
+                                    self.calib_raw_dist = None;
+                                    self.status_text = format!(
+                                        "两点校准完成：{raw:.2} 图纸单位 = {m} m，比例 scale={scale:.6} 米/单位（来源：手动校准）；后续测长/描面积按此换算，请再量一条已知边复核"
+                                    );
+                                }
+                                Err(e) => self.status_text = e,
+                            }
+                        } else {
+                            self.status_text = "请先导入图纸或创建手动量测图纸，再应用校准".into();
+                        }
+                    }
+                    (None, _) => {
+                        self.status_text =
+                            "尚未取两点：点「两点校准」后在画布依次点已知距离两端".into()
+                    }
+                    _ => {
+                        self.status_text =
+                            "实际距离须为正数（米，如 3.6），请修正后再应用校准".into()
+                    }
+                }
+            }
+            AppMsg::ApplyManualScale => {
+                let parsed: Result<f64, _> = self.manual_scale_input.trim().parse();
+                match parsed {
+                    Ok(scale) if scale.is_finite() && scale > 0.0 => {
+                        if let Some(cad) = &mut self.cad_doc {
+                            match cad.set_manual_scale(scale, "手动比例") {
+                                Ok(()) => {
+                                    self.persist_active_cad_into_doc();
+                                    self.is_dirty = true;
+                                    self.refresh_cad_caches();
+                                    self.status_text = format!(
+                                        "手动比例已应用：scale={scale} 米/图纸单位（来源：手动）；测长/面积按此换算，请量一条已知边复核"
+                                    );
+                                }
+                                Err(e) => self.status_text = e,
+                            }
+                        } else {
+                            self.status_text = "请先导入图纸或创建手动量测图纸，再应用比例".into();
+                        }
+                    }
+                    _ => {
+                        self.status_text =
+                            "比例须为正数（米/图纸单位，如 mm 图纸填 0.001），请修正后再应用".into()
+                    }
+                }
+            }
+            AppMsg::FinishPolygonMeasure => {
+                if self.cad_poly_pts.len() < 3 {
+                    self.status_text = "描面积至少点 3 个顶点后再完成".into();
+                } else {
+                    let scale = self.cad_scale_len();
+                    let area = polygon_area_m2(&self.cad_poly_pts, scale);
+                    let n = self.cad_poly_pts.len();
+                    let d_id = self.active_drawing_id();
+                    self.cad_pending = Some(PendingMeasure {
+                        layer: "手动描量测".into(),
+                        block_name: None,
+                        kind: MeasureKind::Area,
+                        value: area,
+                        unit: "m²".into(),
+                        label: format!("{d_id} / 手动描面积({n}顶点) / 面积"),
+                        name: "手动描面积".into(),
+                    });
+                    self.cad_poly_pts.clear();
+                    self.status_text = format!(
+                        "描面积完成：{n} 个顶点，面积 {area:.3}m²（按当前比例换算，未校准图纸须先校准）。右侧「确认入表」写入计算书"
+                    );
+                }
+            }
+            AppMsg::UndoPolygonPoint => {
+                self.cad_poly_pts.pop();
+                self.status_text = format!(
+                    "描面积：已撤销上一点，剩 {} 个顶点",
+                    self.cad_poly_pts.len()
+                );
+            }
+            AppMsg::ClearPolygonPoints => {
+                self.cad_poly_pts.clear();
+                self.status_text = "描面积：已清空顶点".into();
+            }
             AppMsg::SelectSavedDrawing(idx) => {
                 self.rebar_annotations.clear();
                 self.rebar_checked.clear();
@@ -3903,6 +4418,8 @@ impl Component for GcspApp {
                 self.geo_scanned_for = None;
                 self.geo_selected = None;
                 self.cad_highlight_layer = None;
+                self.cad_hover_region = None;
+                self.cad_poly_pts.clear();
                 self.restore_drawing_at(idx);
             }
             AppMsg::SetCadUnit(unit) => {
@@ -3985,8 +4502,13 @@ impl Component for GcspApp {
                     _ => 640.0,
                 };
                 self.status_text = format!(
-                    "画布显示宽度 {}px（点击图纸编号可选中闭合环）",
-                    self.cad_canvas_w as i32
+                    "画布显示宽度 {}px{}（点击图纸编号可选中闭合环）",
+                    self.eff_canvas_w() as i32,
+                    if self.is_narrow() {
+                        "（窄屏按可用空间收缩，拉宽恢复所选宽度）"
+                    } else {
+                        ""
+                    }
                 );
             }
             AppMsg::CadCanvasClicked(sx, sy) => {
@@ -3998,6 +4520,41 @@ impl Component for GcspApp {
             }
             AppMsg::CadPointerMoved(sx, sy, left_pressed) => {
                 self.cad_hover = Some((sx, sy, Instant::now()));
+                // 闭合环徽章悬停：拾取/点选面积工具下节流 80ms 计算悬停环，
+                // 仅悬停环变化时更新状态并重绘（工具栏同步显示环号）。
+                // 拖拽平移中不算悬停，避免与平移抢状态。
+                if !left_pressed
+                    && matches!(self.cad_tool, CadTool::Pick | CadTool::MeasureArea)
+                    && !self.calib_active
+                {
+                    let due = self
+                        .cad_last_hover_check
+                        .map(|t| t.elapsed() >= Duration::from_millis(80))
+                        .unwrap_or(true);
+                    if due {
+                        self.cad_last_hover_check = Some(Instant::now());
+                        let cv_w = self.eff_canvas_w();
+                        let px = sx / cv_w * 960.0;
+                        let py = sy / (cv_w * 0.625) * 600.0;
+                        let opts = self.cad_render_options();
+                        let hover = self.cad_doc.as_ref().and_then(|cad| {
+                            let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
+                            let view = opts
+                                .focus_bounds
+                                .unwrap_or_else(|| cad.effective_view_bounds());
+                            let span = ((view.2 - view.0).max(view.3 - view.1)).max(1.0);
+                            let tol = (span * 0.06 / self.cad_zoom.max(0.25)).max(1.0);
+                            nearest_closed_region(cad, wx, wy, tol)
+                                .map(|r| (r.layer, r.region_index, r.number))
+                        });
+                        if hover != self.cad_hover_region {
+                            self.cad_hover_region = hover;
+                            // 仅悬停环变化才重绘（80ms 节流在上），
+                            // 徽章悬停高亮随 PNG 更新，工具栏环号同步
+                            self.rerender_cad_preview();
+                        }
+                    }
+                }
                 // 测量工具下悬停吸附提示（节流 150ms，避免逐帧扫描全部图元）
                 if self.cad_tool != CadTool::Pick && !left_pressed {
                     let due = self
@@ -4006,8 +4563,9 @@ impl Component for GcspApp {
                         .unwrap_or(true);
                     if due {
                         self.cad_last_snap_check = Some(Instant::now());
-                        let px = sx / self.cad_canvas_w * 960.0;
-                        let py = sy / (self.cad_canvas_w * 0.625) * 600.0;
+                        let cv_w = self.eff_canvas_w();
+                        let px = sx / cv_w * 960.0;
+                        let py = sy / (cv_w * 0.625) * 600.0;
                         let opts = self.cad_render_options();
                         if let Some(cad) = &self.cad_doc {
                             let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
@@ -4555,12 +5113,19 @@ impl Component for GcspApp {
             AppMsg::SetCadTool(tool) => {
                 self.cad_tool = tool;
                 self.cad_measure_first = None;
+                if tool != CadTool::MeasurePolygon {
+                    self.cad_poly_pts.clear();
+                }
                 self.status_text = match tool {
                     CadTool::Pick => "工具：拾取（点击闭合环选中，右侧确认入表）".into(),
                     CadTool::MeasureLength => {
                         "工具：测长（依次点两点，自动吸附端点/交点/圆心）".into()
                     }
                     CadTool::MeasureArea => "工具：点选面积（点在闭合环内部）".into(),
+                    CadTool::MeasurePolygon => {
+                        "工具：描面积（依次点多边形顶点，点「完成描面积」算面积；扫描 PDF 手动量测用）"
+                            .into()
+                    }
                     CadTool::BlockExclude => {
                         "工具：图块排除（点图块实例排除/恢复，计数按有效数入表）".into()
                     }
@@ -5031,7 +5596,17 @@ impl Component for GcspApp {
                     "重导 [{d_id}] 完成：{changed_cnt} 条量测变化（右侧/汇总页看旧/新/差额），{held_cnt} 条因人工覆盖/锁定保留旧值待确认，{unrecomputed} 条未能自动重算保留旧值"
                 );
             }
-            AppMsg::CadReimportLoaded(Err(e)) => self.status_text = e,
+            AppMsg::CadReimportLoaded(Err(e)) => {
+                if e.contains("扫描") {
+                    // 重导的是扫描 PDF：当前图纸不被替换，挂手动量测入口
+                    self.update(
+                        AppMsg::CadScanPdfDetected("扫描PDF（重导）".into(), e),
+                        context,
+                    );
+                } else {
+                    self.status_text = e;
+                }
+            }
             AppMsg::ExportDiffReport => {
                 if self.diff_report.is_empty() {
                     self.status_text =
@@ -5091,11 +5666,19 @@ impl Component for GcspApp {
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
+        // 小屏派生布局（1366x768@125% 约 1093 DIP 宽）：narrow 时自动
+        // 折叠常量区/公式模板区、压缩列宽、缩短工具栏文案、收缩画布；
+        // 全部为 effective 值，用户 settings 不改写，拉宽自动恢复。
+        let narrow = self.is_narrow();
+        let eff_show_constants = self.eff_show_constants();
+        let eff_show_wizard = self.eff_show_wizard();
+        let eff_canvas_w = self.eff_canvas_w();
+        tray::set_effective_wizard_visible(eff_show_wizard);
         // 发布滚轮画布区域（近似左缘=边距8+左侧栏+分隔8+内衬6），供子类化判断光标是否在画布列
         tray::set_wheel_canvas(
             self.tab == WorkspaceTab::Cad && self.cad_doc.is_some(),
-            8.0 + self.settings.left_width + 8.0 + 6.0,
-            self.cad_canvas_w + 12.0,
+            8.0 + self.eff_left_w() + 8.0 + 6.0,
+            eff_canvas_w + 12.0,
         );
         let pal = ThemePalette::for_mode(self.settings.is_dark);
         // 主题色同步（修深色切换整屏变暗文字不可见）：同一帧把窗口
@@ -5114,7 +5697,7 @@ impl Component for GcspApp {
         let d = self.doc.total_decimals;
         // 旧设置文件里可能存了低于下限的行高，渲染时再钳制一次防压缩重叠
         let row_h = self.settings.row_height.clamp(MIN_ROW_H, MAX_ROW_H);
-        let cols = dynamic_table_cols(&self.settings.col_widths);
+        let cols = dynamic_table_cols(&self.eff_col_widths(), narrow);
         let handle_col = |id: u8| {
             if self.active_drag_edge == id {
                 pal.sel_bar
@@ -5189,7 +5772,14 @@ impl Component for GcspApp {
                                 ),
                             Button::new()
                                 .background(Brush::Solid(pal.btn_bg))
-                                .content(btn_txt("导入 DWG/DXF/PDF", pal.text_pri))
+                                .content(btn_txt(
+                                    if narrow {
+                                        "导入图纸"
+                                    } else {
+                                        "导入 DWG/DXF/PDF"
+                                    },
+                                    pal.text_pri,
+                                ))
                                 .on_click(context.message(AppMsg::PickImportCad)),
                             Button::new()
                                 .background(Brush::Solid(if self.sidebar_collapsed {
@@ -5198,7 +5788,9 @@ impl Component for GcspApp {
                                     pal.btn_bg
                                 }))
                                 .content(btn_txt(
-                                    if self.sidebar_collapsed {
+                                    if narrow {
+                                        "侧栏"
+                                    } else if self.sidebar_collapsed {
                                         "展开侧栏"
                                     } else {
                                         "折叠侧栏"
@@ -5248,19 +5840,30 @@ impl Component for GcspApp {
                                 .on_click(context.message(AppMsg::SaveProject)),
                             Button::new()
                                 .background(Brush::Solid(pal.btn_bg))
-                                .content(btn_txt("导出 Excel", pal.text_acc))
+                                .content(btn_txt(
+                                    if narrow { "导出" } else { "导出 Excel" },
+                                    pal.text_acc,
+                                ))
                                 .on_click(context.message(AppMsg::PickExportXlsx)),
                             Button::new()
                                 .background(Brush::Solid(pal.btn_bg))
                                 .content(btn_txt(
-                                    &format!("↶撤销({})", self.undo_stack.len()),
+                                    &if narrow {
+                                        format!("↶({})", self.undo_stack.len())
+                                    } else {
+                                        format!("↶撤销({})", self.undo_stack.len())
+                                    },
                                     pal.text_pri,
                                 ))
                                 .on_click(context.message(AppMsg::Undo)),
                             Button::new()
                                 .background(Brush::Solid(pal.btn_bg))
                                 .content(btn_txt(
-                                    &format!("↷重做({})", self.redo_stack.len()),
+                                    &if narrow {
+                                        format!("↷({})", self.redo_stack.len())
+                                    } else {
+                                        format!("↷重做({})", self.redo_stack.len())
+                                    },
                                     pal.text_pri,
                                 ))
                                 .on_click(context.message(AppMsg::Redo)),
@@ -5277,7 +5880,9 @@ impl Component for GcspApp {
                                     pal.btn_bg
                                 }))
                                 .content(btn_txt(
-                                    if self.settings.show_detail_pane {
+                                    if narrow {
+                                        "公式区"
+                                    } else if self.settings.show_detail_pane {
                                         "收起公式区"
                                     } else {
                                         "展开公式区"
@@ -5290,18 +5895,22 @@ impl Component for GcspApp {
                                 ))
                                 .on_click(context.message(AppMsg::ToggleDetailPane)),
                             Button::new()
-                                .background(Brush::Solid(if self.settings.show_wizard {
+                                .background(Brush::Solid(if eff_show_wizard {
                                     pal.btn_active_bg
                                 } else {
                                     pal.btn_bg
                                 }))
                                 .content(btn_txt(
-                                    if self.settings.show_wizard {
+                                    if narrow && self.settings.show_wizard {
+                                        "模板·窄屏折叠"
+                                    } else if narrow {
+                                        "模板"
+                                    } else if self.settings.show_wizard {
                                         "收起公式模板"
                                     } else {
                                         "公式模板"
                                     },
-                                    if self.settings.show_wizard {
+                                    if eff_show_wizard {
                                         pal.text_acc
                                     } else {
                                         pal.text_pri
@@ -5315,7 +5924,7 @@ impl Component for GcspApp {
                                     pal.btn_bg
                                 }))
                                 .content(btn_txt(
-                                    "⚙ 设置",
+                                    if narrow { "⚙" } else { "⚙ 设置" },
                                     if self.show_settings {
                                         pal.text_acc
                                     } else {
@@ -5609,7 +6218,7 @@ impl Component for GcspApp {
             })
             .collect();
 
-        let (top_tree_ratio, bot_const_ratio) = if self.settings.show_constants {
+        let (top_tree_ratio, bot_const_ratio) = if eff_show_constants {
             let t = self.settings.left_tree_pct.clamp(22.0, 82.0);
             (t, (100.0 - t).max(18.0))
         } else {
@@ -5699,7 +6308,9 @@ impl Component for GcspApp {
                                         .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
                                         .background(Brush::Solid(pal.btn_bg))
                                         .content(btn_txt_small(
-                                            if self.settings.show_constants {
+                                            if narrow && self.settings.show_constants {
+                                                "窄屏折叠"
+                                            } else if eff_show_constants {
                                                 "折叠 ▲"
                                             } else {
                                                 "展开 ▼"
@@ -5710,7 +6321,7 @@ impl Component for GcspApp {
                                         .grid_column(1),
                                 )),
                             {
-                                let const_body: View = if self.settings.show_constants {
+                                let const_body: View = if eff_show_constants {
                                     ScrollViewer::new()
                                         .grid_row(1)
                                         .content(
@@ -5719,7 +6330,11 @@ impl Component for GcspApp {
                                         .into()
                                 } else {
                                     TextBlock::new()
-                                        .text("已折叠")
+                                        .text(if narrow && self.settings.show_constants {
+                                            "窄屏自动折叠（拉宽窗口恢复）"
+                                        } else {
+                                            "已折叠"
+                                        })
                                         .foreground(fg_mut.clone())
                                         .font_size(11.0)
                                         .grid_row(1)
@@ -5731,6 +6346,46 @@ impl Component for GcspApp {
                 )
                 .grid_row(2),
             ));
+
+        // 扫描 PDF 手动量测横幅（图纸页两分支共用一份 View）：
+        // 明确无 OCR/无底图，引导创建手动量测图纸+校准+描量测，
+        // 也可关闭后转 DXF/DWG 重新导入。
+        let scan_banner: View = match &self.scan_pdf_notice {
+            Some((name, err)) => round_card(
+                pal.grp1_bg,
+                pal.warn,
+                Thickness::new(10.0, 7.0, 10.0, 7.0),
+                8.0,
+                StackPanel::new().spacing(5.0).children((
+                    TextBlock::new()
+                        .text(format!(
+                            "扫描 PDF 手动量测：「{name}」仅含图片、无矢量几何（{err}）。本软件未做 OCR、未识别图中文字，也无图片底图；可对照原 PDF 手动量测：①创建手动量测图纸 ②两点校准比例 ③测长/描面积。或转 DXF/DWG 后重新导入自动取量。"
+                        ))
+                        .foreground(Brush::Solid(pal.warn))
+                        .font_size(12.0)
+                        .text_wrapping(TextWrapping::Wrap),
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(5.0)
+                        .children((
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_active_bg))
+                                .content(btn_txt("创建手动量测图纸", pal.text_acc))
+                                .on_click(context.message(AppMsg::CreateManualSheet)),
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_bg))
+                                .content(btn_txt("在当前图纸校准/描量测", pal.text_pri))
+                                .on_click(context.message(AppMsg::ToggleCalib)),
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_bg))
+                                .content(btn_txt("关闭提示", pal.text_pri))
+                                .on_click(context.message(AppMsg::DismissScanPdfNotice)),
+                        )),
+                )),
+            )
+            .into(),
+            None => Grid::new().into(),
+        };
 
         // 3. 中央主区
         let center_workspace: Grid = match self.tab {
@@ -6602,6 +7257,10 @@ impl Component for GcspApp {
                     let sel_tip = self.cad_selected_region.as_ref()
                         .and_then(|(l, i)| region_global_number(cad, l, *i))
                         .map(|n| format!("  |  已选闭合环 #{n}")).unwrap_or_default();
+                    // 悬停环号（与画布徽章悬停高亮对应，点击即选中该环）
+                    let hover_tip = self.cad_hover_region.as_ref()
+                        .map(|(_, _, n)| format!("  |  悬停闭合环 #{n}（点击选中）"))
+                        .unwrap_or_default();
                     // 导入诊断横幅：天正/代理等不支持实体醒目警告（不埋在待确认队列里）
                     let diag_banner: View = match cad_import_warning(cad) {
                         Some(w) => round_card(
@@ -6626,27 +7285,41 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("缩小-", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(0.74))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("主体", pal.text_pri)).on_click(context.message(AppMsg::CadResetView)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("全范围", pal.text_pri)).on_click(context.message(AppMsg::CadShowFullBounds)),
-                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(&format!("画布{}px", self.cad_canvas_w as i32), pal.text_pri)).on_click(context.message(AppMsg::CadCycleCanvasSize)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(&format!("画布{}px", eff_canvas_w as i32), pal.text_pri)).on_click(context.message(AppMsg::CadCycleCanvasSize)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("←", pal.text_pri)).on_click(context.message(AppMsg::CadPan(-0.18, 0.0))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("→", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.18, 0.0))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, 0.18))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, -0.18))),
-                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除高亮", pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
-                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("⚙ 按构件生成计算式", pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
-                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "清高亮" } else { "清除高亮" }, pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "按构件生成" } else { "⚙ 按构件生成计算式" }, pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "平法识别" } else { "钢筋平法识别" }, pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("批量导入", pal.text_pri)).on_click(context.message(AppMsg::PickImportCadBatch)),
-                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("重新导入(差异对比)", pal.text_pri)).on_click(context.message(AppMsg::PickReimportCad)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "重新导入" } else { "重新导入(差异对比)" }, pal.text_pri)).on_click(context.message(AppMsg::PickReimportCad)),
                             )),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
                                 let mut btns: Vec<View> = vec![
                                     TextBlock::new().text("工具:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
                                 ];
-                                for tool in [CadTool::Pick, CadTool::MeasureLength, CadTool::MeasureArea, CadTool::BlockExclude] {
+                                for tool in [CadTool::Pick, CadTool::MeasureLength, CadTool::MeasureArea, CadTool::MeasurePolygon, CadTool::BlockExclude] {
                                     let active = self.cad_tool == tool;
                                     btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
                                         .content(btn_txt(tool.label(), if active { pal.text_acc } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetCadTool(tool))).into());
+                                }
+                                btns.push(Button::new().background(Brush::Solid(if self.calib_active { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .content(btn_txt("两点校准", if self.calib_active { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::ToggleCalib)).into());
+                                if self.cad_tool == CadTool::MeasurePolygon {
+                                    btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg))
+                                        .content(btn_txt(&format!("完成描面积({}点)", self.cad_poly_pts.len()), pal.text_acc))
+                                        .on_click(context.message(AppMsg::FinishPolygonMeasure)).into());
+                                    btns.push(Button::new().background(Brush::Solid(pal.btn_bg))
+                                        .content(btn_txt("撤销上一点", pal.text_pri))
+                                        .on_click(context.message(AppMsg::UndoPolygonPoint)).into());
+                                    btns.push(Button::new().background(Brush::Solid(pal.btn_bg))
+                                        .content(btn_txt("清空描点", pal.text_pri))
+                                        .on_click(context.message(AppMsg::ClearPolygonPoints)).into());
                                 }
                                 if !self.cad_excluded_blocks.is_empty() {
                                     btns.push(Button::new().background(Brush::Solid(pal.btn_bg))
@@ -6673,8 +7346,75 @@ impl Component for GcspApp {
                                 }
                                 btns
                             }),
+                            scan_banner,
+                            {
+                                // 校准栏：扫描件/手动图纸/校准开启时显示，
+                                // 平时不占图纸页高度（小屏 614 DIP 高）
+                                let show_calib = self.calib_active
+                                    || self.scan_pdf_notice.is_some()
+                                    || cad.note.contains("手动量测");
+                                let calib_view: View = if show_calib {
+                                    Grid::new()
+                                        .columns([
+                                            GridLength::Auto,
+                                            GridLength::Auto,
+                                            GridLength::Pixel(84.0),
+                                            GridLength::Auto,
+                                            GridLength::Auto,
+                                            GridLength::Pixel(110.0),
+                                            GridLength::Auto,
+                                        ])
+                                        .column_spacing(5.0)
+                                        .children((
+                                            Button::new()
+                                                .background(Brush::Solid(if self.calib_active { pal.btn_active_bg } else { pal.btn_bg }))
+                                                .content(btn_txt(if self.calib_active { "两点校准中(点两端)" } else { "两点校准" }, if self.calib_active { pal.text_acc } else { pal.text_pri }))
+                                                .on_click(context.message(AppMsg::ToggleCalib))
+                                                .grid_column(0),
+                                            TextBlock::new()
+                                                .text(match self.calib_raw_dist {
+                                                    Some(raw) => format!("两点 {raw:.2} 单位 ="),
+                                                    None => "实际距离".into(),
+                                                })
+                                                .foreground(fg_mut.clone())
+                                                .font_size(11.5)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(1),
+                                            themed_text_box(&pal)
+                                                .placeholder_text("米，如3.6")
+                                                .text(self.calib_meters_input.as_str())
+                                                .on_text_changed(context.callback(msg_calib_meters))
+                                                .grid_column(2),
+                                            Button::new()
+                                                .background(Brush::Solid(pal.btn_active_bg))
+                                                .content(btn_txt("应用校准", pal.text_acc))
+                                                .on_click(context.message(AppMsg::ApplyCalib))
+                                                .grid_column(3),
+                                            TextBlock::new()
+                                                .text("或手动比例")
+                                                .foreground(fg_mut.clone())
+                                                .font_size(11.5)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .grid_column(4),
+                                            themed_text_box(&pal)
+                                                .placeholder_text("米/单位，如0.001")
+                                                .text(self.manual_scale_input.as_str())
+                                                .on_text_changed(context.callback(msg_manual_scale))
+                                                .grid_column(5),
+                                            Button::new()
+                                                .background(Brush::Solid(pal.btn_bg))
+                                                .content(btn_txt("应用比例", pal.text_pri))
+                                                .on_click(context.message(AppMsg::ApplyManualScale))
+                                                .grid_column(6),
+                                        ))
+                                        .into()
+                                } else {
+                                    Grid::new().into()
+                                };
+                                calib_view
+                            },
                             diag_banner,
-                            TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 原始实体:{}  几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}  不支持实体:{}  代理实体/对象:{}/{}  自定义类:{}类{hl_tip}{sel_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, cad.raw_entity_count, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count, dg.unsupported_count, dg.proxy_entity_count, dg.proxy_object_count, dg.custom_classes.len())).foreground(if dg.unsupported_count > 0 || dg.proxy_warning.is_some() { Brush::Solid(pal.warn) } else { fg_mut.clone() }).font_size(11.5).text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 原始实体:{}  几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}  不支持实体:{}  代理实体/对象:{}/{}  自定义类:{}类{hl_tip}{sel_tip}{hover_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, cad.raw_entity_count, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count, dg.unsupported_count, dg.proxy_entity_count, dg.proxy_object_count, dg.custom_classes.len())).foreground(if dg.unsupported_count > 0 || dg.proxy_warning.is_some() { Brush::Solid(pal.warn) } else { fg_mut.clone() }).font_size(11.5).text_wrapping(TextWrapping::Wrap),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
                                 let mut btns: Vec<View> = vec![
                                     TextBlock::new().text("构件筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
@@ -6690,7 +7430,7 @@ impl Component for GcspApp {
                         )),
                     ).grid_row(0);
 
-                    let (cv_w, cv_h) = (self.cad_canvas_w, self.cad_canvas_w * 0.625);
+                    let (cv_w, cv_h) = (eff_canvas_w, eff_canvas_w * 0.625);
                     let preview_view: View = if let Some(ref png) = self.cad_preview_path {
                         let uri = format!("file:///{}", png.to_string_lossy().replace('\\', "/"));
                         match Image::new().source(uri.as_str()) {
@@ -7153,13 +7893,14 @@ impl Component for GcspApp {
                     }
 
                     let extract_panel = round_stretch(pal.sidebar_bg, pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((ScrollViewer::new().content(StackPanel::new().spacing(5.0).children(extract_items)),))).grid_column(1);
-                    Grid::new().rows([GridLength::Auto, GridLength::Star(1.0)]).row_spacing(6.0).children((cad_toolbar, Grid::new().columns([GridLength::Star(1.45), GridLength::Star(1.0)]).column_spacing(6.0).grid_row(1).children((canvas_box, extract_panel))))
+                    Grid::new().rows([GridLength::Auto, GridLength::Star(1.0)]).row_spacing(6.0).children((cad_toolbar, Grid::new().columns([GridLength::Star(if narrow { 1.9 } else { 1.45 }), GridLength::Star(1.0)]).column_spacing(6.0).grid_row(1).children((canvas_box, extract_panel))))
                 } else {
                     round_card(
                         pal.surface_bg, pal.border, Thickness::uniform(32.0), 10.0,
                         StackPanel::new().spacing(12.0).children((
+                            scan_banner,
                             TextBlock::new().text("图纸算量起步向导").foreground(fg_pri.clone()).font_size(18.0),
-                            TextBlock::new().text("① 导入 DWG / DXF / 矢量 PDF 图纸（扫描 PDF 不支持；或点击下方加载内置示例）\n② 确认图纸单位/比例（PDF 需两点校准或手动比例）并查看导入诊断\n③ 只对可计量图层/闭合环/图块执行取量入表（文字与标注默认排除）\n④ 图纸与来源引用自动随 .gcsp 保存，在计算书点「在图纸中定位」可随时高亮复核").foreground(fg_mut.clone()).font_size(13.0),
+                            TextBlock::new().text("① 导入 DWG / DXF / 矢量 PDF 图纸（扫描 PDF 走手动量测：两点校准+描面积，无 OCR；或点击下方加载内置示例）\n② 确认图纸单位/比例（PDF 需两点校准或手动比例）并查看导入诊断\n③ 只对可计量图层/闭合环/图块执行取量入表（文字与标注默认排除）\n④ 图纸与来源引用自动随 .gcsp 保存，在计算书点「在图纸中定位」可随时高亮复核").foreground(fg_mut.clone()).font_size(13.0),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("导入 DWG / DXF / PDF 图纸", pal.text_acc)).on_click(context.message(AppMsg::PickImportCad)),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("批量导入(多选)", pal.text_pri)).on_click(context.message(AppMsg::PickImportCadBatch)),
@@ -7172,7 +7913,7 @@ impl Component for GcspApp {
         }.grid_column(2);
 
         // 4. 右侧：参数化公式模板库
-        let wizard_panel: View = if self.settings.show_wizard {
+        let wizard_panel: View = if eff_show_wizard {
             // v1.2.0: 专业按钮改 2x2 + 小内边距/小字号，避免窄栏文字重叠裁切
             let spec_btn = |spec: Specialty, label: &str, col: i32, row: i32| {
                 Button::new()
@@ -7579,24 +8320,26 @@ impl Component for GcspApp {
             6.0,
             TextBlock::new()
                 .text(format!(
-                    "[{save_badge}]  汇总 -> {}   |   {}{drag_preview_txt}",
-                    self.cached_summary, self.status_text
+                    "[{save_badge}]  汇总 -> {}   |   {}{drag_preview_txt}{}",
+                    self.cached_summary,
+                    self.status_text,
+                    if narrow {
+                        "   |   窄屏模式：常量/模板已自动折叠，拉宽恢复"
+                    } else {
+                        ""
+                    }
                 ))
                 .foreground(fg_mut)
                 .font_size(12.0),
         )
         .grid_row(3);
 
-        let (r_split, r_w) = if self.settings.show_wizard {
+        let (r_split, r_w) = if eff_show_wizard {
             (8.0, self.settings.right_width)
         } else {
             (0.0, 0.0)
         };
-        let left_w = if self.sidebar_collapsed {
-            0.0
-        } else {
-            self.settings.left_width.clamp(160.0, 360.0)
-        };
+        let left_w = self.eff_left_w();
         let mid_cols = [
             GridLength::Pixel(left_w),
             GridLength::Pixel(if self.sidebar_collapsed { 0.0 } else { 8.0 }),
@@ -7614,7 +8357,7 @@ impl Component for GcspApp {
             .corner_radius(CornerRadius::uniform(2.0))
             .margin(Thickness::new(2.0, 36.0, 2.0, 36.0))
             .grid_column(1);
-        let right_handle = if self.settings.show_wizard {
+        let right_handle = if eff_show_wizard {
             Border::new()
                 .background(Brush::Solid(handle_col(2)))
                 .width(if matches!(self.drag_preview, Some((2, ..))) {

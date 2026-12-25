@@ -1,7 +1,8 @@
 //! 几何构件识别：不依赖图层名，仅凭图元形状识别墙 / 柱 / 门 / 窗候选，
 //! 与图层分类（`classify_layer_category`）合并：图层类别与几何判读一致时
-//! 置信度加成，最终按「同类且中心距 < 0.3m 或 bounds IoU > 0.5」去重，
-//! 保留置信度高者。图层名只用于加成/排除（轴线、标注层不参与），
+//! 置信度加成；共线相邻的碎墙段先合并为一条长墙（见
+//! `merge_collinear_walls`），最终按「同类且中心距 < 0.3m 或
+//! bounds IoU > 0.5」去重，保留置信度高者。图层名只用于加成/排除（轴线、标注层不参与），
 //! 不作为识别依据——图层叫 "0" 的双线墙同样能被识别。
 //!
 //! 坐标与单位约定（与 `ClosedRegionItem` 一致，便于画布定位/拾取）：
@@ -1310,6 +1311,211 @@ fn suppress_cross_kind(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate
         .collect()
 }
 
+/// 共线相邻墙段合并的纵向最大间隙（米）：小于此值（或纵向重叠）视为
+/// 同一面墙被图元打断/分段绘制；门洞（≥0.7m）等真实开口不会被并掉。
+pub const WALL_MERGE_MAX_GAP_M: f64 = 0.3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// 墙候选在米制下的轴向跨度：沿墙方向区间 + 横向中心线位置。
+#[derive(Debug, Clone, Copy)]
+struct WallSpan {
+    axis: WallAxis,
+    along: (f64, f64),
+    lateral_center: f64,
+}
+
+/// 由 bounds 推断墙的轴向跨度。仅近轴向（水平/竖直）墙参与合并：
+/// bounds 短边应接近墙厚、长边接近墙长；斜墙 bounds 两边都远大于
+/// 墙厚，返回 None 原样保留，避免把斜墙误并（方向信息在候选里
+/// 未单独保存，bounds 是唯一依据）。
+fn wall_span(c: &GeoCandidate, scale: f64) -> Option<WallSpan> {
+    if c.kind != GeoKind::Wall
+        || !c.length_m.is_finite()
+        || c.length_m <= 0.0
+        || !c.width_m.is_finite()
+        || c.width_m <= 0.0
+    {
+        return None;
+    }
+    let bw = (c.bounds.2 - c.bounds.0).abs() * scale;
+    let bh = (c.bounds.3 - c.bounds.1).abs() * scale;
+    let (axis, long_b, short_b) = if bw >= bh {
+        (WallAxis::Horizontal, bw, bh)
+    } else {
+        (WallAxis::Vertical, bh, bw)
+    };
+    // 允许轻微倾斜/绘图误差：短边超出墙厚 0.15m 以上即视为斜墙
+    if short_b > c.width_m + 0.15 || long_b < 0.8 * c.length_m {
+        return None;
+    }
+    let center_m = (c.center.0 * scale, c.center.1 * scale);
+    let (along, lateral_center) = match axis {
+        WallAxis::Horizontal => (
+            (
+                c.bounds.0.min(c.bounds.2) * scale,
+                c.bounds.0.max(c.bounds.2) * scale,
+            ),
+            center_m.1,
+        ),
+        WallAxis::Vertical => (
+            (
+                c.bounds.1.min(c.bounds.3) * scale,
+                c.bounds.1.max(c.bounds.3) * scale,
+            ),
+            center_m.0,
+        ),
+    };
+    Some(WallSpan {
+        axis,
+        along,
+        lateral_center,
+    })
+}
+
+/// 两段墙是否可合并：同方向（同轴向，垂直墙不并）、墙厚接近、
+/// 横向中心线偏移小于墙厚量级（取半墙厚、下限 0.06m，平行双墙
+/// 间距超过墙厚时偏移必然超限，不会误并）、纵向间隙 < 0.3m 或重叠。
+fn walls_mergeable(a: &GeoCandidate, sa: &WallSpan, b: &GeoCandidate, sb: &WallSpan) -> bool {
+    if sa.axis != sb.axis {
+        return false;
+    }
+    let min_width = a.width_m.min(b.width_m);
+    if (a.width_m - b.width_m).abs() > 0.08_f64.max(0.4 * min_width) {
+        return false;
+    }
+    let lateral_tol = (0.5 * min_width).max(0.06);
+    if (sa.lateral_center - sb.lateral_center).abs() > lateral_tol {
+        return false;
+    }
+    // 纵向间隙：>0 为净间隙，<=0 为重叠
+    let gap = sa.along.0.max(sb.along.0) - sa.along.1.min(sb.along.1);
+    gap < WALL_MERGE_MAX_GAP_M
+}
+
+/// 共线相邻墙段合并：真实图纸里一面长墙常被打断成许多小块候选
+/// （如墙块 #164–180），逐块入表既碎又易重复计量。把同方向、
+/// 横向偏移小、纵向间隙 <0.3m 或重叠的墙段（传递闭包）并为一条：
+/// 长度取并集跨度，墙厚/置信度/横向中心取长度加权平均，
+/// bounds 取并集，图层取最长一段的。非墙候选与斜墙原样保留。
+/// 合并后调用方应再跑一遍同类去重（detect 入口已如此）。
+fn merge_collinear_walls(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> {
+    let mut out: Vec<GeoCandidate> = Vec::new();
+    let mut walls: Vec<GeoCandidate> = Vec::new();
+    for c in cands {
+        if c.kind == GeoKind::Wall {
+            walls.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    let spans: Vec<Option<WallSpan>> = walls.iter().map(|c| wall_span(c, scale)).collect();
+    // 并查集：传递合并 A-B、B-C 相邻则 A、B、C 同属一面墙
+    let mut parent: Vec<usize> = (0..walls.len()).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..walls.len() {
+        for j in (i + 1)..walls.len() {
+            if let (Some(si), Some(sj)) = (&spans[i], &spans[j]) {
+                if walls_mergeable(&walls[i], si, &walls[j], sj) {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[ri] = rj;
+                    }
+                }
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for i in 0..walls.len() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    for (_, idxs) in groups {
+        if idxs.len() == 1 {
+            out.push(walls[idxs[0]].clone());
+            continue;
+        }
+        let axis = spans[idxs[0]].expect("合并组内墙必有轴向跨度").axis;
+        let along_min = idxs
+            .iter()
+            .map(|&i| spans[i].unwrap().along.0)
+            .fold(f64::INFINITY, f64::min);
+        let along_max = idxs
+            .iter()
+            .map(|&i| spans[i].unwrap().along.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let total_len: f64 = idxs.iter().map(|&i| walls[i].length_m).sum();
+        let weight = |i: usize| {
+            if total_len > 0.0 {
+                walls[i].length_m / total_len
+            } else {
+                1.0 / idxs.len() as f64
+            }
+        };
+        let width_m: f64 = idxs.iter().map(|&i| walls[i].width_m * weight(i)).sum();
+        let confidence: f64 = idxs
+            .iter()
+            .map(|&i| walls[i].confidence * weight(i))
+            .sum::<f64>()
+            .clamp(0.0, 0.98);
+        let lateral: f64 = idxs
+            .iter()
+            .map(|&i| spans[i].unwrap().lateral_center * weight(i))
+            .sum();
+        let length_m = (along_max - along_min).max(0.0);
+        let center_m = match axis {
+            WallAxis::Horizontal => ((along_min + along_max) / 2.0, lateral),
+            WallAxis::Vertical => (lateral, (along_min + along_max) / 2.0),
+        };
+        let mut bounds = walls[idxs[0]].bounds;
+        for &i in &idxs[1..] {
+            let b = walls[i].bounds;
+            bounds.0 = bounds.0.min(b.0);
+            bounds.1 = bounds.1.min(b.1);
+            bounds.2 = bounds.2.max(b.2);
+            bounds.3 = bounds.3.max(b.3);
+        }
+        let longest = idxs
+            .iter()
+            .max_by(|&&a, &&b| {
+                walls[a]
+                    .length_m
+                    .partial_cmp(&walls[b].length_m)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied()
+            .unwrap();
+        out.push(GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence,
+            center: (center_m.0 / scale, center_m.1 / scale),
+            bounds,
+            length_m,
+            area_m2: length_m * width_m,
+            width_m,
+            label: format!(
+                "墙体·合并{}段 长{:.2}m 厚{:.0}mm",
+                idxs.len(),
+                length_m,
+                width_m * 1000.0
+            ),
+            layer: walls[longest].layer.clone(),
+        });
+    }
+    out
+}
+
 /// 同类去重：中心距 < 0.3m 或 bounds IoU > 0.5 视为同一构件，
 /// 按置信度从高到低贪心保留（即保留置信度高者）。
 fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> {
@@ -1363,7 +1569,13 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
         .into_iter()
         .filter(|c| candidate_is_plausible(c, scale))
         .collect();
-    let mut out = dedupe_candidates(suppress_cross_kind(cands, scale), scale);
+    // 先跨类抑制，再共线合并碎墙段，合并后重新合理性过滤 + 同类去重
+    let merged = merge_collinear_walls(suppress_cross_kind(cands, scale), scale);
+    let merged: Vec<GeoCandidate> = merged
+        .into_iter()
+        .filter(|c| candidate_is_plausible(c, scale))
+        .collect();
+    let mut out = dedupe_candidates(merged, scale);
     out.sort_by(|a, b| {
         a.kind
             .sort_order()
@@ -1838,6 +2050,114 @@ mod tests {
             of_kind(&detect_geometry_candidates(&doc), GeoKind::Wall).is_empty(),
             "超长墙候选应被过滤"
         );
+    }
+
+    /// 水平/竖直墙段候选（bounds 为 mm 原始坐标，厚 240mm）
+    fn wall_piece(bounds: (f64, f64, f64, f64), conf: f64) -> GeoCandidate {
+        let length_m = ((bounds.2 - bounds.0).abs().max((bounds.3 - bounds.1).abs())) / 1000.0;
+        GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: conf,
+            center: ((bounds.0 + bounds.2) / 2.0, (bounds.1 + bounds.3) / 2.0),
+            bounds,
+            length_m,
+            area_m2: length_m * 0.24,
+            width_m: 0.24,
+            label: "墙体·平行双线".into(),
+            layer: "0".into(),
+        }
+    }
+
+    #[test]
+    fn merge_collinear_wall_fragments_into_one() {
+        // 一面长墙被切成 5 小块（块间间隙 50mm、部分重叠），应合并为 1 条
+        let pieces = vec![
+            wall_piece((0.0, 0.0, 1200.0, 240.0), 0.90),
+            wall_piece((1250.0, 0.0, 2450.0, 240.0), 0.80),
+            wall_piece((2400.0, 0.0, 3600.0, 240.0), 0.85), // 与上一块重叠
+            wall_piece((3650.0, 0.0, 4850.0, 240.0), 0.75),
+            wall_piece((4900.0, 0.0, 6100.0, 240.0), 0.88),
+        ];
+        let out = merge_collinear_walls(pieces, 0.001);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let w = &out[0];
+        // 长度取并集跨度 0–6.1m，中心为跨度中点
+        assert!((w.length_m - 6.1).abs() < 1e-9, "{}", w.length_m);
+        assert!((w.center.0 - 3050.0).abs() < 1e-9 && (w.center.1 - 120.0).abs() < 1e-9);
+        assert_eq!(w.bounds, (0.0, 0.0, 6100.0, 240.0));
+        assert!((w.width_m - 0.24).abs() < 1e-9);
+        assert!((w.area_m2 - 6.1 * 0.24).abs() < 1e-9);
+        // 置信度长度加权，落在各段置信度区间内
+        assert!((0.75..=0.90).contains(&w.confidence), "{}", w.confidence);
+        assert!(w.label.contains("合并5段"), "{}", w.label);
+    }
+
+    #[test]
+    fn merge_walls_segmented_double_line_end_to_end() {
+        // 双线墙被打断成 3 段（段间 100mm 缝）：识别入口应只报 1 条长墙
+        let mut prims = Vec::new();
+        for x0 in [0.0, 1900.0, 3800.0] {
+            prims.push(line("0", x0, 0.0, x0 + 1800.0, 0.0));
+            prims.push(line("0", x0, 240.0, x0 + 1800.0, 240.0));
+        }
+        let doc = make_doc(0.001, prims, vec![], vec![]);
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            (walls[0].length_m - 5.6).abs() < 1e-6,
+            "{}",
+            walls[0].length_m
+        );
+    }
+
+    #[test]
+    fn parallel_double_walls_do_not_merge() {
+        // 两面平行墙中心距 360mm > 墙厚 240mm（净距 120mm）：不合并
+        let out = merge_collinear_walls(
+            vec![
+                wall_piece((0.0, 0.0, 3600.0, 240.0), 0.9),
+                wall_piece((0.0, 360.0, 3600.0, 600.0), 0.9),
+            ],
+            0.001,
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn perpendicular_walls_do_not_merge() {
+        // 横墙 + 竖墙在端部相接（L 形转角）：方向不同，不合并
+        let out = merge_collinear_walls(
+            vec![
+                wall_piece((0.0, 0.0, 3600.0, 240.0), 0.9),
+                wall_piece((3360.0, 0.0, 3600.0, 3000.0), 0.9),
+            ],
+            0.001,
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        // 竖墙自身的碎段则应合并
+        let out = merge_collinear_walls(
+            vec![
+                wall_piece((0.0, 0.0, 240.0, 1500.0), 0.9),
+                wall_piece((0.0, 1550.0, 240.0, 3050.0), 0.8),
+            ],
+            0.001,
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!((out[0].length_m - 3.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn collinear_walls_with_door_gap_do_not_merge() {
+        // 共线但间隙 900mm（门洞）：不合并，保留两段
+        let out = merge_collinear_walls(
+            vec![
+                wall_piece((0.0, 0.0, 2000.0, 240.0), 0.9),
+                wall_piece((2900.0, 0.0, 4900.0, 240.0), 0.9),
+            ],
+            0.001,
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
     }
 
     #[test]

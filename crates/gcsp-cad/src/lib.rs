@@ -12,7 +12,13 @@ mod pdf;
 mod proxy;
 pub mod rebar;
 
-pub use geometry::{GeoCandidate, GeoKind, confidence_band, detect_geometry_candidates};
+pub use geometry::{
+    GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, confidence_band, detect_geometry_candidates,
+};
+pub use pdf::{
+    PdfImportError, TwoPointCalibration, calibrate_from_pixel_distance, calibrate_two_point,
+    manual_measure_area_m2, manual_measure_length_m,
+};
 pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
 
@@ -1646,6 +1652,28 @@ $doc.Close($false)
     ))
 }
 
+/// 与 `load_cad_file` 相同，但错误为可区分类型：扫描 PDF 返回
+/// `PdfImportError::ScannedPdf{pages, image_count}`，app 据此走图片图纸
+/// 手动校准入口（两点校准 `calibrate_two_point` + 手动量测）；
+/// 其余失败为 `PdfImportError::Other(中文消息)`，可直接展示。
+pub fn load_cad_file_typed(path: &Path) -> Result<CadDocument, PdfImportError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "pdf" {
+        let display_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("drawing")
+            .to_string();
+        let sha = compute_file_sha256(path);
+        return pdf::load_pdf_document(path, &display_name, &sha);
+    }
+    load_cad_file(path).map_err(PdfImportError::Other)
+}
+
 pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let ext = path
         .extension()
@@ -1660,8 +1688,10 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let sha = compute_file_sha256(path);
 
     if ext == "pdf" {
-        // 矢量 PDF：解析内容流路径转几何；扫描件（仅图片）在 pdf 模块内明确报错
-        return pdf::load_pdf_document(path, &display_name, &sha);
+        // 矢量 PDF：解析内容流路径转几何；扫描件（仅图片）报错文本与
+        // PdfImportError::ScannedPdf 的 Display 一致（可区分类型见
+        // load_cad_file_typed）
+        return pdf::load_pdf_document(path, &display_name, &sha).map_err(|e| e.to_string());
     }
     let (dxf_path, note) = if ext == "dwg" {
         convert_dwg_to_temp_dxf(path)?
@@ -2591,6 +2621,65 @@ pub fn nearest_closed_region(
     best.map(|(_, r)| r)
 }
 
+/// 闭合环徽章聚合阈值：环数超过此值时 Auto 模式只画选中+悬停徽章，
+/// 避免真实大图上百个编号徽章糊成一片、拖慢重绘。
+pub const BADGE_AGGREGATE_THRESHOLD: usize = 100;
+
+/// 闭合环编号徽章显示策略（`CadRenderOptions::badge_mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BadgeMode {
+    /// 环数 <= [`BADGE_AGGREGATE_THRESHOLD`] 全画；超过只画选中+悬停。
+    #[default]
+    Auto,
+    /// 无论环数多少全画（拖拽快速预览时仍只画选中+悬停，保流畅）。
+    All,
+    /// 始终只画选中+悬停。
+    SelectedAndHover,
+}
+
+/// 徽章可见性纯函数：`count` 为闭合环总数，`selected`/`hover` 为
+/// 环在 `closed_region_refs(doc)` 中的下标（非全局编号 #n）。
+/// 环数 <= 阈值全画；超过只画选中与悬停（越界下标忽略）。
+/// 返回长度恒为 `count`，选中环在聚合模式下必画。
+pub fn badge_visibility(count: usize, selected: Option<usize>, hover: Option<usize>) -> Vec<bool> {
+    if count <= BADGE_AGGREGATE_THRESHOLD {
+        return vec![true; count];
+    }
+    let mut visible = vec![false; count];
+    for idx in [selected, hover].into_iter().flatten() {
+        if idx < count {
+            visible[idx] = true;
+        }
+    }
+    visible
+}
+
+/// 结合显示策略与快速预览的徽章可见性（渲染内部用）：
+/// 快速预览或 SelectedAndHover 只画选中+悬停；All 全画；Auto 走阈值聚合。
+fn badge_visibility_for(
+    mode: BadgeMode,
+    count: usize,
+    selected: Option<usize>,
+    hover: Option<usize>,
+    fast_preview: bool,
+) -> Vec<bool> {
+    if fast_preview || mode == BadgeMode::SelectedAndHover {
+        // 借聚合分支实现「只画选中+悬停」：count 超阈值时即此语义，
+        // count 小时手动构造，避免与 badge_visibility 逻辑分叉
+        let mut visible = vec![false; count];
+        for idx in [selected, hover].into_iter().flatten() {
+            if idx < count {
+                visible[idx] = true;
+            }
+        }
+        visible
+    } else if mode == BadgeMode::All {
+        vec![true; count]
+    } else {
+        badge_visibility(count, selected, hover)
+    }
+}
+
 /// 渲染选项：focus_bounds 有值时画布缩放定位到该范围（闭合环/图层/全图）
 #[derive(Debug, Clone, Default)]
 pub struct CadRenderOptions {
@@ -2599,9 +2688,15 @@ pub struct CadRenderOptions {
     pub pan_y_frac: f64,
     pub highlight_layer: Option<String>,
     pub focus_bounds: Option<(f64, f64, f64, f64)>,
-    /// 选中的闭合环 (图层, 环序号)：画红色徽章 + 范围框
+    /// 选中的闭合环 (图层, 环序号)：画红色徽章 + 范围框，聚合模式下必画
     pub selected_region: Option<(String, usize)>,
+    /// 鼠标悬停的闭合环 (图层, 环序号)，由 app 按指针位置拾取后传入：
+    /// 画类别色徽章 + 琥珀色范围框；环数 >100 聚合时与选中环一同保留，
+    /// 其余徽章不画。None=无悬停。
+    pub hover_region: Option<(String, usize)>,
     pub show_region_badges: bool,
+    /// 徽章显示策略：默认 Auto（>100 个环只画选中+悬停，<=100 全画）
+    pub badge_mode: BadgeMode,
     /// 类别筛选：Some(墙) 时只突出墙体，其余压到极淡；None=全部按类别着色
     pub category_filter: Option<ComponentCategory>,
     /// 拖拽中快速预览：关抗锯齿、降圆弧段数、只画选中徽章，松手后全量重绘
@@ -2682,7 +2777,9 @@ pub fn render_cad_preview_png(
         highlight_layer: highlight_layer.map(|s| s.to_string()),
         focus_bounds: None,
         selected_region: None,
+        hover_region: None,
         show_region_badges: true,
+        badge_mode: BadgeMode::Auto,
         category_filter: None,
         fast_preview: false,
         rebar_markers: Vec::new(),
@@ -2899,12 +2996,25 @@ pub fn render_cad_preview_png_with_blocks(
         }
     }
 
-    // 闭合环编号徽章：编号与右侧量测列表、计算书来源标签一一对应
+    // 闭合环编号徽章：编号与右侧量测列表、计算书来源标签一一对应。
+    // 聚合策略：环数 >100（Auto）或快速预览时只画选中+悬停徽章，
+    // 避免徽章糊成一片；选中环必画（见 badge_visibility）。
     if opts.show_region_badges {
         let refs = closed_region_refs(doc);
-        // 环太多时只画选中的，避免徽章糊成一片
-        let draw_all = refs.len() <= 300 && !opts.fast_preview;
-        for r in &refs {
+        let pos_of = |target: &Option<(String, usize)>| {
+            target.as_ref().and_then(|(l, i)| {
+                refs.iter()
+                    .position(|r| &r.layer == l && r.region_index == *i)
+            })
+        };
+        let visibility = badge_visibility_for(
+            opts.badge_mode,
+            refs.len(),
+            pos_of(&opts.selected_region),
+            pos_of(&opts.hover_region),
+            opts.fast_preview,
+        );
+        for (idx, r) in refs.iter().enumerate() {
             if !visible_layers.contains(r.layer.as_str()) {
                 continue;
             }
@@ -2913,15 +3023,21 @@ pub fn render_cad_preview_png_with_blocks(
                 .as_ref()
                 .map(|(l, i)| l == &r.layer && *i == r.region_index)
                 .unwrap_or(false);
-            if !draw_all && !is_sel {
+            let is_hover = !is_sel
+                && opts
+                    .hover_region
+                    .as_ref()
+                    .map(|(l, i)| l == &r.layer && *i == r.region_index)
+                    .unwrap_or(false);
+            if !visibility[idx] && !is_sel {
                 continue;
             }
             let (sx, sy) = to_s(r.center.0, r.center.1);
             if sx < -20.0 || sy < -20.0 || sx > width as f32 + 20.0 || sy > height as f32 + 20.0 {
                 continue;
             }
-            if is_sel {
-                // 选中环范围框
+            if is_sel || is_hover {
+                // 选中环红范围框 / 悬停环琥珀范围框（细一档，与选中区分）
                 let p1 = to_s(r.bounds.0, r.bounds.3);
                 let p2 = to_s(r.bounds.2, r.bounds.1);
                 let mut pb = tiny_skia::PathBuilder::new();
@@ -2932,13 +3048,18 @@ pub fn render_cad_preview_png_with_blocks(
                 pb.close();
                 if let Some(path) = pb.finish() {
                     let mut paint = tiny_skia::Paint::default();
-                    paint.set_color(tiny_skia::Color::from_rgba8(248, 113, 113, 255));
+                    let (br, bg, bb) = if is_sel {
+                        (248, 113, 113)
+                    } else {
+                        (251, 191, 36)
+                    };
+                    paint.set_color(tiny_skia::Color::from_rgba8(br, bg, bb, 255));
                     paint.anti_alias = true;
                     pixmap.stroke_path(
                         &path,
                         &paint,
                         &tiny_skia::Stroke {
-                            width: 2.4,
+                            width: if is_sel { 2.4 } else { 1.6 },
                             ..Default::default()
                         },
                         tiny_skia::Transform::identity(),
@@ -4554,6 +4675,97 @@ mod tests {
             (wx - 2700.0).abs() < 1.0 && (wy - 2100.0).abs() < 1.0,
             "{wx},{wy}"
         );
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn badge_visibility_threshold_and_aggregation() {
+        // <=100 全画（与选中/悬停无关）
+        assert!(badge_visibility(0, None, None).is_empty());
+        assert!(badge_visibility(100, None, None).iter().all(|&v| v));
+        assert!(badge_visibility(3, Some(0), Some(2)).iter().all(|&v| v));
+        // >100 只画选中+悬停，选中必画
+        let v = badge_visibility(101, Some(5), Some(90));
+        assert_eq!(v.len(), 101);
+        assert_eq!(v.iter().filter(|&&x| x).count(), 2);
+        assert!(v[5] && v[90]);
+        // 无选中/悬停时聚合模式一个不画；选中=悬停只画一个
+        assert!(badge_visibility(500, None, None).iter().all(|&x| !x));
+        let v = badge_visibility(500, Some(7), Some(7));
+        assert_eq!(v.iter().filter(|&&x| x).count(), 1);
+        assert!(v[7]);
+        // 越界下标忽略，不崩
+        let v = badge_visibility(200, Some(999), Some(3));
+        assert_eq!(v.iter().filter(|&&x| x).count(), 1);
+        assert!(v[3]);
+        // 策略层：All 全画、SelectedAndHover 恒聚合、快速预览恒聚合
+        assert!(
+            badge_visibility_for(BadgeMode::All, 500, None, None, false)
+                .iter()
+                .all(|&x| x)
+        );
+        let v = badge_visibility_for(BadgeMode::SelectedAndHover, 3, Some(1), None, false);
+        assert_eq!(v, vec![false, true, false]);
+        let v = badge_visibility_for(BadgeMode::All, 3, Some(2), Some(0), true);
+        assert_eq!(v, vec![true, false, true]);
+        assert_eq!(BadgeMode::default(), BadgeMode::Auto);
+    }
+
+    #[test]
+    fn render_many_regions_badge_aggregation_no_crash() {
+        // 150 个闭合环：Auto 聚合（选中+悬停）、All、快速预览均应正常渲染
+        let mut doc = build_demo_drawing();
+        let regions: Vec<ClosedRegionItem> = (0..150)
+            .map(|i| {
+                let x = (i % 15) as f64 * 600.0;
+                let y = (i / 15) as f64 * 420.0;
+                ClosedRegionItem::new(
+                    "ROOM".into(),
+                    500.0 * 400.0,
+                    1800.0,
+                    (x + 250.0, y + 200.0),
+                    (x, y, x + 500.0, y + 400.0),
+                )
+            })
+            .collect();
+        doc.layers.get_mut("ROOM").unwrap().closed_regions = regions;
+        assert_eq!(closed_region_refs(&doc).len(), 152); // ROOM 150 + COLUMN 2
+        let out = std::env::temp_dir().join("gcsp_render_badges_agg_test.png");
+        for opts in [
+            CadRenderOptions {
+                zoom: 1.0,
+                show_region_badges: true,
+                selected_region: Some(("ROOM".into(), 3)),
+                hover_region: Some(("ROOM".into(), 77)),
+                ..Default::default() // badge_mode=Auto 聚合
+            },
+            CadRenderOptions {
+                zoom: 1.0,
+                show_region_badges: true,
+                badge_mode: BadgeMode::All,
+                hover_region: Some(("ROOM".into(), 3)),
+                ..Default::default()
+            },
+            CadRenderOptions {
+                zoom: 1.0,
+                show_region_badges: true,
+                fast_preview: true,
+                selected_region: Some(("ROOM".into(), 3)),
+                hover_region: Some(("ROOM".into(), 3)), // 悬停=选中
+                ..Default::default()
+            },
+            CadRenderOptions {
+                zoom: 1.0,
+                show_region_badges: true,
+                badge_mode: BadgeMode::SelectedAndHover,
+                selected_region: Some(("不存在的图层".into(), 9999)),
+                hover_region: Some(("ROOM".into(), 9999)), // 越界不崩
+                ..Default::default()
+            },
+        ] {
+            render_cad_preview_png_ex(&doc, &out, 960, 600, &opts).unwrap();
+            assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+        }
         let _ = std::fs::remove_file(&out);
     }
 

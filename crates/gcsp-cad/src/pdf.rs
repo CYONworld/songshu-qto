@@ -14,7 +14,9 @@
 //!   旋转后页面坐标；CropBox（无则 MediaBox）外几何裁掉（线段 Liang-Barsky、
 //!   闭合多边形 Sutherland–Hodgman）。
 //! - 裁剪路径（W/W*）、虚线、透明度、填充图案不处理。
-//! - 无矢量路径但有图片（扫描件）直接报错，提示转 DXF，不做 OCR/矢量化。
+//! - 无矢量路径但有图片（扫描件）返回可区分的
+//!   `PdfImportError::ScannedPdf{pages, image_count}`，供 app 走图片图纸
+//!   手动校准入口（两点校准见 `calibrate_two_point`），不做假 OCR/矢量化。
 
 use crate::{
     CadDocument, CadPrimitive, CadTextItem, ClosedRegionItem, ImportDiagnostics, LayerStat,
@@ -37,6 +39,151 @@ const PAGE_GAP_MM: f64 = 10.0;
 
 type Pt = (f64, f64);
 type Rgb = (f64, f64, f64);
+
+/// PDF 导入错误（可区分类型）：app 应匹配 `ScannedPdf` 后走图片图纸
+/// 手动校准入口（展示页图 + 两点校准 + 手动量测），其余错误按
+/// `Other` 的中文消息提示用户。旧入口 `load_cad_file` 仍返回 String
+/// （即本类型的 Display 文本），新代码请用 `load_cad_file_typed`。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PdfImportError {
+    /// 扫描件/栅格图 PDF：无矢量路径、仅含图片，无法自动取量。
+    /// `pages` 为页数，`image_count` 为图片 XObject 总数。
+    ScannedPdf { pages: usize, image_count: usize },
+    /// 其他导入失败（文件损坏、加密、空内容等），消息可直接展示。
+    Other(String),
+}
+
+impl PdfImportError {
+    pub fn is_scanned_pdf(&self) -> bool {
+        matches!(self, Self::ScannedPdf { .. })
+    }
+}
+
+impl std::fmt::Display for PdfImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScannedPdf { pages, image_count } => write!(
+                f,
+                "扫描PDF不支持自动取量：该 PDF 共 {pages} 页、无矢量路径、仅含 {image_count} 张图片\
+                 （扫描件/栅格图）。可走手动校准量测（两点校准后在图上手动量测），\
+                 或转DXF后导入（在 CAD 中描图/矢量化，或让出图方提供 DXF/DWG 原图）。"
+            ),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PdfImportError {}
+
+impl From<String> for PdfImportError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
+impl From<&str> for PdfImportError {
+    fn from(msg: &str) -> Self {
+        Self::Other(msg.to_string())
+    }
+}
+
+/// 两点校准结果（图片/扫描图纸手动量测用）：在图上点选已知实际长度
+/// 的两点后，像素距离与实际米数之比即全图比例。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TwoPointCalibration {
+    /// 校准两点的像素距离
+    pub pixel_distance: f64,
+    /// 校准两点间的实际长度（米，用户输入）
+    pub real_length_m: f64,
+    /// 每像素对应的实际毫米数
+    pub mm_per_px: f64,
+    /// 每像素对应的实际米数；与 `CadDocument.scale` 语义一致
+    /// （图纸坐标为像素时 length_m = 像素距离 × scale）
+    pub scale: f64,
+}
+
+impl TwoPointCalibration {
+    /// 像素距离换算实际长度（米）
+    pub fn length_m(&self, pixel_distance: f64) -> f64 {
+        pixel_distance * self.scale
+    }
+    /// 两像素点间实际距离（米）
+    pub fn point_distance_m(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
+        self.length_m(((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt())
+    }
+    /// 像素面积换算实际面积（平方米）
+    pub fn area_m2(&self, pixel_area: f64) -> f64 {
+        pixel_area * self.scale * self.scale
+    }
+}
+
+/// 两点校准：`p1`/`p2` 为图上点选的像素坐标，`real_length_m` 为两点间
+/// 已知实际长度（米，如轴线间距 3.6m）。两点重合、坐标非有限或实际
+/// 长度 <=0 时返回 None（app 应提示重新点选/输入，不做猜测）。
+pub fn calibrate_two_point(
+    p1: (f64, f64),
+    p2: (f64, f64),
+    real_length_m: f64,
+) -> Option<TwoPointCalibration> {
+    if ![p1.0, p1.1, p2.0, p2.1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let pixel_distance = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
+    calibrate_from_pixel_distance(pixel_distance, real_length_m)
+}
+
+/// 已知像素距离时的两点校准（同 `calibrate_two_point`，免传坐标）。
+pub fn calibrate_from_pixel_distance(
+    pixel_distance: f64,
+    real_length_m: f64,
+) -> Option<TwoPointCalibration> {
+    if !pixel_distance.is_finite()
+        || pixel_distance <= 1e-9
+        || !real_length_m.is_finite()
+        || real_length_m <= 0.0
+    {
+        return None;
+    }
+    let scale = real_length_m / pixel_distance;
+    Some(TwoPointCalibration {
+        pixel_distance,
+        real_length_m,
+        mm_per_px: scale * 1000.0,
+        scale,
+    })
+}
+
+/// 手动量测折线长度（米）：`pts` 为图上点选的像素坐标，
+/// `closed=true` 时含末点回首点的闭合段。少于 2 点返回 0。
+pub fn manual_measure_length_m(cal: &TwoPointCalibration, pts: &[(f64, f64)], closed: bool) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut px: f64 = pts
+        .windows(2)
+        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
+        .sum();
+    if closed {
+        let (f, l) = (pts[0], pts[pts.len() - 1]);
+        px += ((f.0 - l.0).powi(2) + (f.1 - l.1).powi(2)).sqrt();
+    }
+    cal.length_m(px)
+}
+
+/// 手动量测多边形面积（平方米，鞋带公式取绝对值，与点序方向无关）。
+/// 少于 3 点返回 0。
+pub fn manual_measure_area_m2(cal: &TwoPointCalibration, pts: &[(f64, f64)]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut s = 0.0;
+    for i in 0..pts.len() {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
+        s += x1 * y2 - x2 * y1;
+    }
+    cal.area_m2((s / 2.0).abs())
+}
 
 /// PDF 变换矩阵 [a b c d e f]：x' = a·x + c·y + e，y' = b·x + d·y + f
 #[derive(Debug, Clone, Copy)]
@@ -1218,12 +1365,13 @@ fn page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<&'a Dictionar
     out
 }
 
-/// 矢量 PDF 导入入口（load_cad_file 的 .pdf 分支）。
+/// 矢量 PDF 导入入口（load_cad_file / load_cad_file_typed 的 .pdf 分支）。
+/// 扫描件返回 `PdfImportError::ScannedPdf`，其余失败为 `Other(消息)`。
 pub(crate) fn load_pdf_document(
     path: &Path,
     display_name: &str,
     sha: &str,
-) -> Result<CadDocument, String> {
+) -> Result<CadDocument, PdfImportError> {
     let doc = Document::load(path).map_err(|e| {
         format!(
             "PDF 解析失败：{e}（文件可能损坏或有打开密码；加密 PDF 请先解除密码，或转 DXF 后导入）"
@@ -1456,13 +1604,13 @@ pub(crate) fn load_pdf_document(
     }
 
     if primitives.is_empty() {
-        // 无矢量几何：区分扫描件（有图片）与空文件，都明确报错并指引转 DXF
+        // 无矢量几何：扫描件（有图片）返回可区分类型供 app 走手动校准；
+        // 空文件/仅文字为 Other，都明确报错并指引转 DXF
         if image_total > 0 {
-            return Err(
-                "扫描PDF不支持：该 PDF 无矢量路径、仅含图片（扫描件/栅格图），无法直接取量。\
-                 请转DXF后导入（在 CAD 中描图/矢量化，或让出图方提供 DXF/DWG 原图）。"
-                    .into(),
-            );
+            return Err(PdfImportError::ScannedPdf {
+                pages: page_count,
+                image_count: image_total,
+            });
         }
         return Err(
             "该 PDF 未找到矢量路径（空内容或仅文字），无法取量。若为扫描PDF不支持直接导入，\
@@ -1781,6 +1929,74 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(err.contains("矢量"), "{err}");
         assert!(err.contains("DXF"), "{err}");
+    }
+
+    #[test]
+    fn pdf_scanned_typed_error_distinguishable() {
+        use crate::load_cad_file_typed;
+        // 2 页扫描件：类型化入口返回 ScannedPdf{pages, image_count}
+        let scanned = "q 612 0 0 792 0 0 cm /Im1 Do Q\n";
+        let path = write_temp_pdf(
+            "gcsp_pdf_scanned_typed_test.pdf",
+            &build_pdf(&[(scanned, true), (scanned, true)]),
+        );
+        let err = load_cad_file_typed(&path).expect_err("scanned pdf must error");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            err,
+            PdfImportError::ScannedPdf {
+                pages: 2,
+                image_count: 2
+            }
+        );
+        assert!(err.is_scanned_pdf());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("扫描") && msg.contains("手动校准") && msg.contains("DXF"),
+            "{msg}"
+        );
+
+        // 空内容不是扫描件：Other，且 is_scanned_pdf 为假
+        let path = write_temp_pdf(
+            "gcsp_pdf_empty_typed_test.pdf",
+            &build_pdf(&[("q Q\n", false)]),
+        );
+        let err = load_cad_file_typed(&path).expect_err("empty pdf must error");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err, PdfImportError::Other(_)), "{err:?}");
+        assert!(!err.is_scanned_pdf());
+    }
+
+    #[test]
+    fn two_point_calibration_and_manual_measure() {
+        // 图上两点相距 720px（3-4-5 三角形 432/576），实际轴距 3.6m
+        let cal = calibrate_two_point((100.0, 100.0), (532.0, 676.0), 3.6).unwrap();
+        assert!((cal.pixel_distance - 720.0).abs() < 1e-9);
+        assert!((cal.mm_per_px - 5.0).abs() < 1e-9, "{}", cal.mm_per_px);
+        assert!((cal.scale - 0.005).abs() < 1e-12);
+        // 200px = 1m；面积 40000px² = 1m²
+        assert!((cal.length_m(200.0) - 1.0).abs() < 1e-9);
+        assert!((cal.point_distance_m((0.0, 0.0), (200.0, 0.0)) - 1.0).abs() < 1e-9);
+        assert!((cal.area_m2(40_000.0) - 1.0).abs() < 1e-9);
+        // 已知像素距离版结果一致
+        assert_eq!(calibrate_from_pixel_distance(720.0, 3.6), Some(cal));
+        // 手动量测：200×200px 方框周长 4m、面积 1m²（点序反转面积不变）
+        let square = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)];
+        assert!((manual_measure_length_m(&cal, &square, true) - 4.0).abs() < 1e-9);
+        assert!((manual_measure_length_m(&cal, &square, false) - 3.0).abs() < 1e-9);
+        assert!((manual_measure_area_m2(&cal, &square) - 1.0).abs() < 1e-9);
+        let mut reversed = square;
+        reversed.reverse();
+        assert!((manual_measure_area_m2(&cal, &reversed) - 1.0).abs() < 1e-9);
+        assert_eq!(manual_measure_length_m(&cal, &[(0.0, 0.0)], false), 0.0);
+        assert_eq!(manual_measure_area_m2(&cal, &square[..2]), 0.0);
+        // 无效输入返回 None，不猜比例
+        assert!(calibrate_two_point((1.0, 1.0), (1.0, 1.0), 3.6).is_none());
+        assert!(calibrate_two_point((0.0, 0.0), (100.0, 0.0), 0.0).is_none());
+        assert!(calibrate_two_point((0.0, 0.0), (100.0, 0.0), -1.0).is_none());
+        assert!(calibrate_two_point((f64::NAN, 0.0), (100.0, 0.0), 1.0).is_none());
+        assert!(calibrate_from_pixel_distance(0.0, 1.0).is_none());
+        assert!(calibrate_from_pixel_distance(100.0, f64::INFINITY).is_none());
     }
 
     #[test]

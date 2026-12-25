@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI8, AtomicI32, AtomicIsize, AtomicU8, AtomicU64, Ordering,
+};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
@@ -68,6 +70,14 @@ pub fn wheel_pending() -> bool {
 }
 
 static SHOW_WIZARD_FLAG: AtomicBool = AtomicBool::new(true);
+/// 窄屏派生可见性覆盖（app 每帧发布 effective 值）：-1=未发布（用
+/// SHOW_WIZARD_FLAG），0=窄屏自动折叠，1=显示。用户 settings 不被改写，
+/// 拖拽命中判定与画面一致，避免抓到已折叠的右栏分隔条。
+static EFFECTIVE_WIZARD_VISIBLE: AtomicI8 = AtomicI8::new(-1);
+
+pub fn set_effective_wizard_visible(visible: bool) {
+    EFFECTIVE_WIZARD_VISIBLE.store(if visible { 1 } else { 0 }, Ordering::Relaxed);
+}
 static SHOW_SETTINGS_FLAG: AtomicBool = AtomicBool::new(false);
 static SHOW_DETAIL_FLAG: AtomicBool = AtomicBool::new(true);
 
@@ -225,6 +235,10 @@ pub struct DragTickResult {
     pub changed: Option<(f64, f64, f64, f64, bool)>,
     /// 累积滚轮事件 (delta, 光标客户区DIP x, y)
     pub wheel: Option<(i32, f64, f64)>,
+    /// 窗口客户区尺寸（DIP，已除 DPI 缩放）；0=尚未取得（窗口未就绪/
+    /// 不可见）。app 据此派生窄屏布局（1366x768@125% 约 1093x614 DIP）。
+    pub client_w_dip: f64,
+    pub client_h_dip: f64,
 }
 
 pub fn sample_edge_drag() -> DragTickResult {
@@ -234,6 +248,8 @@ pub fn sample_edge_drag() -> DragTickResult {
             active_mode: 0,
             changed: None,
             wheel: take_wheel_event(),
+            client_w_dip: 0.0,
+            client_h_dip: 0.0,
         };
     }
     unsafe {
@@ -244,6 +260,8 @@ pub fn sample_edge_drag() -> DragTickResult {
                 active_mode: 0,
                 changed: None,
                 wheel: take_wheel_event(),
+                client_w_dip: 0.0,
+                client_h_dip: 0.0,
             };
         }
         let mut pt = POINT { x: 0, y: 0 };
@@ -274,10 +292,12 @@ pub fn sample_edge_drag() -> DragTickResult {
         let rw = RIGHT_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let pct = TREE_PCT_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let dh = DETAIL_H_X10.load(Ordering::Relaxed) as f64 / 10.0;
-        let (show_wiz, show_det) = (
-            SHOW_WIZARD_FLAG.load(Ordering::Relaxed),
-            SHOW_DETAIL_FLAG.load(Ordering::Relaxed),
-        );
+        let show_wiz = match EFFECTIVE_WIZARD_VISIBLE.load(Ordering::Relaxed) {
+            0 => false,
+            1 => true,
+            _ => SHOW_WIZARD_FLAG.load(Ordering::Relaxed),
+        };
+        let show_det = SHOW_DETAIL_FLAG.load(Ordering::Relaxed);
 
         let mut mode = DRAG_MODE.load(Ordering::Relaxed);
         let mut hit = 0u8;
@@ -347,12 +367,16 @@ pub fn sample_edge_drag() -> DragTickResult {
                     active_mode: 0,
                     changed: Some((nlw, nrw, npct, ndh, true)),
                     wheel: take_wheel_event(),
+                    client_w_dip: cw,
+                    client_h_dip: ch,
                 };
             }
             return DragTickResult {
                 active_mode: mode,
                 changed: Some((nlw, nrw, npct, ndh, false)),
                 wheel: take_wheel_event(),
+                client_w_dip: cw,
+                client_h_dip: ch,
             };
         }
         if hit != 0 {
@@ -367,6 +391,8 @@ pub fn sample_edge_drag() -> DragTickResult {
             active_mode: hit,
             changed: None,
             wheel: take_wheel_event(),
+            client_w_dip: cw,
+            client_h_dip: ch,
         }
     }
 }
