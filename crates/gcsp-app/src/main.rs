@@ -1770,7 +1770,7 @@ impl GcspApp {
             .rebar_annotations
             .iter()
             .zip(self.rebar_checked.iter())
-            .filter(|(_, &c)| c)
+            .filter(|&(_, &c)| c)
             .map(|(a, _)| a.clone())
             .collect();
         if selected.is_empty() {
