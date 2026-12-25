@@ -120,6 +120,11 @@ pub struct AppSettings {
     pub col_widths: [f64; 6], // 编号/名称/公式/单位/工程量/引用代码 (备注列自适应)
     #[serde(default = "def_true")]
     pub show_constants: bool, // v1.2.0: 左下角常用常量区可折叠
+    /// beta.9 拖拽预览线：true=拖分隔条时内容区冻结、只显示预览线
+    /// 目标值，松手才应用布局；false=beta.8 实时跟随。旧设置文件
+    /// 无此字段时默认 true。
+    #[serde(default = "def_true")]
+    pub drag_preview_line: bool,
 }
 
 impl Default for AppSettings {
@@ -136,6 +141,7 @@ impl Default for AppSettings {
             row_height: def_row_h(),
             col_widths: def_cols(),
             show_constants: true,
+            drag_preview_line: true,
         }
     }
 }

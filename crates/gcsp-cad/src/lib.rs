@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod pdf;
+pub mod geometry;
 pub mod rebar;
 
+pub use geometry::{detect_geometry_candidates, GeoCandidate, GeoKind};
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

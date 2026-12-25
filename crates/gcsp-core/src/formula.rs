@@ -618,3 +618,295 @@ pub fn to_excel_formula(expr: &Expr, var_cell_map: &HashMap<String, String>) -> 
         }
     }
 }
+// ---------------------------------------------------------------------------
+// 公式编辑自动补全（纯函数，UI 后续接入）
+// ---------------------------------------------------------------------------
+
+/// 一条补全候选。`kind` 取值：`"function"`（内置函数）/ `"param"`（工程参数）/
+/// `"measurement"`（量测变量），供 UI 区分图标与插入行为（如函数后补 `(`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    /// 插入文本：函数名 / 参数名 / 量测变量名（不含括号）。
+    pub text: String,
+    /// 说明：函数为签名 + 中文释义，参数/量测为类别说明。
+    pub detail: String,
+    pub kind: String,
+}
+
+/// 内置函数表：与 `eval_call` 的分支一一对应，顺序一致，便于核对完整性。
+/// 新增函数时两处都要加。
+const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
+    ("PI", "PI() 圆周率"),
+    ("SQRT", "SQRT(x) 开平方"),
+    ("ABS", "ABS(x) 绝对值"),
+    ("INT", "INT(x) 向下取整"),
+    ("ROUND", "ROUND(x,n) 四舍五入到 n 位小数"),
+    ("ROUNDUP", "ROUNDUP(x,n) 向上舍入到 n 位小数"),
+    ("ROUNDDOWN", "ROUNDDOWN(x,n) 向下舍入到 n 位小数"),
+    ("POWER", "POWER(x,y) 幂 x^y"),
+    ("MOD", "MOD(a,b) 取余"),
+    ("MAX", "MAX(a,b,...) 最大值"),
+    ("MIN", "MIN(a,b,...) 最小值"),
+    ("SUM", "SUM(a,b,...) 求和"),
+    ("IF", "IF(cond,then,else) 条件选择"),
+    ("SIND", "SIND(deg) 正弦（角度）"),
+    ("COSD", "COSD(deg) 余弦（角度）"),
+    ("TAND", "TAND(deg) 正切（角度）"),
+    ("SIN", "SIN(rad) 正弦（弧度）"),
+    ("COS", "COS(rad) 余弦（弧度）"),
+    ("TAN", "TAN(rad) 正切（弧度）"),
+    ("TRAPEZOID", "TRAPEZOID(a,b,h) 梯形面积 (a+b)*h/2"),
+    ("PRISMOID", "PRISMOID(a1,b1,a2,b2,h) 拟柱体体积"),
+    ("CIRCLE_S", "CIRCLE_S(d) 圆面积（d 为直径）"),
+    ("CIRCLE_C", "CIRCLE_C(d) 圆周长（d 为直径）"),
+    ("REBAR_W", "REBAR_W(d) 钢筋每米重量 kg/m（d 为直径 mm）"),
+    ("PIPE_INSU", "PIPE_INSU(d,delta,len) 管道保温体积（管径/保温厚/长度）"),
+];
+
+const MAX_COMPLETIONS: usize = 12;
+
+/// 把 `cursor`（字节偏移）钳制到 `[0, input.len()]` 内的字符边界。
+fn clamp_cursor(input: &str, cursor: usize) -> usize {
+    let mut c = cursor.min(input.len());
+    while c > 0 && !input.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
+/// 光标前当前标识符片段的起始字节偏移：字母/数字/下划线/中文
+/// （`char::is_alphanumeric` 含中文等 Unicode 字母）连续段。
+fn fragment_start(input: &str, cursor: usize) -> usize {
+    let mut start = cursor;
+    for (i, ch) in input[..cursor].char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+/// 公式自动补全候选。
+///
+/// - `cursor` 为字节偏移，越界或落在多字节字符中间时自动钳制到字符边界。
+/// - 取光标前标识符片段（字母/数字/下划线/中文），对内置函数、参数名、
+///   量测变量名做大小写不敏感匹配：前缀匹配优先，包含匹配次之；同一档内
+///   顺序为参数 → 量测 → 函数（用户自有名称优先于内置函数）。
+/// - 无片段时返回参数 + 全部函数（不含量测，避免列表被量测 ID 淹没）。
+/// - 纯数字片段视为数字字面量，返回空（避免输数字时弹出量测建议）。
+/// - 结果去重（按文本大小写不敏感，保留先出现者），上限 12 条。
+pub fn formula_completions(
+    input: &str,
+    cursor: usize,
+    params: &[String],
+    measurements: &[String],
+) -> Vec<CompletionItem> {
+    let cursor = clamp_cursor(input, cursor);
+    let start = fragment_start(input, cursor);
+    let fragment = &input[start..cursor];
+
+    if !fragment.is_empty() && fragment.bytes().all(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
+
+    // 候选池：参数 → 量测 → 函数（无片段时不含量测）。
+    let mut pool: Vec<CompletionItem> = Vec::new();
+    for name in params {
+        let name = name.trim();
+        if !name.is_empty() {
+            pool.push(CompletionItem {
+                text: name.to_string(),
+                detail: "工程参数".to_string(),
+                kind: "param".to_string(),
+            });
+        }
+    }
+    if !fragment.is_empty() {
+        for name in measurements {
+            let name = name.trim();
+            if !name.is_empty() {
+                pool.push(CompletionItem {
+                    text: name.to_string(),
+                    detail: "量测变量".to_string(),
+                    kind: "measurement".to_string(),
+                });
+            }
+        }
+    }
+    for (name, detail) in BUILTIN_FUNCTIONS {
+        pool.push(CompletionItem {
+            text: name.to_string(),
+            detail: detail.to_string(),
+            kind: "function".to_string(),
+        });
+    }
+
+    let frag_lower = fragment.to_lowercase();
+    let mut prefix: Vec<CompletionItem> = Vec::new();
+    let mut contains: Vec<CompletionItem> = Vec::new();
+    for item in pool {
+        if fragment.is_empty() {
+            prefix.push(item);
+            continue;
+        }
+        let text_lower = item.text.to_lowercase();
+        if text_lower.starts_with(&frag_lower) {
+            prefix.push(item);
+        } else if text_lower.contains(&frag_lower) {
+            contains.push(item);
+        }
+    }
+
+    let mut out: Vec<CompletionItem> = Vec::new();
+    for item in prefix.into_iter().chain(contains) {
+        if out
+            .iter()
+            .any(|seen: &CompletionItem| seen.text.eq_ignore_ascii_case(&item.text))
+        {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= MAX_COMPLETIONS {
+            break;
+        }
+    }
+    out
+}
+
+/// 把光标前标识符片段替换为 `chosen`，返回 `(新文本, 新光标字节偏移)`。
+/// 无片段时在光标处插入；光标后文本原样保留。`cursor` 钳制规则同
+/// [`formula_completions`]。
+pub fn apply_completion(input: &str, cursor: usize, chosen: &str) -> (String, usize) {
+    let cursor = clamp_cursor(input, cursor);
+    let start = fragment_start(input, cursor);
+    let mut out = String::with_capacity(input.len() - (cursor - start) + chosen.len());
+    out.push_str(&input[..start]);
+    out.push_str(chosen);
+    out.push_str(&input[cursor..]);
+    (out, start + chosen.len())
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    fn texts(items: &[CompletionItem]) -> Vec<&str> {
+        items.iter().map(|i| i.text.as_str()).collect()
+    }
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn prefix_matches_builtin_case_insensitive() {
+        let items = formula_completions("pri", 3, &[], &[]);
+        assert_eq!(texts(&items), vec!["PRISMOID"]);
+        assert_eq!(items[0].kind, "function");
+        assert!(items[0].detail.contains("PRISMOID(a1,b1,a2,b2,h)"));
+    }
+
+    #[test]
+    fn fragment_taken_from_cursor_not_whole_input() {
+        // 光标在片段末尾、后面还有运算符与数字：只按 "PIPE" 匹配。
+        let input = "2*PIPE+1";
+        let items = formula_completions(input, 6, &[], &[]);
+        assert_eq!(texts(&items), vec!["PIPE_INSU"]);
+    }
+
+    #[test]
+    fn prefix_before_contains() {
+        // "IN" 前缀：INT；包含：SIND/COSD?（无 IN? COSD 无）SIN、MIN、PIPE_INSU。
+        let items = formula_completions("IN", 2, &[], &[]);
+        let t = texts(&items);
+        assert_eq!(t[0], "INT");
+        for name in ["SIN", "MIN", "PIPE_INSU"] {
+            assert!(t.contains(&name), "{name} 应在包含匹配中: {t:?}");
+            assert!(t.iter().position(|x| *x == "INT") < t.iter().position(|x| *x == name));
+        }
+    }
+
+    #[test]
+    fn chinese_param_and_measurement_match() {
+        let params = owned(&["墙厚", "墙高", "板厚"]);
+        let meas = owned(&["墙长量测", "D01_M001"]);
+        let items = formula_completions("墙", "墙".len(), &params, &meas);
+        assert_eq!(texts(&items), vec!["墙厚", "墙高", "墙长量测"]);
+        assert_eq!(items[0].kind, "param");
+        assert_eq!(items[2].kind, "measurement");
+    }
+
+    #[test]
+    fn measurement_id_with_digits_and_underscore() {
+        let meas = owned(&["D01_M001", "D02_M002"]);
+        let items = formula_completions("D01_M", 5, &[], &meas);
+        assert_eq!(texts(&items), vec!["D01_M001"]);
+    }
+
+    #[test]
+    fn empty_fragment_returns_params_then_functions_capped() {
+        let params = owned(&["墙厚"]);
+        let meas = owned(&["D01_M001"]);
+        let items = formula_completions("2*", 2, &params, &meas);
+        assert_eq!(items.len(), 12);
+        assert_eq!(items[0].text, "墙厚");
+        assert_eq!(items[1].text, "PI");
+        // 无片段不含量测。
+        assert!(!texts(&items).contains(&"D01_M001"));
+    }
+
+    #[test]
+    fn dedup_and_cap() {
+        // 参数与函数同名、参数重复：只保留一条（参数优先）。
+        let params = owned(&["MAX", "max", "墙厚", "墙厚"]);
+        let items = formula_completions("MA", 2, &params, &[]);
+        assert_eq!(texts(&items), vec!["MAX"]);
+        assert_eq!(items[0].kind, "param");
+        // 上限 12：空片段 + 大量参数。
+        let many: Vec<String> = (0..30).map(|i| format!("参数{i}")).collect();
+        assert_eq!(formula_completions("", 0, &many, &[]).len(), 12);
+    }
+
+    #[test]
+    fn pure_number_fragment_no_completions() {
+        assert!(
+            formula_completions("0.24", 4, &owned(&["墙厚"]), &owned(&["D01_M001"])).is_empty()
+        );
+    }
+
+    #[test]
+    fn cursor_clamped_to_char_boundary() {
+        // cursor 落在 "墙" 的中间字节、以及越界：不 panic，按钳制后片段匹配。
+        let input = "墙厚";
+        let items = formula_completions(input, 1, &owned(&["墙厚"]), &[]);
+        assert!(items.len() <= 12);
+        let items = formula_completions(input, 999, &owned(&["墙厚"]), &[]);
+        assert_eq!(texts(&items), vec!["墙厚"]);
+    }
+
+    #[test]
+    fn apply_replaces_fragment_and_moves_cursor() {
+        let (out, cur) = apply_completion("2*pri+1", 5, "PRISMOID");
+        assert_eq!(out, "2*PRISMOID+1");
+        assert_eq!(cur, "2*PRISMOID".len());
+
+        // 中文片段。
+        let input = "墙*2";
+        let (out, cur) = apply_completion(input, "墙".len(), "墙厚");
+        assert_eq!(out, "墙厚*2");
+        assert_eq!(cur, "墙厚".len());
+    }
+
+    #[test]
+    fn apply_without_fragment_inserts_at_cursor() {
+        let (out, cur) = apply_completion("2*", 2, "MAX");
+        assert_eq!(out, "2*MAX");
+        assert_eq!(cur, 5);
+        // 越界光标钳制到末尾。
+        let (out, cur) = apply_completion("2*", 999, "MAX");
+        assert_eq!(out, "2*MAX");
+        assert_eq!(cur, 5);
+    }
+}

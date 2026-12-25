@@ -3,14 +3,15 @@
 mod tray;
 
 use gcsp_cad::{
-    BlockCount, CadDocument, CadRenderOptions, ComponentCategory, DrawingUnit, LayerSemantic,
-    RebarAnnotation, RebarKind, UncertainItem, block_indices_near, build_demo_drawing,
-    category_summaries, classify_layer_category, closed_region_refs, count_blocks, layer_bounds,
-    load_cad_file, measure_closed_area_at, measure_distance, nearest_closed_region, pad_bounds,
-    parse_rebar_annotations, rebar_unit_weight_kg_per_m, region_global_number,
-    render_cad_preview_png_with_blocks, screen_to_world, snap_point, uncertain_items,
-    view_transform,
+    BlockCount, CadDocument, CadRenderOptions, ComponentCategory, DrawingUnit, GeoCandidate,
+    GeoKind, LayerSemantic, RebarAnnotation, RebarKind, UncertainItem, block_indices_near,
+    build_demo_drawing, category_summaries, classify_layer_category, closed_region_refs,
+    count_blocks, detect_geometry_candidates, layer_bounds, load_cad_file, measure_closed_area_at,
+    measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
+    rebar_unit_weight_kg_per_m, region_global_number, render_cad_preview_png_with_blocks,
+    screen_to_world, snap_point, uncertain_items, view_transform,
 };
+use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::templates::{
     DIVISION_OPTIONS, WizardKind, build_custom_project, parse_params_from_formula,
 };
@@ -230,6 +231,8 @@ enum AppMsg {
     ToggleDetailPane,
     ToggleTreeShowItems,
     ToggleConstants,
+    /// beta.9 拖拽预览线开关（设置面板）
+    ToggleDragPreviewLine,
     ConfirmDiscardPending,
     CancelDiscardPending,
     SwitchTab(WorkspaceTab),
@@ -269,6 +272,8 @@ enum AppMsg {
     SelectUnitDropdown(Option<usize>),
     EditNote(String),
     AppendFormulaToken(&'static str),
+    /// beta.9 公式补全：点击候选插入（文本末尾近似光标）
+    ApplyFormulaCompletion(String),
 
     AddItemRow,
     AddGroupRow,
@@ -317,6 +322,14 @@ enum AppMsg {
     CloseRebarPanel,
     /// 平法列表点「定位」：画布缩放至标注位置并红色高亮
     LocateRebarAnnotation(usize),
+    // beta.9 几何识别：扫描墙/柱/门/窗候选 / 勾选 / 确认按类型生成计算行
+    ScanGeometry,
+    ToggleGeoChecked(usize),
+    SetAllGeoChecked(bool),
+    ConfirmGenerateGeoRows,
+    CloseGeoPanel,
+    /// 几何列表点「定位」：画布缩放至候选 bounds 并红色高亮
+    LocateGeoCandidate(usize),
     /// 计算书表格分页（窗口化构建）
     TablePageDelta(i32),
 
@@ -488,6 +501,24 @@ fn fmt_rebar_num(v: f64) -> String {
     } else {
         format!("{v:.1}")
     }
+}
+
+/// beta.9 几何识别计算行：量测来源 + 可读来源标签 + 楼层，一处组装
+/// 避免各类型分支重复字段赋值（字段与 item_from_measurement 对齐）。
+fn geo_row(
+    name: String,
+    formula: String,
+    unit: &str,
+    note: String,
+    meas: &MeasurementRecord,
+    floor: &str,
+    source: String,
+) -> CalcRow {
+    let mut row: CalcRow =
+        CalcRow::item_from_measurement(1, Specialty::Civil, name, formula, unit, note, meas);
+    row.source_label = Some(source);
+    row.floor = floor.to_string();
+    row
 }
 
 struct ThemePalette {
@@ -829,8 +860,19 @@ struct GcspApp {
     rebar_scanned_for: Option<String>,
     /// 平法列表定位选中的标注下标（画布红色标记）
     rebar_selected: Option<usize>,
+    /// beta.9 几何识别候选（墙/柱/门/窗）+ 勾选状态；geo_scanned_for
+    /// 记录扫描时图纸 id，切换图纸后旧结果不展示/不生成（同平法策略）
+    geo_candidates: Vec<GeoCandidate>,
+    geo_checked: Vec<bool>,
+    geo_scanned_for: Option<String>,
+    /// 几何列表定位选中的候选下标（画布红色标记，与平法互清）
+    geo_selected: Option<usize>,
     /// beta.8 计算书表格当前页（窗口化，只构建本页行）
     table_page: usize,
+    /// beta.9 拖拽预览线目标值 (分隔条模式, 左宽, 右宽, 目录占比, 详情高)：
+    /// 预览模式拖动中只存目标值供状态栏/分隔条高亮，settings 布局冻结，
+    /// 松手才应用；None=未在预览拖拽
+    drag_preview: Option<(u8, f64, f64, f64, f64)>,
 }
 
 impl GcspApp {
@@ -879,20 +921,27 @@ impl GcspApp {
         let _ = std::fs::remove_file(Self::autosave_draft_path());
     }
 
-    fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool) {
+    fn schedule_drag_poll(context: &ComponentContext<Self>, fast: bool, preview: bool) {
         // beta.8 拖拽节流实时跟随（修 beta.7 吞消息松手跳变/迟滞）：
         // 后台 8ms 采样，布局值变化 >=1.5px（百分比 >=0.4）且距上次
         // 发送 >=16ms（约 60fps 上限）才向 UI 发一条纯布局消息；
         // update 中该消息只改 settings 布局字段，不 recalc/不汇总/
         // 不重绘画布/不落盘，松手 finished 才落盘+同步快照。
         // 表格窗口化（每页 80 行）后整树重建成本已大幅下降。
+        // beta.9 预览线模式（preview=true）拖动中布局冻结，只需更新
+        // 状态栏目标值/分隔条高亮，采样降到 33ms（约 30fps）进一步
+        // 减少整树重建；松手 finished 最多延迟一帧采样即应用。
         context.spawn_background(move |_| {
             let mut fast = fast;
             let mut prev_active: Option<u8> = None;
             let mut last_sent: Option<(f64, f64, f64, f64)> = None;
             let mut last_at = Instant::now() - Duration::from_millis(100);
             loop {
-                std::thread::sleep(Duration::from_millis(if fast { 8 } else { 60 }));
+                std::thread::sleep(Duration::from_millis(if fast {
+                    if preview { 33 } else { 8 }
+                } else {
+                    60
+                }));
                 let tick = tray::sample_edge_drag();
                 let finished = matches!(tick.changed, Some((.., true)));
                 let dragging = matches!(tick.changed, Some((.., false)));
@@ -1449,25 +1498,56 @@ impl GcspApp {
             show_region_badges: true,
             category_filter: self.cad_category_filter,
             fast_preview: self.cad_drag.map(|d| d.4).unwrap_or(false),
-            // 平法标注画布标记：仅当扫描结果属于当前图纸时才画
-            rebar_markers: if self.rebar_scanned_for.as_deref()
-                == Some(self.active_drawing_id().as_str())
-            {
-                self.rebar_annotations
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        (
-                            a.x,
-                            a.y,
-                            self.rebar_checked.get(i).copied().unwrap_or(false),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+            // 平法+几何画布标记共用 rebar_markers 通道（菱形+序号徽章）：
+            // 平法在前、几何候选 center 在后，仅当扫描结果属于当前图纸时
+            // 才画；定位选中下标按此偏移换算，locate 时互清对方选中。
+            rebar_markers: {
+                let mut markers: Vec<(f64, f64, bool)> = if self.rebar_scanned_for.as_deref()
+                    == Some(self.active_drawing_id().as_str())
+                {
+                    self.rebar_annotations
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            (
+                                a.x,
+                                a.y,
+                                self.rebar_checked.get(i).copied().unwrap_or(false),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
+                    markers.extend(self.geo_candidates.iter().enumerate().map(
+                        |(i, c): (usize, &GeoCandidate)| {
+                            (
+                                c.center.0,
+                                c.center.1,
+                                self.geo_checked.get(i).copied().unwrap_or(false),
+                            )
+                        },
+                    ));
+                }
+                markers
             },
-            rebar_selected: self.rebar_selected,
+            rebar_selected: match self.geo_selected {
+                Some(gi)
+                    if self.geo_scanned_for.as_deref()
+                        == Some(self.active_drawing_id().as_str()) =>
+                {
+                    let rebar_n: usize = if self.rebar_scanned_for.as_deref()
+                        == Some(self.active_drawing_id().as_str())
+                    {
+                        self.rebar_annotations.len()
+                    } else {
+                        0
+                    };
+                    Some(rebar_n + gi)
+                }
+                _ => self.rebar_selected,
+            },
         }
     }
 
@@ -1974,6 +2054,297 @@ impl GcspApp {
         self.load_row_into_draft(start);
         self.status_text = format!(
             "已按平法识别生成钢筋行 {item_cnt} 项（旧 [平法识别] 行已替换{}）；公式中长度/根数为占位，请逐行人工确认修改",
+            if retained_manual > 0 {
+                format!("，{retained_manual} 条人工覆盖/锁定旧行保留待处理")
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    /// beta.9 几何识别：扫描当前图纸几何候选（cad 层
+    /// detect_geometry_candidates，凭形状识别墙/柱/门/窗，不依赖图层名），
+    /// 结果存入状态供右侧列表勾选；置信度 >=60% 默认勾选，低置信需人工判断。
+    fn scan_geometry(&mut self) {
+        let d_id: String = self.active_drawing_id();
+        let Some(cad) = &self.cad_doc else {
+            self.status_text = "请先导入图纸，再进行几何识别".into();
+            return;
+        };
+        let cands: Vec<GeoCandidate> = detect_geometry_candidates(cad);
+        self.geo_checked = cands
+            .iter()
+            .map(|c: &GeoCandidate| c.confidence >= 0.60)
+            .collect();
+        let n: usize = cands.len();
+        let n_checked: usize = self.geo_checked.iter().filter(|&&c| c).count();
+        let count_kind =
+            |k: GeoKind| -> usize { cands.iter().filter(|c: &&GeoCandidate| c.kind == k).count() };
+        let (n_wall, n_col, n_door, n_win): (usize, usize, usize, usize) = (
+            count_kind(GeoKind::Wall),
+            count_kind(GeoKind::Column),
+            count_kind(GeoKind::Door),
+            count_kind(GeoKind::Window),
+        );
+        self.geo_candidates = cands;
+        self.geo_scanned_for = Some(d_id);
+        self.geo_selected = None;
+        self.status_text = if n == 0 {
+            "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或改用「按构件生成计算式」/手动量测".into()
+        } else {
+            format!(
+                "几何识别：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；置信度≥60% 默认勾选 {n_checked} 个），请在右侧列表核对勾选、点「定位」查看后确认生成"
+            )
+        };
+    }
+
+    /// beta.9 按勾选的几何候选按类型汇总生成计算行：
+    /// 墙 长合计×层高×墙厚（引用工程参数）；柱 截面合计×柱高（按层高）；
+    /// 门/窗 个数 + 洞口面积（总宽×高度占位，平面识别无高度必须人工改）。
+    /// 防重复：先清本图纸旧 [几何识别] 行（人工覆盖/锁定行保留），
+    /// 量测按稳定标签 upsert 更新不堆叠；来源标签含图纸/类型/个数/图层可追溯。
+    fn generate_geo_rows(&mut self) {
+        const MARK: &str = "[几何识别]";
+        let d_id: String = self.active_drawing_id();
+        if self.cad_doc.is_none() || self.geo_scanned_for.as_deref() != Some(d_id.as_str()) {
+            self.status_text = "几何识别：请先点「几何识别」扫描当前图纸，再确认生成".into();
+            return;
+        }
+        let selected: Vec<GeoCandidate> = self
+            .geo_candidates
+            .iter()
+            .zip(self.geo_checked.iter())
+            .filter(|&(_, &c)| c)
+            .map(|(c, _)| c.clone())
+            .collect();
+        if selected.is_empty() {
+            self.status_text =
+                "几何识别：未勾选任何候选，未生成计算行（可在列表中勾选或点全选）".into();
+            return;
+        }
+        self.push_undo();
+        let mark_prefix: String = format!("{MARK} 来源图纸 {d_id}");
+        let retained_manual: usize = self
+            .doc
+            .rows
+            .iter()
+            .filter(|r: &&CalcRow| r.note.contains(&mark_prefix) && r.requires_manual_confirm())
+            .count();
+        self.doc
+            .rows
+            .retain(|r: &CalcRow| !r.note.contains(&mark_prefix) || r.requires_manual_confirm());
+        let active_floor: String = self
+            .active_drawing_idx
+            .and_then(|i| self.doc.drawings.get(i))
+            .map(|d| d.floor.trim().to_string())
+            .unwrap_or_default();
+        // 工程参数引用：已在参数表定义则引用参数名联动，未定义用默认字面量
+        let p_floor_h: String = self.param_ref("层高", "3.0");
+        let p_wall_t: String = self.param_ref("墙厚", "0.24");
+        let mut rows: Vec<CalcRow> = Vec::new();
+        let mut grp: CalcRow = CalcRow::group(0, Specialty::Civil, "几何识别算量（自动生成）");
+        grp.note = format!(
+            "{mark_prefix} 几何候选（墙/柱/门/窗）按类型汇总；候选为几何推定必须人工核对，重复生成自动替换本图纸旧 [几何识别] 行"
+        );
+        rows.push(grp);
+        let mut item_cnt: usize = 0;
+        for kind in [
+            GeoKind::Wall,
+            GeoKind::Column,
+            GeoKind::Door,
+            GeoKind::Window,
+        ] {
+            let items: Vec<&GeoCandidate> = selected
+                .iter()
+                .filter(|c: &&GeoCandidate| c.kind == kind)
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
+            let n: usize = items.len();
+            let mut layers: Vec<String> = Vec::new();
+            for c in &items {
+                let l: &str = c.layer.trim();
+                if !l.is_empty() && !layers.iter().any(|x: &String| x == l) {
+                    layers.push(l.to_string());
+                }
+            }
+            let layer_list: String = if layers.is_empty() {
+                "未标注图层".to_string()
+            } else {
+                layers.join("/")
+            };
+            let first_layer: String = layers.first().cloned().unwrap_or_default();
+            let conf_min: f64 = items
+                .iter()
+                .map(|c: &&GeoCandidate| c.confidence)
+                .fold(1.0f64, f64::min)
+                * 100.0;
+            let conf_max: f64 = items
+                .iter()
+                .map(|c: &&GeoCandidate| c.confidence)
+                .fold(0.0f64, f64::max)
+                * 100.0;
+            let total_len: f64 = items
+                .iter()
+                .map(|c: &&GeoCandidate| c.length_m.max(0.0))
+                .sum();
+            let total_area: f64 = items
+                .iter()
+                .map(|c: &&GeoCandidate| c.area_m2.max(0.0))
+                .sum();
+            let base_note: String = format!(
+                "{mark_prefix} 几何识别{} {n} 个，置信度 {conf_min:.0}%–{conf_max:.0}%，图层[{layer_list}]",
+                kind.label()
+            );
+            let source: String = format!(
+                "{d_id} / 几何识别{} {n} 个 图层[{layer_list}]",
+                kind.label()
+            );
+            match kind {
+                GeoKind::Wall => {
+                    if total_len > 1e-6 {
+                        let (meas, _existed): (MeasurementRecord, bool) = self.upsert_measurement(
+                            &d_id,
+                            &first_layer,
+                            MeasureKind::Length,
+                            total_len,
+                            "m",
+                            format!("{d_id} / 几何识别 / 墙体总长"),
+                        );
+                        let width_min: f64 = items
+                            .iter()
+                            .map(|c: &&GeoCandidate| c.width_m)
+                            .filter(|w: &f64| *w > 0.0)
+                            .fold(f64::INFINITY, f64::min);
+                        let width_max: f64 = items
+                            .iter()
+                            .map(|c: &&GeoCandidate| c.width_m)
+                            .fold(0.0f64, f64::max);
+                        let width_txt: String = if width_min.is_finite() {
+                            format!("{width_min:.2}–{width_max:.2}m")
+                        } else {
+                            "未识别".to_string()
+                        };
+                        rows.push(geo_row(
+                            format!("墙体砌筑体积（几何识别{n}段）"),
+                            format!(
+                                "{}[墙长合计]*{p_floor_h}[层高]*{p_wall_t}[墙厚]",
+                                meas.id
+                            ),
+                            "m³",
+                            format!(
+                                "{base_note}；墙长合计 {total_len:.3}m，检测墙厚 {width_txt}，公式长×层高×墙厚（层高/墙厚引用工程参数表，未定义时为字面量占位）；候选为几何推定请人工核对"
+                            ),
+                            &meas,
+                            &active_floor,
+                            source,
+                        ));
+                        item_cnt += 1;
+                    }
+                }
+                GeoKind::Column => {
+                    if total_area > 1e-6 {
+                        let (meas, _existed): (MeasurementRecord, bool) = self.upsert_measurement(
+                            &d_id,
+                            &first_layer,
+                            MeasureKind::Area,
+                            total_area,
+                            "m²",
+                            format!("{d_id} / 几何识别 / 柱截面合计"),
+                        );
+                        rows.push(geo_row(
+                            format!("柱混凝土体积（几何识别{n}根）"),
+                            format!("{}[柱截面合计]*{p_floor_h}[柱高按层高]", meas.id),
+                            "m³",
+                            format!(
+                                "{base_note}；截面合计 {total_area:.3}m²，公式截面积×柱高（柱高按层高参数，未定义时为字面量占位）；候选为几何推定请人工核对"
+                            ),
+                            &meas,
+                            &active_floor,
+                            source,
+                        ));
+                        item_cnt += 1;
+                    }
+                }
+                GeoKind::Door | GeoKind::Window => {
+                    let is_door: bool = kind == GeoKind::Door;
+                    let (count_label, width_label, height_literal, height_name): (
+                        &str,
+                        &str,
+                        &str,
+                        &str,
+                    ) = if is_door {
+                        ("门个数", "门宽合计", "2.1", "门高")
+                    } else {
+                        ("窗个数", "窗宽合计", "1.5", "窗高")
+                    };
+                    let (meas_cnt, _existed): (MeasurementRecord, bool) = self.upsert_measurement(
+                        &d_id,
+                        &first_layer,
+                        MeasureKind::Count,
+                        n as f64,
+                        "樘",
+                        format!("{d_id} / 几何识别 / {count_label}"),
+                    );
+                    rows.push(geo_row(
+                        format!("{}个数（几何识别）", kind.label()),
+                        format!("{}[{count_label}]", meas_cnt.id),
+                        "樘",
+                        format!(
+                            "{base_note}；个数按几何候选计数，候选为几何推定请人工核对（漏检/误检请改公式或取消勾选后重新生成）"
+                        ),
+                        &meas_cnt,
+                        &active_floor,
+                        source.clone(),
+                    ));
+                    item_cnt += 1;
+                    if total_len > 1e-6 {
+                        let (meas_w, _existed): (MeasurementRecord, bool) = self
+                            .upsert_measurement(
+                                &d_id,
+                                &first_layer,
+                                MeasureKind::Length,
+                                total_len,
+                                "m",
+                                format!("{d_id} / 几何识别 / {width_label}"),
+                            );
+                        // 平面识别的 area_m2 是平面投影（窗宽×墙厚方向跨度），
+                        // 不能当洞口面积；洞口面积 = 总宽×高度，高度为占位待改。
+                        let plan_area_txt: String = if is_door {
+                            String::new()
+                        } else {
+                            format!(
+                                "；平面投影面积合计 {total_area:.3}m²（窗宽×墙厚方向跨度）仅供核对，不作洞口面积"
+                            )
+                        };
+                        rows.push(geo_row(
+                            format!("{}洞口面积（几何识别{n}樘）", kind.label()),
+                            format!(
+                                "{}[{width_label}]*{height_literal}[{height_name},请按实际改]",
+                                meas_w.id
+                            ),
+                            "m²",
+                            format!(
+                                "{base_note}；总宽合计 {total_len:.3}m，{height_name} {height_literal}m 为占位必须按实际改（平面识别无高度）{plan_area_txt}；候选为几何推定请人工核对"
+                            ),
+                            &meas_w,
+                            &active_floor,
+                            source,
+                        ));
+                        item_cnt += 1;
+                    }
+                }
+            }
+        }
+        let start: usize = self.doc.rows.len();
+        self.doc.rows.extend(rows);
+        self.selected_row_idx = Some(start);
+        self.tab = WorkspaceTab::TreeTable;
+        self.recalc_cache();
+        self.load_row_into_draft(start);
+        self.status_text = format!(
+            "已按几何识别生成计算行 {item_cnt} 项（旧 [几何识别] 行已替换{}）；墙/柱引用层高/墙厚工程参数，门窗高度为占位请逐行人工确认修改",
             if retained_manual > 0 {
                 format!("，{retained_manual} 条人工覆盖/锁定旧行保留待处理")
             } else {
@@ -2552,7 +2923,7 @@ impl Component for GcspApp {
             std::thread::sleep(Duration::from_millis(500));
             AppMsg::InitTray
         });
-        Self::schedule_drag_poll(context, false);
+        Self::schedule_drag_poll(context, false, settings.drag_preview_line);
         let mut app = Self {
             settings,
             show_settings: false,
@@ -2625,7 +2996,12 @@ impl Component for GcspApp {
             rebar_checked: Vec::new(),
             rebar_scanned_for: None,
             rebar_selected: None,
+            geo_candidates: Vec::new(),
+            geo_checked: Vec::new(),
+            geo_scanned_for: None,
+            geo_selected: None,
             table_page: 0,
+            drag_preview: None,
         };
         app.recalc_cache();
         app.load_row_into_draft(2);
@@ -2649,32 +3025,50 @@ impl Component for GcspApp {
                 tray::sync_layout_snapshot(&self.settings, self.show_settings);
             }
             AppMsg::DragPollTick(tick) => {
-                // beta.8 纯布局消息：拖拽中节流实时应用布局字段跟随光标，
-                // 绝不 recalc/汇总/画布重绘/自动保存；松手才落盘+同步快照。
+                // 纯布局消息，绝不 recalc/汇总/画布重绘/自动保存。
+                // beta.9 拖拽预览线（默认开）：拖动中 settings 布局字段
+                // 冻结不重排，只把目标值存 drag_preview 供状态栏显示
+                // 目标数值+分隔条高亮（预览线），松手 finished 才应用
+                // 布局并落盘+同步快照；关闭预览线时为 beta.8 节流实时
+                // 跟随（拖动中即应用布局字段）。
                 let mut fast = tick.active_mode != 0;
                 if self.active_drag_edge != tick.active_mode {
                     self.active_drag_edge = tick.active_mode;
                 }
                 if let Some((lw, rw, pct, dh, finished)) = tick.changed {
-                    self.settings.left_width = lw;
-                    self.settings.right_width = rw;
-                    self.settings.left_tree_pct = pct;
-                    self.settings.detail_height = dh;
-                    if finished {
-                        tray::save_settings(&self.settings);
-                        tray::sync_layout_snapshot(
-                            &self.settings,
-                            self.show_settings || self.show_new_proj_bar,
-                        );
+                    if finished || !self.settings.drag_preview_line {
+                        self.settings.left_width = lw;
+                        self.settings.right_width = rw;
+                        self.settings.left_tree_pct = pct;
+                        self.settings.detail_height = dh;
+                        self.drag_preview = None;
+                        if finished {
+                            tray::save_settings(&self.settings);
+                            tray::sync_layout_snapshot(
+                                &self.settings,
+                                self.show_settings || self.show_new_proj_bar,
+                            );
+                        }
+                    } else {
+                        self.drag_preview = Some((tick.active_mode, lw, rw, pct, dh));
                     }
                     fast = !finished;
+                } else if tick.active_mode == 0 && self.drag_preview.is_some() {
+                    // 拖拽中窗口失焦等使采样复位（无 finished）：丢弃预览
+                    // 目标，并把 tray 布局快照同步回冻结的 settings，
+                    // 避免下次拖拽命中位置与画面不一致。
+                    self.drag_preview = None;
+                    tray::sync_layout_snapshot(
+                        &self.settings,
+                        self.show_settings || self.show_new_proj_bar,
+                    );
                 }
                 if let Some((delta, _cx, _cy)) = tick.wheel {
                     if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
                         self.cad_wheel_zoom(delta);
                     }
                 }
-                Self::schedule_drag_poll(context, fast);
+                Self::schedule_drag_poll(context, fast, self.settings.drag_preview_line);
             }
             AppMsg::ToggleSettingsPanel => {
                 self.show_settings = !self.show_settings;
@@ -2719,6 +3113,16 @@ impl Component for GcspApp {
                 self.settings.show_constants = !self.settings.show_constants;
                 tray::save_settings(&self.settings);
             }
+            AppMsg::ToggleDragPreviewLine => {
+                self.settings.drag_preview_line = !self.settings.drag_preview_line;
+                self.drag_preview = None;
+                tray::save_settings(&self.settings);
+                self.status_text = if self.settings.drag_preview_line {
+                    "拖拽预览线已开：拖分隔条时内容区冻结，只显示预览线目标值，松手应用".into()
+                } else {
+                    "拖拽预览线已关：拖分隔条时布局实时跟随".into()
+                };
+            }
             AppMsg::CancelDiscardPending => {
                 self.pending_unsaved = None;
                 self.status_text = "已取消，未保存内容保留（草稿已自动保存）".into();
@@ -2740,6 +3144,7 @@ impl Component for GcspApp {
                     minimize_to_tray: self.settings.minimize_to_tray,
                     is_dark: self.settings.is_dark,
                     show_wizard: self.settings.show_wizard,
+                    drag_preview_line: self.settings.drag_preview_line,
                     ..Default::default()
                 };
                 tray::save_settings(&self.settings);
@@ -3197,6 +3602,17 @@ impl Component for GcspApp {
                     self.sync_draft_and_recalc(true);
                 }
             }
+            AppMsg::ApplyFormulaCompletion(chosen) => {
+                if !self.selected_is_group() {
+                    // 无光标位置 API：以文本末尾近似光标（与补全候选的
+                    // 计算口径一致，见 view 中 fx_bar 补全下拉）
+                    let cursor: usize = self.draft.formula.len();
+                    let (new_formula, _new_cursor): (String, usize) =
+                        apply_completion(&self.draft.formula, cursor, &chosen);
+                    self.draft.formula = new_formula;
+                    self.sync_draft_and_recalc(true);
+                }
+            }
 
             AppMsg::AddItemRow => {
                 self.push_undo();
@@ -3366,6 +3782,10 @@ impl Component for GcspApp {
                 self.rebar_annotations.clear();
                 self.rebar_checked.clear();
                 self.rebar_scanned_for = None;
+                self.geo_candidates.clear();
+                self.geo_checked.clear();
+                self.geo_scanned_for = None;
+                self.geo_selected = None;
                 self.push_undo();
                 let d_id = format!("D{:02}", self.doc.drawings.len() + 1);
                 let payload_json = cad.to_json().unwrap_or_default();
@@ -3415,6 +3835,10 @@ impl Component for GcspApp {
                 self.rebar_annotations.clear();
                 self.rebar_checked.clear();
                 self.rebar_scanned_for = None;
+                self.geo_candidates.clear();
+                self.geo_checked.clear();
+                self.geo_scanned_for = None;
+                self.geo_selected = None;
                 self.cad_highlight_layer = None;
                 self.restore_drawing_at(idx);
             }
@@ -3638,6 +4062,7 @@ impl Component for GcspApp {
             AppMsg::LocateRebarAnnotation(i) => {
                 if let Some(ann) = self.rebar_annotations.get(i).cloned() {
                     self.rebar_selected = Some(i);
+                    self.geo_selected = None;
                     if let Some(cad) = &self.cad_doc {
                         let view = cad.effective_view_bounds();
                         let span = ((view.2 - view.0).max(view.3 - view.1) * 0.18).max(1.0);
@@ -3677,6 +4102,57 @@ impl Component for GcspApp {
                 self.rebar_checked.clear();
                 self.rebar_scanned_for = None;
                 self.rebar_selected = None;
+                self.rerender_cad_preview();
+            }
+            AppMsg::ScanGeometry => {
+                self.scan_geometry();
+                self.rerender_cad_preview();
+            }
+            AppMsg::LocateGeoCandidate(i) => {
+                if let Some(c) = self.geo_candidates.get(i).cloned() {
+                    self.geo_selected = Some(i);
+                    self.rebar_selected = None;
+                    if let Some(cad) = &self.cad_doc {
+                        let view: (f64, f64, f64, f64) = cad.effective_view_bounds();
+                        let min_span: f64 =
+                            ((view.2 - view.0).max(view.3 - view.1) * 0.12).max(1.0);
+                        self.cad_focus_bounds = Some(pad_bounds(c.bounds, 0.35, min_span));
+                    }
+                    if !c.layer.trim().is_empty() {
+                        self.cad_highlight_layer = Some(c.layer.clone());
+                    }
+                    self.cad_zoom = 1.0;
+                    self.cad_pan_x = 0.0;
+                    self.cad_pan_y = 0.0;
+                    self.rerender_cad_preview();
+                    self.status_text = format!(
+                        "已定位几何候选 #{} {}「{}」[{}] 置信度{:.0}%（画布红色菱形标记，已缩放至候选范围）",
+                        i + 1,
+                        c.kind.label(),
+                        c.label,
+                        c.layer,
+                        c.confidence * 100.0
+                    );
+                }
+            }
+            AppMsg::ToggleGeoChecked(i) => {
+                if let Some(c) = self.geo_checked.get_mut(i) {
+                    *c = !*c;
+                }
+                self.rerender_cad_preview();
+            }
+            AppMsg::SetAllGeoChecked(on) => {
+                for c in &mut self.geo_checked {
+                    *c = on;
+                }
+                self.rerender_cad_preview();
+            }
+            AppMsg::ConfirmGenerateGeoRows => self.generate_geo_rows(),
+            AppMsg::CloseGeoPanel => {
+                self.geo_candidates.clear();
+                self.geo_checked.clear();
+                self.geo_scanned_for = None;
+                self.geo_selected = None;
                 self.rerender_cad_preview();
             }
             AppMsg::ImportCadLayerLength(lname) => {
@@ -4420,6 +4896,11 @@ impl Component for GcspApp {
                     return;
                 };
                 self.push_undo();
+                // 重导后几何候选 bounds 已失效，须重新扫描
+                self.geo_candidates.clear();
+                self.geo_checked.clear();
+                self.geo_scanned_for = None;
+                self.geo_selected = None;
                 let d_id = self.doc.drawings[idx].id.clone();
                 // 按旧量测标签在新图纸重算，组装新量测集（无法重算的保留旧值）
                 let mut unrecomputed = 0usize;
@@ -4818,6 +5299,7 @@ impl Component for GcspApp {
                 StackPanel::new().spacing(6.0).children((
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                         Button::new().background(Brush::Solid(if self.settings.minimize_to_tray { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.minimize_to_tray { "☑ 关闭最小化托盘" } else { "☐ 关闭最小化托盘" }, pal.text_acc)).on_click(context.message(AppMsg::ToggleMinimizeToTray)),
+                        Button::new().background(Brush::Solid(if self.settings.drag_preview_line { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.drag_preview_line { "☑ 拖拽预览线" } else { "☐ 拖拽预览线" }, if self.settings.drag_preview_line { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleDragPreviewLine)),
                         Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if self.settings.is_dark { "外观：深色" } else { "外观：浅色" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleDarkTheme)),
                         Button::new().background(Brush::Solid(if d == 2 { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("2位小数", pal.text_pri)).on_click(context.message(AppMsg::SetDecimals(4, 2))),
                         Button::new().background(Brush::Solid(if d == 3 { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("3位小数", pal.text_pri)).on_click(context.message(AppMsg::SetDecimals(4, 3))),
@@ -5098,7 +5580,11 @@ impl Component for GcspApp {
                 .grid_row(0),
                 Border::new()
                     .background(Brush::Solid(handle_col(3)))
-                    .height(3.0)
+                    .height(if matches!(self.drag_preview, Some((3, ..))) {
+                        5.0
+                    } else {
+                        3.0
+                    })
                     .corner_radius(CornerRadius::uniform(2.0))
                     .margin(Thickness::new(36.0, 2.0, 36.0, 2.0))
                     .grid_row(1),
@@ -5396,6 +5882,85 @@ impl Component for GcspApp {
                     }
                     _ => TextBlock::new().text("").into(),
                 };
+                // beta.9 公式自动补全下拉：公式输入框下方最多 8 条
+                // （工程参数名 + 量测变量 id + 内置函数，core
+                // formula_completions；光标取文本末尾近似，与点击插入
+                // apply_completion 口径一致）。末尾片段为空/纯数字/
+                // 唯一候选已与末尾片段完全一致时不显示，避免常驻占高。
+                let formula_completion_view: View = {
+                    let param_names: Vec<String> = self
+                        .doc
+                        .parameters
+                        .iter()
+                        .map(|p: &ProjectParameter| p.name.clone())
+                        .collect();
+                    let meas_names: Vec<String> = self
+                        .doc
+                        .measurements
+                        .iter()
+                        .map(|m: &MeasurementRecord| m.id.clone())
+                        .collect();
+                    let fragment: String = self
+                        .draft
+                        .formula
+                        .chars()
+                        .rev()
+                        .take_while(|c: &char| c.is_alphanumeric() || *c == '_')
+                        .collect::<Vec<char>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let cursor: usize = self.draft.formula.len();
+                    // 末尾片段为空（以运算符/括号/[注释] 结尾）时不显示：
+                    // 生成行公式多以 [注释] 结尾，常驻下拉会挤占表格高度；
+                    // 输入首个字母/中文后即触发补全。
+                    let all_items: Vec<gcsp_core::formula::CompletionItem> =
+                        if self.selected_is_group() || fragment.is_empty() {
+                            Vec::new()
+                        } else {
+                            formula_completions(
+                                &self.draft.formula,
+                                cursor,
+                                &param_names,
+                                &meas_names,
+                            )
+                        };
+                    let items: Vec<gcsp_core::formula::CompletionItem> =
+                        if all_items.len() == 1
+                            && all_items[0].text.eq_ignore_ascii_case(&fragment)
+                        {
+                            Vec::new()
+                        } else {
+                            all_items.into_iter().take(8).collect()
+                        };
+                    if items.is_empty() {
+                        Grid::new().into()
+                    } else {
+                        let mut btns: Vec<View> = vec![TextBlock::new()
+                            .text("公式补全（点击插入；工程参数/量测变量/函数）：")
+                            .foreground(fg_mut.clone())
+                            .font_size(11.0)
+                            .into()];
+                        for item in items {
+                            let chosen: String = item.text.clone();
+                            btns.push(
+                                Button::new()
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .content(btn_txt_small(
+                                        &format!("{} · {}", item.text, item.detail),
+                                        pal.text_pri,
+                                    ))
+                                    .on_click(
+                                        context.message(AppMsg::ApplyFormulaCompletion(chosen)),
+                                    )
+                                    .into(),
+                            );
+                        }
+                        StackPanel::new().spacing(2.0).children(btns).into()
+                    }
+                };
                 let fx_bar = round_card(
                     pal.surface_bg, pal.border, Thickness::new(8.0, 4.0, 8.0, 4.0), 8.0,
                     StackPanel::new().spacing(4.0).children((
@@ -5408,6 +5973,7 @@ impl Component for GcspApp {
                         Grid::new().grid_column(2).children((locate_btn,)),
                         TextBlock::new().text(self.fx_status_text()).foreground(if sel_row_ref.map(|r| r.manual_override).unwrap_or(false) { Brush::Solid(pal.warn) } else { fg_acc.clone() }).font_size(12.5).vertical_alignment(VerticalAlignment::Center).grid_column(3),
                     )),
+                    formula_completion_view,
                     status_row,
                     )),
                 ).grid_row(1);
@@ -5631,7 +6197,7 @@ impl Component for GcspApp {
 
                 let (det_split_h, det_h) = if self.settings.show_detail_pane { (8.0, self.settings.detail_height.clamp(86.0, 380.0)) } else { (0.0, 0.0) };
                 let det_handle = if self.settings.show_detail_pane {
-                    Border::new().background(Brush::Solid(handle_col(4))).height(3.0).corner_radius(CornerRadius::uniform(2.0)).margin(Thickness::new(80.0, 2.0, 80.0, 2.0)).grid_row(5)
+                    Border::new().background(Brush::Solid(handle_col(4))).height(if matches!(self.drag_preview, Some((4, ..))) { 5.0 } else { 3.0 }).corner_radius(CornerRadius::uniform(2.0)).margin(Thickness::new(80.0, 2.0, 80.0, 2.0)).grid_row(5)
                 } else { Border::new().grid_row(5) };
                 let detail_pane: View = if self.settings.show_detail_pane {
                     let src_txt = sel_row_ref.and_then(|r| r.source_label.as_deref()).map(|s| format!("  |  来源: {s}")).unwrap_or_default();
@@ -5980,6 +6546,7 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除高亮", pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("⚙ 按构件生成计算式", pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("重新导入(差异对比)", pal.text_pri)).on_click(context.message(AppMsg::PickReimportCad)),
                             )),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
@@ -6078,6 +6645,73 @@ impl Component for GcspApp {
                     let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((canvas_click,))).grid_column(0);
 
                     let mut extract_items: Vec<View> = Vec::new();
+                    // ---- beta.9 几何识别结果（扫描后置顶展示，勾选后确认生成） ----
+                    if self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
+                        let n_checked = self.geo_checked.iter().filter(|&&c| c).count();
+                        let mut items: Vec<View> = vec![
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                TextBlock::new().text(format!("几何识别（{} 条，已勾选 {}）", self.geo_candidates.len(), n_checked))
+                                    .foreground(fg_acc.clone()).font_size(12.5).vertical_alignment(VerticalAlignment::Center),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("全选", pal.text_pri))
+                                    .on_click(context.message(AppMsg::SetAllGeoChecked(true))),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("全不选", pal.text_pri))
+                                    .on_click(context.message(AppMsg::SetAllGeoChecked(false))),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("关闭", pal.text_pri))
+                                    .on_click(context.message(AppMsg::CloseGeoPanel)),
+                            )).into(),
+                        ];
+                        if self.geo_candidates.is_empty() {
+                            items.push(TextBlock::new()
+                                .text("未识别到墙/柱/门/窗几何候选，详见状态栏提示")
+                                .foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
+                        }
+                        for (ai, cand) in self.geo_candidates.iter().take(100).enumerate() {
+                            let checked = self.geo_checked.get(ai).copied().unwrap_or(false);
+                            let size_txt: String = match cand.kind {
+                                GeoKind::Wall => format!("长 {:.2}m · 厚 {:.2}m", cand.length_m, cand.width_m),
+                                GeoKind::Column => format!("截面 {:.3}m²（{:.2}×{:.2}m）", cand.area_m2, cand.length_m, cand.width_m),
+                                GeoKind::Door => format!("门宽 {:.2}m", cand.length_m),
+                                GeoKind::Window => format!("窗宽 {:.2}m · 平面面积 {:.3}m²", cand.length_m, cand.area_m2),
+                            };
+                            let detail: String = format!(
+                                "[{}] {} · 置信度 {:.0}% · {} · 图层[{}]",
+                                cand.kind.label(),
+                                cand.label,
+                                cand.confidence * 100.0,
+                                size_txt,
+                                cand.layer
+                            );
+                            items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                Button::new().background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                    .content(btn_txt_small(if checked { "☑" } else { "☐" }, if checked { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::ToggleGeoChecked(ai))),
+                                Button::new().background(Brush::Solid(if self.geo_selected == Some(ai) { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                    .content(btn_txt_small(&format!("定位#{}", ai + 1), if self.geo_selected == Some(ai) { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::LocateGeoCandidate(ai))),
+                                TextBlock::new().text(detail)
+                                    .foreground(if checked { fg_pri.clone() } else { fg_mut.clone() })
+                                    .font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
+                            )).into());
+                        }
+                        if self.geo_candidates.len() > 100 {
+                            items.push(TextBlock::new()
+                                .text(format!("（共 {} 条，只显示前 100 条；其余保持默认勾选状态，可用全选/全不选调整）", self.geo_candidates.len()))
+                                .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
+                        }
+                        if !self.geo_candidates.is_empty() {
+                            items.push(Button::new().horizontal_alignment(HorizontalAlignment::Stretch)
+                                .background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+                                .content(btn_txt(&format!("确认按类型生成计算行（{n_checked} 条）"), pal.text_acc))
+                                .on_click(context.message(AppMsg::ConfirmGenerateGeoRows)).into());
+                            items.push(TextBlock::new()
+                                .text("墙：长×层高×墙厚（引用工程参数）；柱：截面积×柱高；门窗：个数+总宽×高度占位（必须按实际改）；重复生成自动替换本图纸旧 [几何识别] 行，人工覆盖行保留")
+                                .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
+                        }
+                        extract_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                            StackPanel::new().spacing(4.0).children(items)).into());
+                    }
                     // ---- 平法钢筋识别结果（扫描后置顶展示，勾选后确认生成） ----
                     if self.rebar_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
                         let n_checked = self.rebar_checked.iter().filter(|&&c| c).count();
@@ -6819,6 +7453,22 @@ impl Component for GcspApp {
         } else {
             "已保存"
         };
+        // beta.9 预览线指示：预览拖拽中状态栏显示目标数值（内容区
+        // 冻结不重排），分隔条本身高亮加粗（见各 handle 宽度），
+        // 松手才应用布局。
+        let drag_preview_txt: String = match self.drag_preview {
+            Some((mode, lw, rw, pct, dh)) => format!(
+                "   |   预览线：{}（松手应用）",
+                match mode {
+                    1 => format!("左栏宽 {lw:.0}px"),
+                    2 => format!("右栏宽 {rw:.0}px"),
+                    3 => format!("目录占比 {pct:.0}%"),
+                    4 => format!("详情高 {dh:.0}px"),
+                    _ => format!("左{lw:.0}/右{rw:.0}/目录{pct:.0}%/详情{dh:.0}"),
+                }
+            ),
+            None => String::new(),
+        };
         let status_bar = round_card(
             pal.toolbar_bg,
             pal.border,
@@ -6826,7 +7476,7 @@ impl Component for GcspApp {
             6.0,
             TextBlock::new()
                 .text(format!(
-                    "[{save_badge}]  汇总 -> {}   |   {}",
+                    "[{save_badge}]  汇总 -> {}   |   {}{drag_preview_txt}",
                     self.cached_summary, self.status_text
                 ))
                 .foreground(fg_mut)
@@ -6853,14 +7503,22 @@ impl Component for GcspApp {
         ];
         let left_handle = Border::new()
             .background(Brush::Solid(handle_col(1)))
-            .width(3.0)
+            .width(if matches!(self.drag_preview, Some((1, ..))) {
+                5.0
+            } else {
+                3.0
+            })
             .corner_radius(CornerRadius::uniform(2.0))
             .margin(Thickness::new(2.0, 36.0, 2.0, 36.0))
             .grid_column(1);
         let right_handle = if self.settings.show_wizard {
             Border::new()
                 .background(Brush::Solid(handle_col(2)))
-                .width(3.0)
+                .width(if matches!(self.drag_preview, Some((2, ..))) {
+                    5.0
+                } else {
+                    3.0
+                })
                 .corner_radius(CornerRadius::uniform(2.0))
                 .margin(Thickness::new(2.0, 36.0, 2.0, 36.0))
                 .grid_column(3)
