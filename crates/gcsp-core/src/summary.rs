@@ -3,7 +3,7 @@
 //! 只统计明细行（Item）求值成功的工程量；不同单位永不相加（键中含单位）。
 //! 楼层取值顺序：行 `floor` 字段 → 来源量测所属图纸的 `floor` →「未分楼层」。
 
-use crate::{evaluate_tree, EvalRowOutput, ProjectDoc, RowKind, Specialty};
+use crate::{EvalRowOutput, ProjectDoc, RowKind, Specialty, evaluate_tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -77,7 +77,11 @@ impl SummaryEntry {
                 parts.push(format!("{} {}", self.item_code, self.item_name));
             }
         }
-        if parts.is_empty() { self.unit.clone() } else { parts.join(" / ") }
+        if parts.is_empty() {
+            self.unit.clone()
+        } else {
+            parts.join(" / ")
+        }
     }
 }
 
@@ -124,7 +128,9 @@ fn summarize_with_evals(
         }
         let want_floor = matches!(
             dimension,
-            SummaryDimension::Floor | SummaryDimension::FloorSpecialty | SummaryDimension::FloorListItem
+            SummaryDimension::Floor
+                | SummaryDimension::FloorSpecialty
+                | SummaryDimension::FloorListItem
         );
         let want_specialty = matches!(
             dimension,
@@ -135,19 +141,35 @@ fn summarize_with_evals(
             SummaryDimension::ListItem | SummaryDimension::FloorListItem
         );
 
-        let floor = if want_floor { row_floor(doc, idx) } else { String::new() };
-        let specialty = if want_specialty { Some(row.specialty) } else { None };
+        let floor = if want_floor {
+            row_floor(doc, idx)
+        } else {
+            String::new()
+        };
+        let specialty = if want_specialty {
+            Some(row.specialty)
+        } else {
+            None
+        };
         let (code, name, feature) = if want_item {
             let feature = if !row.item_feature.trim().is_empty() {
                 row.item_feature.trim().to_string()
             } else {
                 row.note.trim().to_string()
             };
-            (row.item_code.trim().to_string(), row.name.trim().to_string(), feature)
+            (
+                row.item_code.trim().to_string(),
+                row.name.trim().to_string(),
+                feature,
+            )
         } else {
             (String::new(), String::new(), String::new())
         };
-        let unit = if row.unit.trim().is_empty() { "无单位".to_string() } else { row.unit.trim().to_string() };
+        let unit = if row.unit.trim().is_empty() {
+            "无单位".to_string()
+        } else {
+            row.unit.trim().to_string()
+        };
 
         let floor_rank = if floor == UNASSIGNED_FLOOR { 1 } else { 0 };
         let spec_rank = match specialty {
@@ -408,27 +430,72 @@ mod tests {
 
     fn sample_doc() -> ProjectDoc {
         let meas = MeasurementRecord {
-            id: "D01_M001".into(), drawing_id: "D01".into(), layer: "WALL".into(),
-            kind: MeasureKind::Length, raw_value: 42.0, unit: "m".into(), label: "墙长".into(),
+            id: "D01_M001".into(),
+            drawing_id: "D01".into(),
+            layer: "WALL".into(),
+            kind: MeasureKind::Length,
+            raw_value: 42.0,
+            unit: "m".into(),
+            label: "墙长".into(),
         };
-        let mut wall1 = CalcRow::item(2, Specialty::Civil, "", "砌体墙", "10*0.24", "1", "m³", "240砖墙");
+        let mut wall1 = CalcRow::item(
+            2,
+            Specialty::Civil,
+            "",
+            "砌体墙",
+            "10*0.24",
+            "1",
+            "m³",
+            "240砖墙",
+        );
         wall1.floor = "一层".into();
         wall1.item_code = "010401001001".into();
         wall1.item_feature = "240厚页岩砖".into();
         // 二层同清单项：行 floor 空，靠来源量测->图纸楼层（二层）归属
-        let mut wall2 = CalcRow::item_from_measurement(2, Specialty::Civil, "砌体墙", "D01_M001*0.1", "m³", "240砖墙", &meas);
+        let mut wall2 = CalcRow::item_from_measurement(
+            2,
+            Specialty::Civil,
+            "砌体墙",
+            "D01_M001*0.1",
+            "m³",
+            "240砖墙",
+            &meas,
+        );
         wall2.item_code = "010401001001".into();
         wall2.item_feature = "240厚页岩砖".into();
-        let mut floor_row = CalcRow::item(2, Specialty::Decoration, "", "客厅地面", "22.68", "1", "m²", "");
+        let mut floor_row = CalcRow::item(
+            2,
+            Specialty::Decoration,
+            "",
+            "客厅地面",
+            "22.68",
+            "1",
+            "m²",
+            "",
+        );
         floor_row.floor = "一层".into();
-        let bad = CalcRow::item(2, Specialty::Civil, "", "坏行", "不存在变量*2", "1", "m³", "");
+        let bad = CalcRow::item(
+            2,
+            Specialty::Civil,
+            "",
+            "坏行",
+            "不存在变量*2",
+            "1",
+            "m³",
+            "",
+        );
         ProjectDoc {
             rows: vec![
                 CalcRow::group(0, Specialty::Civil, "土建"),
-                wall1, wall2, floor_row, bad,
+                wall1,
+                wall2,
+                floor_row,
+                bad,
             ],
             drawings: vec![SavedCadDrawing {
-                id: "D01".into(), name: "二层平面".into(), floor: "二层".into(),
+                id: "D01".into(),
+                name: "二层平面".into(),
+                floor: "二层".into(),
                 ..Default::default()
             }],
             measurements: vec![meas],
@@ -441,23 +508,41 @@ mod tests {
         let doc = sample_doc();
         // 按楼层： 一层 m³ 2.4 / 一层 m² 22.68 / 二层 m³ 4.2 / 未分楼层 m³(坏行 error)
         let by_floor = summarize_by_floor(&doc);
-        let find = |floor: &str, unit: &str| by_floor.iter().find(|e| e.floor == floor && e.unit == unit).unwrap();
+        let find = |floor: &str, unit: &str| {
+            by_floor
+                .iter()
+                .find(|e| e.floor == floor && e.unit == unit)
+                .unwrap()
+        };
         assert!((find("一层", "m³").quantity - 2.4).abs() < 1e-9);
         assert!((find("一层", "m²").quantity - 22.68).abs() < 1e-9);
-        assert!((find("二层", "m³").quantity - 4.2).abs() < 1e-9, "图纸楼层回退");
+        assert!(
+            (find("二层", "m³").quantity - 4.2).abs() < 1e-9,
+            "图纸楼层回退"
+        );
         assert_eq!(find(UNASSIGNED_FLOOR, "m³").error_row_count, 1);
-        assert_eq!(by_floor.last().unwrap().floor, UNASSIGNED_FLOOR, "未分楼层排最后");
+        assert_eq!(
+            by_floor.last().unwrap().floor,
+            UNASSIGNED_FLOOR,
+            "未分楼层排最后"
+        );
 
         // 按专业：土建 m³ = 2.4+4.2，装修 m²
         let by_spec = summarize_by_specialty(&doc);
-        let civil = by_spec.iter().find(|e| e.specialty == Some(Specialty::Civil)).unwrap();
+        let civil = by_spec
+            .iter()
+            .find(|e| e.specialty == Some(Specialty::Civil))
+            .unwrap();
         assert!((civil.quantity - 6.6).abs() < 1e-9);
         assert_eq!(civil.row_count, 2);
         assert_eq!(civil.error_row_count, 1);
 
         // 按清单项：同编码/名称/特征/单位跨楼层合并
         let by_item = summarize_by_list_item(&doc);
-        let wall = by_item.iter().find(|e| e.item_code == "010401001001").unwrap();
+        let wall = by_item
+            .iter()
+            .find(|e| e.item_code == "010401001001")
+            .unwrap();
         assert_eq!(wall.item_name, "砌体墙");
         assert_eq!(wall.item_feature, "240厚页岩砖");
         assert!((wall.quantity - 6.6).abs() < 1e-9);
@@ -469,7 +554,10 @@ mod tests {
         assert_eq!(all.error_row_count, 1);
         // 楼层+专业复合维度
         let fs = summarize(&doc, SummaryDimension::FloorSpecialty);
-        assert!(fs.iter().any(|e| e.floor == "二层" && e.specialty == Some(Specialty::Civil)));
+        assert!(
+            fs.iter()
+                .any(|e| e.floor == "二层" && e.specialty == Some(Specialty::Civil))
+        );
     }
 
     #[test]
@@ -487,7 +575,10 @@ mod tests {
 
         // 内容未变：命中复用（虚拟化每帧取用零重算）
         assert_eq!(cache.get_or_compute(&doc), &first);
-        assert_eq!(cache.summarize_cached(&doc, SummaryDimension::Floor), first.by_floor.as_slice());
+        assert_eq!(
+            cache.summarize_cached(&doc, SummaryDimension::Floor),
+            first.by_floor.as_slice()
+        );
         // 复合维度单独缓存且与直接计算一致
         let composite = cache
             .summarize_cached(&doc, SummaryDimension::FloorListItem)
@@ -515,7 +606,11 @@ mod tests {
             .iter()
             .find(|e| e.specialty == Some(Specialty::Civil))
             .unwrap();
-        assert!((civil.quantity - 9.0).abs() < 1e-9, "4.8+4.2，{}", civil.quantity);
+        assert!(
+            (civil.quantity - 9.0).abs() < 1e-9,
+            "4.8+4.2，{}",
+            civil.quantity
+        );
         assert_eq!(
             cache.summarize_cached(&doc, SummaryDimension::FloorListItem),
             summarize(&doc, SummaryDimension::FloorListItem).as_slice()
@@ -539,7 +634,10 @@ mod tests {
     #[test]
     fn summary_content_hash_is_deterministic() {
         let doc = sample_doc();
-        assert_eq!(summary_content_hash(&doc), summary_content_hash(&doc.clone()));
+        assert_eq!(
+            summary_content_hash(&doc),
+            summary_content_hash(&doc.clone())
+        );
         let mut other = doc.clone();
         other.rows[1].floor = "三层".into();
         assert_ne!(summary_content_hash(&doc), summary_content_hash(&other));

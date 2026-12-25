@@ -129,41 +129,76 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         }
 
         match ch {
-            '+' => { tokens.push(Token::Plus); i += 1; }
-            '-' => { tokens.push(Token::Minus); i += 1; }
-            '*' => { tokens.push(Token::Star); i += 1; }
-            '/' => { tokens.push(Token::Slash); i += 1; }
-            '^' => { tokens.push(Token::Caret); i += 1; }
-            '%' => { tokens.push(Token::Percent); i += 1; }
-            '(' => { tokens.push(Token::LParen); i += 1; }
-            ')' => { tokens.push(Token::RParen); i += 1; }
-            ',' => { tokens.push(Token::Comma); i += 1; }
+            '+' => {
+                tokens.push(Token::Plus);
+                i += 1;
+            }
+            '-' => {
+                tokens.push(Token::Minus);
+                i += 1;
+            }
+            '*' => {
+                tokens.push(Token::Star);
+                i += 1;
+            }
+            '/' => {
+                tokens.push(Token::Slash);
+                i += 1;
+            }
+            '^' => {
+                tokens.push(Token::Caret);
+                i += 1;
+            }
+            '%' => {
+                tokens.push(Token::Percent);
+                i += 1;
+            }
+            '(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            ',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
             '<' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    tokens.push(Token::Le); i += 2;
+                    tokens.push(Token::Le);
+                    i += 2;
                 } else if i + 1 < chars.len() && chars[i + 1] == '>' {
-                    tokens.push(Token::Ne); i += 2;
+                    tokens.push(Token::Ne);
+                    i += 2;
                 } else {
-                    tokens.push(Token::Lt); i += 1;
+                    tokens.push(Token::Lt);
+                    i += 1;
                 }
             }
             '>' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    tokens.push(Token::Ge); i += 2;
+                    tokens.push(Token::Ge);
+                    i += 2;
                 } else {
-                    tokens.push(Token::Gt); i += 1;
+                    tokens.push(Token::Gt);
+                    i += 1;
                 }
             }
             '=' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    tokens.push(Token::Eq); i += 2;
+                    tokens.push(Token::Eq);
+                    i += 2;
                 } else {
-                    tokens.push(Token::Eq); i += 1;
+                    tokens.push(Token::Eq);
+                    i += 1;
                 }
             }
             '!' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    tokens.push(Token::Ne); i += 2;
+                    tokens.push(Token::Ne);
+                    i += 2;
                 } else {
                     return Err("不支持单独的 '!' 符号，不等于请用 '!=' 或 '<>'".into());
                 }
@@ -185,9 +220,33 @@ fn is_ident_continue(c: char) -> bool {
 fn is_reserved_punct(c: char) -> bool {
     matches!(
         c,
-        '+' | '-' | '*' | '/' | '^' | '%' | '(' | ')' | ',' | '<' | '>' | '=' | '!' | '.'
-            | '[' | ']' | '【' | '】' | '{' | '}' | '（' | '）' | '×' | '÷' | '＋' | '－'
-            | '，' | '．'
+        '+' | '-'
+            | '*'
+            | '/'
+            | '^'
+            | '%'
+            | '('
+            | ')'
+            | ','
+            | '<'
+            | '>'
+            | '='
+            | '!'
+            | '.'
+            | '['
+            | ']'
+            | '【'
+            | '】'
+            | '{'
+            | '}'
+            | '（'
+            | '）'
+            | '×'
+            | '÷'
+            | '＋'
+            | '－'
+            | '，'
+            | '．'
     )
 }
 
@@ -225,7 +284,11 @@ impl Parser {
             };
             self.next();
             let right = self.parse_expr()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -240,7 +303,11 @@ impl Parser {
             };
             self.next();
             let right = self.parse_term()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -255,7 +322,11 @@ impl Parser {
             };
             self.next();
             let right = self.parse_power()?;
-            left = Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
         }
         Ok(left)
     }
@@ -265,14 +336,21 @@ impl Parser {
         if matches!(self.peek(), Some(Token::Caret)) {
             self.next();
             let exp = self.parse_power()?;
-            return Ok(Expr::Binary { op: BinOp::Pow, left: Box::new(base), right: Box::new(exp) });
+            return Ok(Expr::Binary {
+                op: BinOp::Pow,
+                left: Box::new(base),
+                right: Box::new(exp),
+            });
         }
         Ok(base)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek() {
-            Some(Token::Plus) => { self.next(); self.parse_unary() }
+            Some(Token::Plus) => {
+                self.next();
+                self.parse_unary()
+            }
             Some(Token::Minus) => {
                 self.next();
                 let inner = self.parse_unary()?;
@@ -302,7 +380,9 @@ impl Parser {
                         loop {
                             args.push(self.parse_comparison()?);
                             match self.peek() {
-                                Some(Token::Comma) => { self.next(); }
+                                Some(Token::Comma) => {
+                                    self.next();
+                                }
                                 Some(Token::RParen) => break,
                                 _ => return Err(format!("函数 {name} 参数列表缺少 ',' 或 ')'")),
                             }
@@ -376,7 +456,10 @@ pub fn extract_placeholders(raw: &str) -> Vec<String> {
 
 /// 逐个替换 `{占位符}`：闭包返回 `Some(值)` 时替换，`None` 时原样保留 `{名称}`。
 /// 占位符名称传给闭包前已 trim；`{}` 与未闭合的 `{` 原样保留。
-pub(crate) fn replace_placeholders<F: FnMut(&str) -> Option<String>>(raw: &str, mut f: F) -> String {
+pub(crate) fn replace_placeholders<F: FnMut(&str) -> Option<String>>(
+    raw: &str,
+    mut f: F,
+) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0usize;
@@ -427,7 +510,11 @@ pub fn eval_expr(expr: &Expr, vars: &HashMap<String, f64>) -> Result<f64, String
                 BinOp::Sub => Ok(l - r),
                 BinOp::Mul => Ok(l * r),
                 BinOp::Div => {
-                    if r.abs() < 1e-12 { Err("除数不能为 0".into()) } else { Ok(l / r) }
+                    if r.abs() < 1e-12 {
+                        Err("除数不能为 0".into())
+                    } else {
+                        Ok(l / r)
+                    }
                 }
                 BinOp::Pow => Ok(l.powf(r)),
                 BinOp::Lt => Ok(if l < r { 1.0 } else { 0.0 }),
@@ -444,7 +531,10 @@ pub fn eval_expr(expr: &Expr, vars: &HashMap<String, f64>) -> Result<f64, String
 
 fn check_argc(name: &str, args: &[Expr], expected: usize) -> Result<(), String> {
     if args.len() != expected {
-        Err(format!("函数 {name} 需要 {expected} 个参数，实际传入 {} 个", args.len()))
+        Err(format!(
+            "函数 {name} 需要 {expected} 个参数，实际传入 {} 个",
+            args.len()
+        ))
     } else {
         Ok(())
     }
@@ -453,15 +543,26 @@ fn check_argc(name: &str, args: &[Expr], expected: usize) -> Result<(), String> 
 fn eval_call(name: &str, args: &[Expr], vars: &HashMap<String, f64>) -> Result<f64, String> {
     let uname = name.to_ascii_uppercase();
     match uname.as_str() {
-        "PI" => { check_argc(&uname, args, 0)?; Ok(std::f64::consts::PI) }
+        "PI" => {
+            check_argc(&uname, args, 0)?;
+            Ok(std::f64::consts::PI)
+        }
         "SQRT" => {
             check_argc(&uname, args, 1)?;
             let x = eval_expr(&args[0], vars)?;
-            if x < 0.0 { return Err("SQRT 参数不能为负数".into()); }
+            if x < 0.0 {
+                return Err("SQRT 参数不能为负数".into());
+            }
             Ok(x.sqrt())
         }
-        "ABS" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.abs()) }
-        "INT" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.floor()) }
+        "ABS" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.abs())
+        }
+        "INT" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.floor())
+        }
         "ROUND" => {
             check_argc(&uname, args, 2)?;
             let x = eval_expr(&args[0], vars)?;
@@ -474,7 +575,11 @@ fn eval_call(name: &str, args: &[Expr], vars: &HashMap<String, f64>) -> Result<f
             let x = eval_expr(&args[0], vars)?;
             let n = eval_expr(&args[1], vars)? as i32;
             let f = 10f64.powi(n);
-            Ok(if x >= 0.0 { (x * f).ceil() / f } else { (x * f).floor() / f })
+            Ok(if x >= 0.0 {
+                (x * f).ceil() / f
+            } else {
+                (x * f).floor() / f
+            })
         }
         "ROUNDDOWN" => {
             check_argc(&uname, args, 2)?;
@@ -491,24 +596,36 @@ fn eval_call(name: &str, args: &[Expr], vars: &HashMap<String, f64>) -> Result<f
             check_argc(&uname, args, 2)?;
             let a = eval_expr(&args[0], vars)?;
             let b = eval_expr(&args[1], vars)?;
-            if b.abs() < 1e-12 { return Err("MOD 第二参数不能为 0".into()); }
+            if b.abs() < 1e-12 {
+                return Err("MOD 第二参数不能为 0".into());
+            }
             Ok(a - b * (a / b).floor())
         }
         "MAX" => {
-            if args.is_empty() { return Err("MAX 至少需要 1 个参数".into()); }
+            if args.is_empty() {
+                return Err("MAX 至少需要 1 个参数".into());
+            }
             let mut m = f64::NEG_INFINITY;
-            for a in args { m = m.max(eval_expr(a, vars)?); }
+            for a in args {
+                m = m.max(eval_expr(a, vars)?);
+            }
             Ok(m)
         }
         "MIN" => {
-            if args.is_empty() { return Err("MIN 至少需要 1 个参数".into()); }
+            if args.is_empty() {
+                return Err("MIN 至少需要 1 个参数".into());
+            }
             let mut m = f64::INFINITY;
-            for a in args { m = m.min(eval_expr(a, vars)?); }
+            for a in args {
+                m = m.min(eval_expr(a, vars)?);
+            }
             Ok(m)
         }
         "SUM" => {
             let mut s = 0.0;
-            for a in args { s += eval_expr(a, vars)?; }
+            for a in args {
+                s += eval_expr(a, vars)?;
+            }
             Ok(s)
         }
         "IF" => {
@@ -519,15 +636,35 @@ fn eval_call(name: &str, args: &[Expr], vars: &HashMap<String, f64>) -> Result<f
                 eval_expr(&args[2], vars)
             }
         }
-        "SIND" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.to_radians().sin()) }
-        "COSD" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.to_radians().cos()) }
-        "TAND" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.to_radians().tan()) }
-        "SIN" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.sin()) }
-        "COS" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.cos()) }
-        "TAN" => { check_argc(&uname, args, 1)?; Ok(eval_expr(&args[0], vars)?.tan()) }
+        "SIND" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.to_radians().sin())
+        }
+        "COSD" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.to_radians().cos())
+        }
+        "TAND" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.to_radians().tan())
+        }
+        "SIN" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.sin())
+        }
+        "COS" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.cos())
+        }
+        "TAN" => {
+            check_argc(&uname, args, 1)?;
+            Ok(eval_expr(&args[0], vars)?.tan())
+        }
         "TRAPEZOID" => {
             check_argc(&uname, args, 3)?;
-            Ok((eval_expr(&args[0], vars)? + eval_expr(&args[1], vars)?) * eval_expr(&args[2], vars)? * 0.5)
+            Ok((eval_expr(&args[0], vars)? + eval_expr(&args[1], vars)?)
+                * eval_expr(&args[2], vars)?
+                * 0.5)
         }
         "PRISMOID" => {
             check_argc(&uname, args, 5)?;
@@ -563,7 +700,10 @@ fn eval_call(name: &str, args: &[Expr], vars: &HashMap<String, f64>) -> Result<f
     }
 }
 
-pub fn to_excel_formula(expr: &Expr, var_cell_map: &HashMap<String, String>) -> Result<String, String> {
+pub fn to_excel_formula(
+    expr: &Expr,
+    var_cell_map: &HashMap<String, String>,
+) -> Result<String, String> {
     match expr {
         Expr::Number(v) => Ok(format!("{v}")),
         Expr::Var(name) => {
@@ -585,9 +725,17 @@ pub fn to_excel_formula(expr: &Expr, var_cell_map: &HashMap<String, String>) -> 
             let l = to_excel_formula(left, var_cell_map)?;
             let r = to_excel_formula(right, var_cell_map)?;
             let sym = match op {
-                BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*", BinOp::Div => "/",
-                BinOp::Pow => "^", BinOp::Lt => "<", BinOp::Gt => ">", BinOp::Le => "<=",
-                BinOp::Ge => ">=", BinOp::Eq => "=", BinOp::Ne => "<>",
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Pow => "^",
+                BinOp::Lt => "<",
+                BinOp::Gt => ">",
+                BinOp::Le => "<=",
+                BinOp::Ge => ">=",
+                BinOp::Eq => "=",
+                BinOp::Ne => "<>",
             };
             Ok(format!("({l}{sym}{r})"))
         }
@@ -601,10 +749,21 @@ pub fn to_excel_formula(expr: &Expr, var_cell_map: &HashMap<String, String>) -> 
                 "SIND" => Ok(format!("SIN(RADIANS({}))", ex_args[0])),
                 "COSD" => Ok(format!("COS(RADIANS({}))", ex_args[0])),
                 "TAND" => Ok(format!("TAN(RADIANS({}))", ex_args[0])),
-                "TRAPEZOID" => Ok(format!("((({}) + ({}))*({})/2)", ex_args[0], ex_args[1], ex_args[2])),
+                "TRAPEZOID" => Ok(format!(
+                    "((({}) + ({}))*({})/2)",
+                    ex_args[0], ex_args[1], ex_args[2]
+                )),
                 "PRISMOID" => Ok(format!(
                     "(({})/6*(({})*({})+({})*({})+((({}) + ({}))*(({}) + ({})))))",
-                    ex_args[4], ex_args[0], ex_args[1], ex_args[2], ex_args[3], ex_args[0], ex_args[2], ex_args[1], ex_args[3]
+                    ex_args[4],
+                    ex_args[0],
+                    ex_args[1],
+                    ex_args[2],
+                    ex_args[3],
+                    ex_args[0],
+                    ex_args[2],
+                    ex_args[1],
+                    ex_args[3]
                 )),
                 "CIRCLE_S" => Ok(format!("(PI()*POWER(({})/2,2))", ex_args[0])),
                 "CIRCLE_C" => Ok(format!("(PI()*({}))", ex_args[0])),
@@ -660,7 +819,10 @@ const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("CIRCLE_S", "CIRCLE_S(d) 圆面积（d 为直径）"),
     ("CIRCLE_C", "CIRCLE_C(d) 圆周长（d 为直径）"),
     ("REBAR_W", "REBAR_W(d) 钢筋每米重量 kg/m（d 为直径 mm）"),
-    ("PIPE_INSU", "PIPE_INSU(d,delta,len) 管道保温体积（管径/保温厚/长度）"),
+    (
+        "PIPE_INSU",
+        "PIPE_INSU(d,delta,len) 管道保温体积（管径/保温厚/长度）",
+    ),
 ];
 
 const MAX_COMPLETIONS: usize = 12;

@@ -2,8 +2,8 @@
 //! 覆盖语法错误、循环引用、空引用、未知变量、引用代码重复、
 //! 单位冲突（明显不一致时）、负数异常，以及求值错误/前向引用。
 
-use crate::formula::{collect_vars, parse_formula, BinOp, Expr};
-use crate::{builtin_constants, evaluate_tree, validate_parameters, ProjectDoc, RowKind};
+use crate::formula::{BinOp, Expr, collect_vars, parse_formula};
+use crate::{ProjectDoc, RowKind, builtin_constants, evaluate_tree, validate_parameters};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,10 +74,24 @@ pub struct Issue {
 }
 
 impl Issue {
-    fn new(severity: IssueSeverity, kind: IssueKind, row_index: Option<usize>, var_name: impl Into<String>, message: String) -> Self {
-        Self { severity, kind, row_index, var_name: var_name.into(), message }
+    fn new(
+        severity: IssueSeverity,
+        kind: IssueKind,
+        row_index: Option<usize>,
+        var_name: impl Into<String>,
+        message: String,
+    ) -> Self {
+        Self {
+            severity,
+            kind,
+            row_index,
+            var_name: var_name.into(),
+            message,
+        }
     }
-    pub fn is_error(&self) -> bool { self.severity == IssueSeverity::Error }
+    pub fn is_error(&self) -> bool {
+        self.severity == IssueSeverity::Error
+    }
 }
 
 // ---------- 量纲推断（长度, 质量, 计数） ----------
@@ -88,14 +102,21 @@ fn base_dim(name: &str) -> Option<Dim> {
     match name {
         "m" | "mm" | "cm" | "km" | "米" => Some([1, 0, 0]),
         "kg" | "t" | "g" | "吨" => Some([0, 1, 0]),
-        "个" | "樘" | "套" | "根" | "处" | "台" | "项" | "块" | "组" | "件" => Some([0, 0, 1]),
+        "个" | "樘" | "套" | "根" | "处" | "台" | "项" | "块" | "组" | "件" => {
+            Some([0, 0, 1])
+        }
         _ => None,
     }
 }
 
 /// 解析单位字符串为量纲；无法识别返回 None（不参与单位检查，避免误报）。
 pub fn unit_dim(unit: &str) -> Option<Dim> {
-    let u = unit.trim().replace('㎡', "m²").replace('㎥', "m³").replace("m2", "m²").replace("m3", "m³");
+    let u = unit
+        .trim()
+        .replace('㎡', "m²")
+        .replace('㎥', "m³")
+        .replace("m2", "m²")
+        .replace("m3", "m³");
     if u.is_empty() || u == "-" || u == "无单位" {
         return None;
     }
@@ -149,27 +170,46 @@ fn dim_label(d: Dim) -> String {
             3 => format!("{}³", names[i]),
             n => format!("{}^{n}", names[i]),
         };
-        if e > 0 { num.push(part) } else { den.push(part) }
+        if e > 0 {
+            num.push(part)
+        } else {
+            den.push(part)
+        }
     }
     if num.is_empty() && den.is_empty() {
         return "无量纲".into();
     }
-    let n = if num.is_empty() { "1".to_string() } else { num.join("·") };
-    if den.is_empty() { n } else { format!("{n}/{}", den.join("·")) }
+    let n = if num.is_empty() {
+        "1".to_string()
+    } else {
+        num.join("·")
+    };
+    if den.is_empty() {
+        n
+    } else {
+        format!("{n}/{}", den.join("·"))
+    }
 }
 
 /// 推断表达式量纲；相加减量纲明显不一致时把说明 push 到 `conflicts`。
 /// 裸数字视为无量纲（可携带隐含单位），因此 `面积 * 0.03[厚]` 不误报。
-fn infer_dim(expr: &Expr, var_dims: &HashMap<String, Option<Dim>>, conflicts: &mut Vec<String>) -> Option<Dim> {
+fn infer_dim(
+    expr: &Expr,
+    var_dims: &HashMap<String, Option<Dim>>,
+    conflicts: &mut Vec<String>,
+) -> Option<Dim> {
     match expr {
         Expr::Number(_) => Some(DIMLESS),
         Expr::Var(name) => {
             if name.eq_ignore_ascii_case("PI") {
                 return Some(DIMLESS);
             }
-            var_dims.get(name).copied().flatten().map(Some).unwrap_or_else(|| {
-                var_dims.get(&name.to_ascii_uppercase()).copied().flatten()
-            })
+            var_dims
+                .get(name)
+                .copied()
+                .flatten()
+                .map(Some)
+                .unwrap_or_else(|| var_dims.get(&name.to_ascii_uppercase()).copied().flatten())
         }
         Expr::UnaryMinus(e) | Expr::Percent(e) => infer_dim(e, var_dims, conflicts),
         Expr::Binary { op, left, right } => {
@@ -217,7 +257,10 @@ fn infer_dim(expr: &Expr, var_dims: &HashMap<String, Option<Dim>>, conflicts: &m
         }
         Expr::Call { name, args } => {
             let uname = name.to_ascii_uppercase();
-            let arg_dims: Vec<Option<Dim>> = args.iter().map(|a| infer_dim(a, var_dims, conflicts)).collect();
+            let arg_dims: Vec<Option<Dim>> = args
+                .iter()
+                .map(|a| infer_dim(a, var_dims, conflicts))
+                .collect();
             match uname.as_str() {
                 "PI" | "SIN" | "COS" | "TAN" | "SIND" | "COSD" | "TAND" => Some(DIMLESS),
                 "TRAPEZOID" => Some([2, 0, 0]),
@@ -230,11 +273,25 @@ fn infer_dim(expr: &Expr, var_dims: &HashMap<String, Option<Dim>>, conflicts: &m
                     Some(d) if d == DIMLESS => Some(DIMLESS),
                     _ => None,
                 },
-                "ABS" | "INT" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => arg_dims.first().copied().flatten(),
+                "ABS" | "INT" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => {
+                    arg_dims.first().copied().flatten()
+                }
                 "MAX" | "MIN" | "SUM" => {
-                    let known: Vec<Dim> = arg_dims.iter().flatten().copied().filter(|d| *d != DIMLESS).collect();
+                    let known: Vec<Dim> = arg_dims
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|d| *d != DIMLESS)
+                        .collect();
                     if known.len() > 1 && known.iter().any(|d| *d != known[0]) {
-                        conflicts.push(format!("{uname} 参数量纲不一致: {}", known.iter().map(|d| dim_label(*d)).collect::<Vec<_>>().join(" / ")));
+                        conflicts.push(format!(
+                            "{uname} 参数量纲不一致: {}",
+                            known
+                                .iter()
+                                .map(|d| dim_label(*d))
+                                .collect::<Vec<_>>()
+                                .join(" / ")
+                        ));
                     }
                     known.first().copied().or(Some(DIMLESS))
                 }
@@ -243,7 +300,11 @@ fn infer_dim(expr: &Expr, var_dims: &HashMap<String, Option<Dim>>, conflicts: &m
                     let b = arg_dims.get(2).copied().flatten();
                     if let (Some(x), Some(y)) = (a, b) {
                         if x != DIMLESS && y != DIMLESS && x != y {
-                            conflicts.push(format!("IF 两分支量纲不一致: {} 与 {}", dim_label(x), dim_label(y)));
+                            conflicts.push(format!(
+                                "IF 两分支量纲不一致: {} 与 {}",
+                                dim_label(x),
+                                dim_label(y)
+                            ));
                         }
                     }
                     a.or(b)
@@ -297,7 +358,11 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                     IssueKind::DuplicateVarName,
                     Some(idx),
                     vn,
-                    format!("引用代码 '{vn}' 重复：{} 与 {} 同名，后者会覆盖前者", row_display(doc, first), row_display(doc, idx)),
+                    format!(
+                        "引用代码 '{vn}' 重复：{} 与 {} 同名，后者会覆盖前者",
+                        row_display(doc, first),
+                        row_display(doc, idx)
+                    ),
                 ));
             } else {
                 var_owner.insert(vn.to_string(), idx);
@@ -305,7 +370,10 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
         }
     }
 
-    let builtin_names: HashSet<String> = builtin_constants().iter().map(|(k, _, _)| k.to_string()).collect();
+    let builtin_names: HashSet<String> = builtin_constants()
+        .iter()
+        .map(|(k, _, _)| k.to_string())
+        .collect();
     let mut meas_ids: HashSet<String> = HashSet::new();
     for m in &doc.measurements {
         if !meas_ids.insert(m.id.clone()) {
@@ -377,13 +445,21 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
         let is_rtag = vn.len() > 1
             && (vn.starts_with('R') || vn.starts_with('r'))
             && vn[1..].chars().all(|c| c.is_ascii_digit());
-        if meas_ids.contains(vn) || builtin_names.contains(vn) || param_names.contains(vn) || is_rtag || vn.eq_ignore_ascii_case("PI") {
+        if meas_ids.contains(vn)
+            || builtin_names.contains(vn)
+            || param_names.contains(vn)
+            || is_rtag
+            || vn.eq_ignore_ascii_case("PI")
+        {
             issues.push(Issue::new(
                 IssueSeverity::Error,
                 IssueKind::DuplicateVarName,
                 Some(idx),
                 vn,
-                format!("{} 的引用代码 '{vn}' 与量测 id/内置常量/工程参数/行号保留名冲突", row_display(doc, idx)),
+                format!(
+                    "{} 的引用代码 '{vn}' 与量测 id/内置常量/工程参数/行号保留名冲突",
+                    row_display(doc, idx)
+                ),
             ));
         }
     }
@@ -434,7 +510,10 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                     IssueKind::EmptyReference,
                     Some(idx),
                     mid.clone(),
-                    format!("{} 的来源量测 '{mid}' 不存在（可能已被重导删除）", row_display(doc, idx)),
+                    format!(
+                        "{} 的来源量测 '{mid}' 不存在（可能已被重导删除）",
+                        row_display(doc, idx)
+                    ),
                 ));
             }
         }
@@ -471,7 +550,11 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                         if !seen.insert(r.clone()) {
                             continue;
                         }
-                        if r.eq_ignore_ascii_case("PI") || builtin_names.contains(&r) || meas_ids.contains(&r) || param_names.contains(&r) {
+                        if r.eq_ignore_ascii_case("PI")
+                            || builtin_names.contains(&r)
+                            || meas_ids.contains(&r)
+                            || param_names.contains(&r)
+                        {
                             continue;
                         }
                         if let Some(&owner) = var_owner.get(&r) {
@@ -541,7 +624,10 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
             IssueSeverity::Error,
             IssueKind::CircularReference,
             cycle.first().copied(),
-            cycle.first().map(|&i| doc.rows[i].var_name.trim().to_string()).unwrap_or_default(),
+            cycle
+                .first()
+                .map(|&i| doc.rows[i].var_name.trim().to_string())
+                .unwrap_or_default(),
             format!("循环引用: {} → 回到起点", path.join(" → ")),
         ));
     }
@@ -583,7 +669,11 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                 IssueKind::NegativeValue,
                 Some(idx),
                 row.var_name.trim(),
-                format!("{} 工程量为负数: {v} {}，请核对扣减是否过量", row_display(doc, idx), row.unit.trim()),
+                format!(
+                    "{} 工程量为负数: {v} {}，请核对扣减是否过量",
+                    row_display(doc, idx),
+                    row.unit.trim()
+                ),
             )),
             Err(e) if !rows_with_error.contains(&idx) => issues.push(Issue::new(
                 IssueSeverity::Error,
@@ -617,7 +707,10 @@ fn unknown_var_issue(doc: &ProjectDoc, idx: usize, name: &str) -> Issue {
         IssueKind::UnknownVariable,
         Some(idx),
         name,
-        format!("{} 引用了未知变量 '{name}'（无此引用代码/量测/行号）", row_display(doc, idx)),
+        format!(
+            "{} 引用了未知变量 '{name}'（无此引用代码/量测/行号）",
+            row_display(doc, idx)
+        ),
     )
 }
 
@@ -669,7 +762,14 @@ fn find_cycles(edges: &HashMap<usize, Vec<usize>>) -> Vec<Vec<usize>> {
     nodes.sort_unstable();
     for n in nodes {
         if marks.get(&n).copied().unwrap_or(Mark::White) == Mark::White {
-            dfs(n, edges, &mut marks, &mut stack, &mut cycles, &mut seen_keys);
+            dfs(
+                n,
+                edges,
+                &mut marks,
+                &mut stack,
+                &mut cycles,
+                &mut seen_keys,
+            );
         }
     }
     cycles
@@ -698,9 +798,16 @@ mod tests {
 
     #[test]
     fn parameter_refs_are_known_and_conflicts_flagged() {
-        use crate::{default_parameters, ProjectParameter, Specialty};
+        use crate::{ProjectParameter, Specialty, default_parameters};
         let mut doc = doc_with(vec![CalcRow::item(
-            1, Specialty::Civil, "", "墙", "42*层高*墙厚*保温系数", "1", "m³", "",
+            1,
+            Specialty::Civil,
+            "",
+            "墙",
+            "42*层高*墙厚*保温系数",
+            "1",
+            "m³",
+            "",
         )]);
         doc.parameters = default_parameters();
         let issues = check_project(&doc);
@@ -709,10 +816,18 @@ mod tests {
             "参数引用不应报未知变量: {issues:?}"
         );
         // 参数与内置常量同名 + 重名 -> 报错
-        doc.parameters.push(ProjectParameter::new("Φ20", 1.0, "kg/m"));
+        doc.parameters
+            .push(ProjectParameter::new("Φ20", 1.0, "kg/m"));
         doc.parameters.push(ProjectParameter::new("层高", 3.3, "m"));
         let issues = check_project(&doc);
-        assert!(issues.iter().filter(|i| i.kind == IssueKind::DuplicateVarName).count() >= 2, "{issues:?}");
+        assert!(
+            issues
+                .iter()
+                .filter(|i| i.kind == IssueKind::DuplicateVarName)
+                .count()
+                >= 2,
+            "{issues:?}"
+        );
     }
 
     fn kinds(issues: &[Issue]) -> Vec<IssueKind> {
@@ -722,7 +837,10 @@ mod tests {
     #[test]
     fn clean_default_doc_has_no_errors() {
         let issues = check_project(&ProjectDoc::default());
-        assert!(issues.iter().all(|i| !i.is_error()), "unexpected: {issues:?}");
+        assert!(
+            issues.iter().all(|i| !i.is_error()),
+            "unexpected: {issues:?}"
+        );
     }
 
     #[test]
@@ -731,7 +849,16 @@ mod tests {
         dangling.source_measurement_id = Some("D01_M999".into());
         let doc = doc_with(vec![
             dangling,
-            CalcRow::item(1, Specialty::Civil, "A", "乙", "不存在的变量*2", "1", "m", ""),
+            CalcRow::item(
+                1,
+                Specialty::Civil,
+                "A",
+                "乙",
+                "不存在的变量*2",
+                "1",
+                "m",
+                "",
+            ),
             CalcRow::item(1, Specialty::Civil, "", "丙", "", "1", "m", ""),
         ]);
         let ks = kinds(&check_project(&doc));
@@ -750,10 +877,16 @@ mod tests {
             CalcRow::item(1, Specialty::Civil, "C", "丙", "C*2", "1", "m", ""),
         ]);
         let issues = check_project(&doc);
-        let cycles: Vec<_> = issues.iter().filter(|i| i.kind == IssueKind::CircularReference).collect();
+        let cycles: Vec<_> = issues
+            .iter()
+            .filter(|i| i.kind == IssueKind::CircularReference)
+            .collect();
         assert_eq!(cycles.len(), 2, "{issues:?}");
         // 环内不应再重复报前向引用
-        assert!(!kinds(&issues).contains(&IssueKind::ForwardReference), "{issues:?}");
+        assert!(
+            !kinds(&issues).contains(&IssueKind::ForwardReference),
+            "{issues:?}"
+        );
     }
 
     #[test]
@@ -769,13 +902,48 @@ mod tests {
         };
         let mut doc = doc_with(vec![
             // 面积量测直接填进 m 行 -> 冲突
-            CalcRow::item_from_measurement(1, Specialty::Decoration, "地面长度?", "D01_M001", "m", "", &meas),
-            CalcRow::item(1, Specialty::Decoration, "S地", "地面", "D01_M001", "1", "m²", ""),
+            CalcRow::item_from_measurement(
+                1,
+                Specialty::Decoration,
+                "地面长度?",
+                "D01_M001",
+                "m",
+                "",
+                &meas,
+            ),
+            CalcRow::item(
+                1,
+                Specialty::Decoration,
+                "S地",
+                "地面",
+                "D01_M001",
+                "1",
+                "m²",
+                "",
+            ),
             CalcRow::item(1, Specialty::Decoration, "L边", "边长", "5", "1", "m", ""),
             // m² + m -> 冲突
-            CalcRow::item(1, Specialty::Decoration, "", "乱加", "S地+L边", "1", "m²", ""),
+            CalcRow::item(
+                1,
+                Specialty::Decoration,
+                "",
+                "乱加",
+                "S地+L边",
+                "1",
+                "m²",
+                "",
+            ),
             // 面积*厚度裸数字 -> 不误报
-            CalcRow::item(1, Specialty::Decoration, "", "找平", "S地*0.03[厚]", "1", "m³", ""),
+            CalcRow::item(
+                1,
+                Specialty::Decoration,
+                "",
+                "找平",
+                "S地*0.03[厚]",
+                "1",
+                "m³",
+                "",
+            ),
         ]);
         doc.measurements = vec![meas];
         let issues = check_project(&doc);
@@ -791,7 +959,16 @@ mod tests {
     fn negative_and_forward_and_eval_error() {
         let doc = doc_with(vec![
             CalcRow::item(1, Specialty::Civil, "", "扣过头", "10-25", "1", "m³", ""),
-            CalcRow::item(1, Specialty::Civil, "", "引用下方", "下方量*2", "1", "m", ""),
+            CalcRow::item(
+                1,
+                Specialty::Civil,
+                "",
+                "引用下方",
+                "下方量*2",
+                "1",
+                "m",
+                "",
+            ),
             CalcRow::item(1, Specialty::Civil, "下方量", "下方", "3", "1", "m", ""),
             CalcRow::item(1, Specialty::Civil, "", "除零", "1/0", "1", "m", ""),
         ]);

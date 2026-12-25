@@ -5,7 +5,9 @@ use std::sync::atomic::{
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, InvalidateRect, LockWindowUpdate, ScreenToClient,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -15,11 +17,12 @@ use windows_sys::Win32::UI::Shell::{
     SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetWindowTextW, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindowVisible,
-    LoadCursorW, LoadIconW, MF_STRING, PostMessageW, SW_HIDE, SW_RESTORE, SetCursor,
-    SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
-    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GCLP_HBRBACKGROUND,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowTextW, IDC_SIZENS, IDC_SIZEWE,
+    IDI_APPLICATION, IsWindowVisible, LoadCursorW, LoadIconW, MF_STRING, PostMessageW, SW_HIDE,
+    SW_RESTORE, SetClassLongPtrW, SetCursor, SetForegroundWindow, ShowWindow, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
@@ -189,7 +192,7 @@ pub fn load_settings() -> AppSettings {
 /// beta.8 主题切换防闪白：先把原生窗口（标题栏/边框/DWM 合成层）
 /// 同步到目标主题并失效重绘，再由 app 翻转调色板整树重建，
 /// 避免深色内容配浅色标题栏/白帧的中间态。
-pub fn sync_native_theme(is_dark: bool) {
+pub fn sync_native_theme(is_dark: bool, freeze: bool) {
     let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
     if hwnd.is_null() {
         return;
@@ -202,7 +205,32 @@ pub fn sync_native_theme(is_dark: bool) {
             &v as *const i32 as *const core::ffi::c_void,
             core::mem::size_of::<i32>() as u32,
         );
-        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        // beta.12 冻结一帧：先把窗口类背景刷设为目标主题底色并锁定
+        // 更新，整树重建期间擦除背景即为目标色，不再闪白/残影；
+        // 解锁由 app 在下一帧 view 后调用 unfreeze_frame。
+        let (r, g, b): (u32, u32, u32) = if is_dark {
+            (22, 24, 29)
+        } else {
+            (244, 246, 249)
+        };
+        let brush = CreateSolidBrush(r | (g << 8) | (b << 16));
+        if !brush.is_null() {
+            let old = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+            if old != 0 {
+                let _ = DeleteObject(old as *mut core::ffi::c_void);
+            }
+        }
+        if freeze {
+            let _ = LockWindowUpdate(hwnd);
+        }
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+}
+
+/// 解锁 sync_native_theme 的冻结帧（主题切换后下一帧调用）。
+pub fn unfreeze_frame() {
+    unsafe {
+        let _ = LockWindowUpdate(std::ptr::null_mut());
     }
 }
 

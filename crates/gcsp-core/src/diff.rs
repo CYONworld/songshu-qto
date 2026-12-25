@@ -73,7 +73,9 @@ impl MeasurementDiff {
         self.affected_rows.iter().any(|r| r.requires_manual_confirm)
     }
     /// 是否可自动应用（无人工覆盖/锁定行受影响）。
-    pub fn can_auto_apply(&self) -> bool { !self.has_manual_override() }
+    pub fn can_auto_apply(&self) -> bool {
+        !self.has_manual_override()
+    }
 
     /// 转为可持久化差异记录。`applied` 表示新值是否已生效
     /// （false = 因人工覆盖/锁定被保留旧值，待人工确认）。
@@ -146,7 +148,11 @@ impl DiffRecord {
 
     /// 处理状态标签：已自动应用 / 待人工确认。
     pub fn status_label(&self) -> &'static str {
-        if self.applied { "已自动应用" } else { "待人工确认" }
+        if self.applied {
+            "已自动应用"
+        } else {
+            "待人工确认"
+        }
     }
 }
 
@@ -199,7 +205,10 @@ pub struct DiffReportSummary {
 
 /// 汇总一批量测差异，生成报告概要（计数/按图纸分组/变化幅度 Top）。
 pub fn diff_report_summary(diffs: &[MeasurementDiff]) -> DiffReportSummary {
-    let mut summary = DiffReportSummary { total: diffs.len(), ..Default::default() };
+    let mut summary = DiffReportSummary {
+        total: diffs.len(),
+        ..Default::default()
+    };
     let mut by_drawing: BTreeMap<&str, DrawingDiffSummary> = BTreeMap::new();
     for d in diffs {
         let pending = !d.can_auto_apply();
@@ -215,10 +224,12 @@ pub fn diff_report_summary(diffs: &[MeasurementDiff]) -> DiffReportSummary {
             summary.unit_changed_count += 1;
         }
         summary.affected_row_count += d.affected_rows.len();
-        let entry = by_drawing.entry(d.drawing_id.as_str()).or_insert_with(|| DrawingDiffSummary {
-            drawing_id: d.drawing_id.clone(),
-            ..Default::default()
-        });
+        let entry = by_drawing
+            .entry(d.drawing_id.as_str())
+            .or_insert_with(|| DrawingDiffSummary {
+                drawing_id: d.drawing_id.clone(),
+                ..Default::default()
+            });
         entry.total += 1;
         match d.kind {
             DiffKind::Added => entry.added += 1,
@@ -266,7 +277,11 @@ fn md_cell(text: &str) -> String {
 fn fmt_num(v: f64) -> String {
     let s = format!("{v:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".to_string() } else { s.to_string() }
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 fn fmt_value_unit(value: Option<f64>, unit: Option<&str>) -> String {
@@ -311,7 +326,12 @@ fn affected_rows_text(rows: &[AffectedRow]) -> String {
             if flags.is_empty() {
                 format!("行{} {}", r.row_index + 1, md_cell(&r.name))
             } else {
-                format!("行{} {}（{}）", r.row_index + 1, md_cell(&r.name), flags.join("/"))
+                format!(
+                    "行{} {}（{}）",
+                    r.row_index + 1,
+                    md_cell(&r.name),
+                    flags.join("/")
+                )
             }
         })
         .collect::<Vec<_>>()
@@ -324,7 +344,11 @@ fn affected_rows_text(rows: &[AffectedRow]) -> String {
 /// `title` 为空时使用默认标题；无差异时明细表给出「无差异」说明行。
 pub fn diff_report_markdown(diffs: &[MeasurementDiff], title: &str) -> String {
     let summary = diff_report_summary(diffs);
-    let title = if title.trim().is_empty() { "图纸版本对比数量差异报告" } else { title.trim() };
+    let title = if title.trim().is_empty() {
+        "图纸版本对比数量差异报告"
+    } else {
+        title.trim()
+    };
     let mut out = String::new();
     out.push_str(&format!("# {}\n\n", md_cell(title)));
 
@@ -397,7 +421,11 @@ pub fn diff_report_markdown(diffs: &[MeasurementDiff], title: &str) -> String {
             fmt_signed(d.delta),
             fmt_percent(d.delta_percent),
             affected_rows_text(&d.affected_rows),
-            if d.can_auto_apply() { "—" } else { "⚠ 待确认" },
+            if d.can_auto_apply() {
+                "—"
+            } else {
+                "⚠ 待确认"
+            },
         ));
     }
     out
@@ -410,16 +438,17 @@ fn affected_rows_for(doc: &ProjectDoc, measurement_id: &str) -> Vec<AffectedRow>
             continue;
         }
         let by_source = row.source_measurement_id.as_deref() == Some(measurement_id);
-        let by_formula = [&row.formula, &row.count_expr].iter().any(|text| {
-            match parse_formula(text) {
-                Ok(Some(ast)) => {
-                    let mut refs = Vec::new();
-                    collect_vars(&ast, &mut refs);
-                    refs.iter().any(|r| r == measurement_id)
-                }
-                _ => false,
-            }
-        });
+        let by_formula =
+            [&row.formula, &row.count_expr]
+                .iter()
+                .any(|text| match parse_formula(text) {
+                    Ok(Some(ast)) => {
+                        let mut refs = Vec::new();
+                        collect_vars(&ast, &mut refs);
+                        refs.iter().any(|r| r == measurement_id)
+                    }
+                    _ => false,
+                });
         if by_source || by_formula {
             out.push(AffectedRow {
                 row_index: idx,
@@ -442,8 +471,10 @@ pub fn diff_measurements(
     old: &[MeasurementRecord],
     new: &[MeasurementRecord],
 ) -> Vec<MeasurementDiff> {
-    let old_map: HashMap<&str, &MeasurementRecord> = old.iter().map(|m| (m.id.as_str(), m)).collect();
-    let new_map: HashMap<&str, &MeasurementRecord> = new.iter().map(|m| (m.id.as_str(), m)).collect();
+    let old_map: HashMap<&str, &MeasurementRecord> =
+        old.iter().map(|m| (m.id.as_str(), m)).collect();
+    let new_map: HashMap<&str, &MeasurementRecord> =
+        new.iter().map(|m| (m.id.as_str(), m)).collect();
     let mut diffs = Vec::new();
 
     for n in new {
@@ -515,7 +546,10 @@ pub fn diff_measurements(
 /// 同时把每条差异追加进 `doc.diff_records` 持久化审计（上限
 /// [`MAX_DIFF_RECORDS`] 条，超出丢弃最旧）；记录时间为空，
 /// 需带时间戳时用 [`apply_measurement_diff_at`]。
-pub fn apply_measurement_diff(doc: &mut ProjectDoc, new: &[MeasurementRecord]) -> Vec<MeasurementDiff> {
+pub fn apply_measurement_diff(
+    doc: &mut ProjectDoc,
+    new: &[MeasurementRecord],
+) -> Vec<MeasurementDiff> {
     apply_measurement_diff_at(doc, new, "")
 }
 
@@ -532,8 +566,11 @@ pub fn apply_measurement_diff_at(
         .filter(|d| !d.can_auto_apply())
         .map(|d| d.measurement_id.as_str())
         .collect();
-    let old_map: HashMap<String, MeasurementRecord> =
-        doc.measurements.iter().map(|m| (m.id.clone(), m.clone())).collect();
+    let old_map: HashMap<String, MeasurementRecord> = doc
+        .measurements
+        .iter()
+        .map(|m| (m.id.clone(), m.clone()))
+        .collect();
 
     let mut merged: Vec<MeasurementRecord> = Vec::new();
     for n in new {
@@ -556,7 +593,8 @@ pub fn apply_measurement_diff_at(
     doc.measurements = merged;
     // 持久化差异记录：自动生效与待人工确认都留痕，供审计导出
     for d in &diffs {
-        doc.diff_records.push(d.to_record(recorded_at, d.can_auto_apply()));
+        doc.diff_records
+            .push(d.to_record(recorded_at, d.can_auto_apply()));
     }
     if doc.diff_records.len() > MAX_DIFF_RECORDS {
         let excess = doc.diff_records.len() - MAX_DIFF_RECORDS;
@@ -585,7 +623,15 @@ mod tests {
     fn doc() -> ProjectDoc {
         let m1 = meas("D01_M001", 20.0);
         let m2 = meas("D01_M002", 10.0);
-        let mut manual = CalcRow::item_from_measurement(1, Specialty::Decoration, "手改行", "D01_M002*1.05[损耗]", "m²", "", &m2);
+        let mut manual = CalcRow::item_from_measurement(
+            1,
+            Specialty::Decoration,
+            "手改行",
+            "D01_M002*1.05[损耗]",
+            "m²",
+            "",
+            &m2,
+        );
         manual.manual_override = true;
         manual.review_status = ReviewStatus::ManualOverride;
         ProjectDoc {
@@ -594,7 +640,15 @@ mod tests {
             expr_decimals: 4,
             total_decimals: 3,
             rows: vec![
-                CalcRow::item_from_measurement(1, Specialty::Decoration, "自动行", "D01_M001", "m²", "", &m1),
+                CalcRow::item_from_measurement(
+                    1,
+                    Specialty::Decoration,
+                    "自动行",
+                    "D01_M001",
+                    "m²",
+                    "",
+                    &m1,
+                ),
                 manual,
             ],
             drawings: Vec::new(),
@@ -609,7 +663,11 @@ mod tests {
     #[test]
     fn diff_changed_added_removed_and_manual_flag() {
         let doc = doc();
-        let new = vec![meas("D01_M001", 22.0), meas("D01_M002", 11.0), meas("D01_M003", 5.0)];
+        let new = vec![
+            meas("D01_M001", 22.0),
+            meas("D01_M002", 11.0),
+            meas("D01_M003", 5.0),
+        ];
         let diffs = diff_measurements(&doc, &doc.measurements, &new);
         assert_eq!(diffs.len(), 3);
         let d1 = &diffs[0];
@@ -636,7 +694,11 @@ mod tests {
         let new = vec![meas("D01_M001", 22.0), meas("D01_M002", 11.0)];
         let diffs = apply_measurement_diff(&mut doc, &new);
         assert_eq!(diffs.len(), 2);
-        let vals: HashMap<&str, f64> = doc.measurements.iter().map(|m| (m.id.as_str(), m.raw_value)).collect();
+        let vals: HashMap<&str, f64> = doc
+            .measurements
+            .iter()
+            .map(|m| (m.id.as_str(), m.raw_value))
+            .collect();
         assert_eq!(vals["D01_M001"], 22.0, "自动行量测应更新");
         assert_eq!(vals["D01_M002"], 10.0, "人工覆盖行量测不得静默覆盖");
     }
@@ -650,11 +712,20 @@ mod tests {
     #[test]
     fn apply_appends_persisted_diff_records() {
         let mut doc = doc();
-        let new = vec![meas("D01_M001", 22.0), meas("D01_M002", 11.0), meas("D01_M003", 5.0)];
+        let new = vec![
+            meas("D01_M001", 22.0),
+            meas("D01_M002", 11.0),
+            meas("D01_M003", 5.0),
+        ];
         let diffs = apply_measurement_diff_at(&mut doc, &new, "2026-12-25 10:30");
         assert_eq!(diffs.len(), 3);
         assert_eq!(doc.diff_records.len(), 3, "每条差异都应留痕");
-        let rec = |id: &str| doc.diff_records.iter().find(|r| r.measurement_id == id).unwrap();
+        let rec = |id: &str| {
+            doc.diff_records
+                .iter()
+                .find(|r| r.measurement_id == id)
+                .unwrap()
+        };
         let r1 = rec("D01_M001");
         assert_eq!(r1.recorded_at, "2026-12-25 10:30");
         assert_eq!(r1.kind, DiffKind::Changed);
@@ -677,14 +748,22 @@ mod tests {
         // 旧工程 JSON 无 diff_records 字段默认空表
         let old = r#"{"schema_version":2,"project_name":"旧","expr_decimals":4,
             "total_decimals":3,"rows":[]}"#;
-        assert!(ProjectDoc::from_json_str(old).unwrap().diff_records.is_empty());
+        assert!(
+            ProjectDoc::from_json_str(old)
+                .unwrap()
+                .diff_records
+                .is_empty()
+        );
     }
 
     #[test]
     fn diff_records_capped_at_max() {
         let mut doc = doc();
         doc.diff_records = (0..MAX_DIFF_RECORDS)
-            .map(|i| DiffRecord { measurement_id: format!("OLD{i}"), ..Default::default() })
+            .map(|i| DiffRecord {
+                measurement_id: format!("OLD{i}"),
+                ..Default::default()
+            })
             .collect();
         let new = vec![meas("D01_M001", 21.0), meas("D01_M002", 10.0)];
         apply_measurement_diff(&mut doc, &new);
@@ -700,14 +779,23 @@ mod tests {
         let mut other = meas("D02_M001", 100.0);
         other.drawing_id = "D02".into();
         other.label = "D02 墙长".into();
-        let old = vec![doc.measurements[0].clone(), doc.measurements[1].clone(), other];
+        let old = vec![
+            doc.measurements[0].clone(),
+            doc.measurements[1].clone(),
+            other,
+        ];
         let mut changed_other = meas("D02_M001", 50.0);
         changed_other.drawing_id = "D02".into();
         changed_other.label = "D02 墙长".into();
         changed_other.unit = "m".into();
         // D01_M001 20→22 (+10%)，D01_M002 10→11 (+10%，人工覆盖待确认)，
         // D02_M001 100→50 (-50%)，D01_M003 新增；无删除
-        let new = vec![meas("D01_M001", 22.0), meas("D01_M002", 11.0), changed_other, meas("D01_M003", 5.0)];
+        let new = vec![
+            meas("D01_M001", 22.0),
+            meas("D01_M002", 11.0),
+            changed_other,
+            meas("D01_M003", 5.0),
+        ];
         diff_measurements(&doc, &old, &new)
     }
 
@@ -723,7 +811,12 @@ mod tests {
         assert_eq!(s.by_drawing.len(), 2);
         assert_eq!(s.by_drawing[0].drawing_id, "D01");
         assert_eq!(
-            (s.by_drawing[0].total, s.by_drawing[0].added, s.by_drawing[0].changed, s.by_drawing[0].pending_confirm_count),
+            (
+                s.by_drawing[0].total,
+                s.by_drawing[0].added,
+                s.by_drawing[0].changed,
+                s.by_drawing[0].pending_confirm_count
+            ),
             (3, 1, 2, 1)
         );
         assert_eq!(s.by_drawing[1].drawing_id, "D02");
@@ -757,12 +850,20 @@ mod tests {
         assert!(md.contains("| 待人工确认 | 1 |"));
         assert!(md.contains("| D01 | 3 | 1 | 0 | 2 | 1 |"), "{md}");
         // 明细：量测/类型/旧值/新值/差值/百分比/受影响行/待确认标记
-        assert!(md.contains("| 量测 | 图纸 | 类型 | 旧值 | 新值 | 差值 | 百分比 | 受影响行 | 待确认 |"));
+        assert!(
+            md.contains("| 量测 | 图纸 | 类型 | 旧值 | 新值 | 差值 | 百分比 | 受影响行 | 待确认 |")
+        );
         assert!(md.contains("D01_M001 面积（D01_M001） | D01 | 变化 | 20 m² | 22 m² | +2 | +10.00% | 行1 自动行 | — |"), "{md}");
         assert!(md.contains("行2 手改行（人工覆盖）"), "{md}");
         assert!(md.contains("⚠ 待确认"), "{md}");
-        assert!(md.contains("| D02 墙长（D02_M001） | D02 | 变化 | 100 m² | 50 m | -50 | -50.00% |"), "{md}");
-        assert!(md.contains("新增 | — | 5 m² | — | — |"), "新增旧值/差值为空占位:\n{md}");
+        assert!(
+            md.contains("| D02 墙长（D02_M001） | D02 | 变化 | 100 m² | 50 m | -50 | -50.00% |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("新增 | — | 5 m² | — | — |"),
+            "新增旧值/差值为空占位:\n{md}"
+        );
 
         // 空标题回退默认标题；空差异仍有概要与无差异说明
         let md = diff_report_markdown(&[], "  ");

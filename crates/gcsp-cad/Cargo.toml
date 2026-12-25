@@ -12,3 +12,5 @@ sha2 = "0.10"
 acadrust = { version = "0.6.9", default-features = false }
 # 矢量 PDF 导入（纯 Rust）：只用对象/内容流解析，关默认特性（chrono/rayon 等）减体积
 lopdf = { version = "0.48", default-features = false }
+# 图片底图导入（PNG/JPG 解码校验 + 统一转 PNG 内嵌）：只开 png/jpeg 两格式
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

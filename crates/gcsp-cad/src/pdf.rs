@@ -14,14 +14,22 @@
 //!   旋转后页面坐标；CropBox（无则 MediaBox）外几何裁掉（线段 Liang-Barsky、
 //!   闭合多边形 Sutherland–Hodgman）。
 //! - 裁剪路径（W/W*）、虚线、透明度、填充图案不处理。
-//! - 无矢量路径但有图片（扫描件）返回可区分的
-//!   `PdfImportError::ScannedPdf{pages, image_count}`，供 app 走图片图纸
-//!   手动校准入口（两点校准见 `calibrate_two_point`），不做假 OCR/矢量化。
+//! - 无矢量路径但有图片（扫描件）：提取最大图片 XObject 作底图
+//!   （`CadDocument.underlay`，bounds 为页面 pt 尺寸）直接返回，供
+//!   两点校准 + 描量测（见 `calibrate_two_point`），不做假 OCR/矢量化；
+//!   提取失败（CCITT/JBIG2/JPEG2000 等不支持编码）才返回可区分的
+//!   `PdfImportError::ScannedPdf{pages, image_count}`。
+//! - 矢量 PDF 若含大图片（≥20 万像素），同样提取作底图衬于矢量之下
+//!   （bounds 为该页 mm 矩形，像素预翻转对齐图元 y 向下坐标）。
 
+use crate::underlay::{
+    MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, encoded_image_to_png_base64, raw_pixels_to_png_base64,
+    underlay_layer_stat,
+};
 use crate::{
     CadDocument, CadPrimitive, CadTextItem, ClosedRegionItem, ImportDiagnostics, LayerStat,
-    MAX_CAD_TEXT_ITEMS, UnitSource, calc_poly_metrics, classify_layer_semantic, points_bounds,
-    polygon_centroid, robust_view_bounds,
+    MAX_CAD_TEXT_ITEMS, UnderlayImage, UnitSource, calc_poly_metrics, classify_layer_semantic,
+    points_bounds, polygon_centroid, robust_view_bounds,
 };
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -40,10 +48,11 @@ const PAGE_GAP_MM: f64 = 10.0;
 type Pt = (f64, f64);
 type Rgb = (f64, f64, f64);
 
-/// PDF 导入错误（可区分类型）：app 应匹配 `ScannedPdf` 后走图片图纸
-/// 手动校准入口（展示页图 + 两点校准 + 手动量测），其余错误按
-/// `Other` 的中文消息提示用户。旧入口 `load_cad_file` 仍返回 String
-/// （即本类型的 Display 文本），新代码请用 `load_cad_file_typed`。
+/// PDF 导入错误（可区分类型）：扫描件底图提取成功时直接返回带
+/// `underlay` 的 CadDocument（两点校准 + 手动量测）；提取失败才返回
+/// `ScannedPdf`，app 据此提示转 DXF/图片导入。其余错误按 `Other` 的
+/// 中文消息提示用户。旧入口 `load_cad_file` 仍返回 String（即本类型的
+/// Display 文本），新代码请用 `load_cad_file_typed`。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PdfImportError {
     /// 扫描件/栅格图 PDF：无矢量路径、仅含图片，无法自动取量。
@@ -1365,8 +1374,235 @@ fn page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<&'a Dictionar
     out
 }
 
+/// 页面资源中的图片 XObject 候选（底图提取用）：记录所属页与页面框，
+/// 以便提取后把 bounds 对齐到该页（扫描件 pt 尺寸 / 矢量 mm 矩形）。
+struct ImageCandidate {
+    page_idx: usize,
+    object_id: ObjectId,
+    width: u32,
+    height: u32,
+    /// 旋转后页面显示尺寸 pt（CropBox 优先、无则 MediaBox）
+    display_size_pt: (f64, f64),
+    /// 该页在多页纵向拼接中的 y 偏移（mm，与图元坐标一致）
+    y_offset_mm: f64,
+    rotate: i32,
+}
+
+impl ImageCandidate {
+    fn area_px(&self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+}
+
+fn dict_i64(doc: &Document, dict: &Dictionary, keys: &[&[u8]]) -> Option<i64> {
+    keys.iter().find_map(|k| {
+        dict.get(k)
+            .ok()
+            .and_then(|o| resolve(doc, o))
+            .and_then(|o| {
+                o.as_i64()
+                    .ok()
+                    .or_else(|| o.as_float_f64().ok().map(|v| v as i64))
+            })
+    })
+}
+
+/// 收集一页资源字典里的图片 XObject（按对象 id 去重，同一图片跨页
+/// 复用只记首次出现的页）。Form XObject 内部嵌套图片不收集。
+fn collect_image_candidates(
+    doc: &Document,
+    resources: &[&Dictionary],
+    page_idx: usize,
+    frame: &PageFrame,
+    y_offset_mm: f64,
+    seen: &mut std::collections::HashSet<ObjectId>,
+    out: &mut Vec<ImageCandidate>,
+) {
+    for res in resources {
+        let Some(xobjects) = res.get(b"XObject").ok().and_then(|o| dict_of(doc, o)) else {
+            continue;
+        };
+        for (_name, obj) in xobjects.iter() {
+            let Ok(object_id) = obj.as_reference() else {
+                continue;
+            };
+            if !seen.insert(object_id) {
+                continue;
+            }
+            let Some(Object::Stream(stream)) = resolve(doc, obj) else {
+                continue;
+            };
+            let is_image = stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| resolve(doc, o))
+                .and_then(|o| o.as_name().ok())
+                .map(|n| n == b"Image")
+                .unwrap_or(false);
+            if !is_image {
+                continue;
+            }
+            let width = dict_i64(doc, &stream.dict, &[b"Width", b"W"]).unwrap_or(0);
+            let height = dict_i64(doc, &stream.dict, &[b"Height", b"H"]).unwrap_or(0);
+            if width <= 0 || height <= 0 {
+                continue;
+            }
+            out.push(ImageCandidate {
+                page_idx,
+                object_id,
+                width: width as u32,
+                height: height as u32,
+                display_size_pt: frame.display_size_pt(),
+                y_offset_mm,
+                rotate: frame.rotate,
+            });
+        }
+    }
+}
+
+/// 图片 ColorSpace -> 分量数：DeviceRGB/CalRGB=3、DeviceGray/CalGray=1、
+/// DeviceCMYK=4、ICCBased 按 /N（1/3/4，忽略 ICC 配置文件）。
+/// Indexed/Lab/Separation/DeviceN 等不支持，返回 None（提取失败走兜底）。
+fn image_color_components(doc: &Document, dict: &Dictionary) -> Option<usize> {
+    let cs = resolve(
+        doc,
+        dict.get(b"ColorSpace").or_else(|_| dict.get(b"CS")).ok()?,
+    )?;
+    let name: Vec<u8> = match cs {
+        Object::Name(n) => n.clone(),
+        Object::Array(arr) => {
+            let first = resolve(doc, arr.first()?)?;
+            let n = first.as_name().ok()?.to_vec();
+            if n == b"ICCBased" {
+                let profile = dict_of(doc, arr.get(1)?)?;
+                return match dict_i64(doc, profile, &[b"N"])? {
+                    1 => Some(1),
+                    3 => Some(3),
+                    4 => Some(4),
+                    _ => None,
+                };
+            }
+            n
+        }
+        _ => return None,
+    };
+    match name.as_slice() {
+        b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(3),
+        b"DeviceGray" | b"G" | b"CalGray" => Some(1),
+        b"DeviceCMYK" | b"CMYK" => Some(4),
+        _ => None,
+    }
+}
+
+/// 提取一张图片 XObject 转 PNG base64，返回 (base64, 宽px, 高px)。
+/// 支持：DCTDecode（JPEG 直通解码）、FlateDecode/无过滤/LZW/ASCII85/
+/// RunLength 的原始像素（lopdf 解压已含 Predictor 还原；每分量 8bit，
+/// DeviceRGB/DeviceGray/DeviceCMYK/ICCBased，含 /Decode 反相）。
+/// CCITTFax/JBIG2/JPX(JPEG2000) 与 1/2/4/16bit 分量不支持，报错走兜底。
+fn extract_candidate_png(
+    doc: &Document,
+    cand: &ImageCandidate,
+    flip_vertical: bool,
+    rotate_cw_deg: i32,
+) -> Result<(String, u32, u32), String> {
+    let obj = doc
+        .get_object(cand.object_id)
+        .map_err(|e| format!("图片对象读取失败: {e}"))?;
+    let Some(Object::Stream(stream)) = resolve(doc, obj) else {
+        return Err("图片对象不是流".into());
+    };
+    let dict = &stream.dict;
+    let width = dict_i64(doc, dict, &[b"Width", b"W"]).unwrap_or(cand.width as i64);
+    let height = dict_i64(doc, dict, &[b"Height", b"H"]).unwrap_or(cand.height as i64);
+    if width <= 0 || height <= 0 {
+        return Err("图片尺寸非法".into());
+    }
+    let (width, height) = (width as u32, height as u32);
+    if width as u64 * height as u64 > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "PDF 内嵌图片过大：{width}×{height} 超过 {} 万像素上限",
+            MAX_IMAGE_PIXELS / 10_000
+        ));
+    }
+    // 过滤器链（名称或名称数组）
+    let filters: Vec<Vec<u8>> = match dict.get(b"Filter").or_else(|_| dict.get(b"F")) {
+        Ok(o) => match resolve(doc, o) {
+            Some(Object::Name(n)) => vec![n.clone()],
+            Some(Object::Array(arr)) => arr
+                .iter()
+                .filter_map(|o| resolve(doc, o))
+                .filter_map(|o| o.as_name().ok().map(|n| n.to_vec()))
+                .collect(),
+            _ => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    let is_dct = |f: &[u8]| f == b"DCTDecode" || f == b"DCT";
+    if filters.len() == 1 && is_dct(&filters[0]) {
+        // JPEG 直通：流内容即 JPEG 字节
+        return encoded_image_to_png_base64(&stream.content, flip_vertical, rotate_cw_deg);
+    }
+    if filters.iter().any(|f| {
+        is_dct(f)
+            || matches!(
+                f.as_slice(),
+                b"CCITTFaxDecode" | b"CCF" | b"JBIG2Decode" | b"JPXDecode"
+            )
+    }) {
+        return Err("图片编码不受支持（CCITT/JBIG2/JPEG2000）".into());
+    }
+    let bpc = dict_i64(doc, dict, &[b"BitsPerComponent", b"BPC"]).unwrap_or(1);
+    if bpc != 8 {
+        return Err(format!("图片每分量 {bpc}bit 不受支持（仅 8bit）"));
+    }
+    let components = image_color_components(doc, dict)
+        .ok_or("图片色彩空间不受支持（仅 DeviceRGB/DeviceGray/DeviceCMYK/ICCBased）")?;
+    let need = width as usize * height as usize * components;
+    // lopdf 解压含 Flate/LZW 的 Predictor 还原；上限防解压炸弹
+    let limit = need
+        .saturating_add(height as usize * 8 + 4096)
+        .min((MAX_IMAGE_PIXELS * 4) as usize);
+    let mut data = stream
+        .decompressed_content_with_limit(limit)
+        .map_err(|e| format!("图片流解压失败: {e}"))?;
+    if data.len() < need {
+        return Err(format!(
+            "图片像素数据不足：需要 {need} 字节，实际 {} 字节",
+            data.len()
+        ));
+    }
+    data.truncate(need);
+    // /Decode 反相（如 [1 0 1 0 1 0]，扫描件常见）：各分量对均为 (1,0) 时逐字节取反
+    if let Ok(decode) = dict.get(b"Decode").or_else(|_| dict.get(b"D")) {
+        if let Some(Object::Array(arr)) = resolve(doc, decode) {
+            let vals: Vec<f64> = arr
+                .iter()
+                .filter_map(|o| resolve(doc, o))
+                .filter_map(|o| o.as_float_f64().ok())
+                .collect();
+            if vals.len() >= components * 2
+                && (0..components).all(|i| vals[2 * i] > 0.5 && vals[2 * i + 1] < 0.5)
+            {
+                for byte in data.iter_mut() {
+                    *byte = 255 - *byte;
+                }
+            }
+        }
+    }
+    raw_pixels_to_png_base64(
+        width,
+        height,
+        components,
+        &data,
+        flip_vertical,
+        rotate_cw_deg,
+    )
+}
+
 /// 矢量 PDF 导入入口（load_cad_file / load_cad_file_typed 的 .pdf 分支）。
-/// 扫描件返回 `PdfImportError::ScannedPdf`，其余失败为 `Other(消息)`。
+/// 扫描件提取最大图片作底图返回，提取失败才返回
+/// `PdfImportError::ScannedPdf`，其余失败为 `Other(消息)`。
 pub(crate) fn load_pdf_document(
     path: &Path,
     display_name: &str,
@@ -1394,6 +1630,8 @@ pub(crate) fn load_pdf_document(
     );
     let mut y_offset_mm = 0.0f64;
     let mut image_total = 0usize;
+    let mut image_candidates: Vec<ImageCandidate> = Vec::new();
+    let mut seen_image_ids: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
     let mut text_items: Vec<CadTextItem> = Vec::new();
     let (mut any_rotate, mut any_crop_box, mut clipped_any) = (false, false, false);
 
@@ -1461,6 +1699,15 @@ pub(crate) fn load_pdf_document(
             any_crop_box = true;
         }
         let page_h_pt = frame.display_size_pt().1;
+        collect_image_candidates(
+            &doc,
+            &resources,
+            page_idx,
+            &frame,
+            y_offset_mm,
+            &mut seen_image_ids,
+            &mut image_candidates,
+        );
         let to_mm = |x_pt: f64, y_pt: f64| -> Pt {
             let (dx, dy) = frame.to_display_pt(x_pt, y_pt);
             (dx * PT_TO_MM, y_offset_mm + dy * PT_TO_MM)
@@ -1604,12 +1851,91 @@ pub(crate) fn load_pdf_document(
     }
 
     if primitives.is_empty() {
-        // 无矢量几何：扫描件（有图片）返回可区分类型供 app 走手动校准；
-        // 空文件/仅文字为 Other，都明确报错并指引转 DXF
-        if image_total > 0 {
+        // 无矢量几何：扫描件（有图片）提取最大图片作底图直接返回，
+        // 两点校准后描量测；提取失败才返回可区分的 ScannedPdf。
+        // 空文件/仅文字为 Other，明确报错并指引转 DXF。
+        if image_total > 0 || !image_candidates.is_empty() {
+            let largest = image_candidates.iter().max_by_key(|c| c.area_px());
+            if let Some(cand) = largest {
+                let (page_w_pt, page_h_pt) = cand.display_size_pt;
+                if let Ok((png_base64, width_px, height_px)) =
+                    extract_candidate_png(&doc, cand, false, cand.rotate)
+                {
+                    let bounds = (0.0, 0.0, page_w_pt, page_h_pt);
+                    // 单页未旋转时把 OCR 文字层坐标从 mm(y向下) 换回
+                    // 底图 pt(y向上) 坐标，与 underlay.bounds 对齐
+                    if page_count == 1 && cand.rotate == 0 {
+                        for item in text_items.iter_mut() {
+                            item.x /= PT_TO_MM;
+                            item.y = page_h_pt - item.y / PT_TO_MM;
+                        }
+                    }
+                    let mut layers: BTreeMap<String, LayerStat> = BTreeMap::new();
+                    layers.insert(UNDERLAY_LAYER_NAME.to_string(), underlay_layer_stat());
+                    if !text_items.is_empty() {
+                        layers.insert(
+                            "PDF文字".to_string(),
+                            LayerStat {
+                                layer_name: "PDF文字".into(),
+                                entity_count: text_items.len(),
+                                text_count: text_items.len(),
+                                visible: true,
+                                semantic: crate::LayerSemantic::NonQuantifiable,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    diag.geometry_count = 0;
+                    // 提取成功的这张图不再算「已忽略」
+                    diag.unsupported_count = diag.unsupported_count.saturating_sub(1);
+                    diag.ignored_layer_count = layers.len();
+                    let mut note = format!(
+                        "扫描 PDF 底图导入：共 {page_count} 页、无矢量路径，已提取最大图片\
+                         （{width_px}×{height_px} 像素，第 {} 页）作为底图，bounds 为页面\
+                         CropBox/MediaBox 尺寸（pt）。无 OCR 自动识别；请先两点校准\
+                         （点选已知实际长度的两点）确定比例，再用描长/描面积手动量测。\
+                         校准前 scale=1.0（1pt=1 米）仅为占位，勿直接算量。",
+                        cand.page_idx + 1
+                    );
+                    if page_count > 1 {
+                        note.push_str("其余页未导入，如需逐页量测请拆分 PDF 后分别导入。");
+                    }
+                    if !text_items.is_empty() {
+                        note.push_str(&format!(
+                            "另提取文字层 {} 条（图层「PDF文字」）。",
+                            text_items.len()
+                        ));
+                    }
+                    let raw_entity_count =
+                        diag.text_count + image_total.max(image_candidates.len());
+                    return Ok(CadDocument {
+                        display_name: display_name.to_string(),
+                        source_sha256: sha.to_string(),
+                        primitives: Vec::new(),
+                        layers,
+                        bounds,
+                        view_bounds: Some(bounds),
+                        raw_entity_count,
+                        diagnostics: diag,
+                        note,
+                        scale: 1.0,
+                        unit_source: UnitSource::Inferred,
+                        unit_label: "未校准".into(),
+                        insunits_code: None,
+                        block_instances: Vec::new(),
+                        text_items,
+                        underlay: Some(UnderlayImage {
+                            png_base64,
+                            width_px,
+                            height_px,
+                            bounds,
+                        }),
+                    });
+                }
+            }
             return Err(PdfImportError::ScannedPdf {
                 pages: page_count,
-                image_count: image_total,
+                image_count: image_total.max(image_candidates.len()),
             });
         }
         return Err(
@@ -1617,6 +1943,40 @@ pub(crate) fn load_pdf_document(
              请转DXF后导入（或让出图方提供 DXF/DWG 原图）。"
                 .into(),
         );
+    }
+
+    // 矢量 PDF 带大图片：提取作底图衬于矢量之下（不参与算量）。
+    // 图元坐标为 mm 且 y 向下（自页顶），与 underlay 的 y 向上约定相反，
+    // 故像素预翻转，使底图与图元在画布上对齐（同为既有 PDF 显示方向）。
+    // 页面旋转时对齐关系复杂，跳过提取（图片按已忽略提示）。
+    let mut underlay: Option<UnderlayImage> = None;
+    let mut underlay_note = String::new();
+    if let Some(cand) = image_candidates
+        .iter()
+        .filter(|c| c.area_px() >= 200_000 && c.rotate == 0)
+        .max_by_key(|c| c.area_px())
+    {
+        let bounds = (
+            0.0,
+            cand.y_offset_mm,
+            cand.display_size_pt.0 * PT_TO_MM,
+            cand.y_offset_mm + cand.display_size_pt.1 * PT_TO_MM,
+        );
+        if let Ok((png_base64, width_px, height_px)) = extract_candidate_png(&doc, cand, true, 0) {
+            underlay_note = format!(
+                "栅格底图已提取（第 {} 页，{width_px}×{height_px} 像素）衬于矢量之下，\
+                 图层「{UNDERLAY_LAYER_NAME}」可开关显隐，不参与算量。",
+                cand.page_idx + 1
+            );
+            underlay = Some(UnderlayImage {
+                png_base64,
+                width_px,
+                height_px,
+                bounds,
+            });
+            diag.unsupported_count = diag.unsupported_count.saturating_sub(1);
+            layers.insert(UNDERLAY_LAYER_NAME.to_string(), underlay_layer_stat());
+        }
     }
 
     if !text_items.is_empty() {
@@ -1632,6 +1992,11 @@ pub(crate) fn load_pdf_document(
     }
     diag.geometry_count = primitives.len();
     for stat in layers.values_mut() {
+        if stat.layer_name == UNDERLAY_LAYER_NAME {
+            stat.semantic = crate::LayerSemantic::NonQuantifiable;
+            diag.ignored_layer_count += 1;
+            continue;
+        }
         let blk_sum: usize = stat.block_counts.values().sum();
         stat.semantic = classify_layer_semantic(
             &stat.layer_name,
@@ -1679,6 +2044,7 @@ pub(crate) fn load_pdf_document(
             diag.unsupported_count
         ));
     }
+    note.push_str(&underlay_note);
 
     Ok(CadDocument {
         display_name: display_name.to_string(),
@@ -1697,6 +2063,7 @@ pub(crate) fn load_pdf_document(
         insunits_code: None,
         block_instances: Vec::new(),
         text_items,
+        underlay,
     })
 }
 
@@ -1914,7 +2281,7 @@ mod tests {
 
     #[test]
     fn pdf_scanned_image_only_and_empty_error() {
-        // 扫描件：只有图片 XObject，无矢量路径
+        // 扫描件但图片为 1bit 灰度（底图提取不支持）：兜底报错指引转 DXF
         let scanned = "q 612 0 0 792 0 0 cm /Im1 Do Q\n";
         let path = write_temp_pdf("gcsp_pdf_scanned_test.pdf", &build_pdf(&[(scanned, true)]));
         let err = load_cad_file(&path).expect_err("scanned pdf must error");
@@ -1934,7 +2301,7 @@ mod tests {
     #[test]
     fn pdf_scanned_typed_error_distinguishable() {
         use crate::load_cad_file_typed;
-        // 2 页扫描件：类型化入口返回 ScannedPdf{pages, image_count}
+        // 2 页扫描件且底图提取失败（1bit 图片）：类型化入口返回 ScannedPdf
         let scanned = "q 612 0 0 792 0 0 cm /Im1 Do Q\n";
         let path = write_temp_pdf(
             "gcsp_pdf_scanned_typed_test.pdf",
@@ -2008,6 +2375,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(doc.primitives.len(), 1);
         assert_eq!(doc.diagnostics.unsupported_count, 1);
+        assert!(doc.underlay.is_none(), "1x1 1bit 小图不作底图");
         assert!(doc.note.contains("图片"), "{}", doc.note);
     }
 
@@ -2157,6 +2525,238 @@ mod tests {
         assert_eq!(decode_pdf_string("Φ8@100".as_bytes()), "Φ8@100");
         // Latin1
         assert_eq!(decode_pdf_string(&[b'c', b'a', b'f', 0xE9]), "café");
+    }
+
+    /// zlib 存储块（不压缩）封装：测试里造 FlateDecode 流免引 flate 依赖
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78u8, 0x01];
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            data.chunks(65535).collect()
+        };
+        for (i, chunk) in chunks.iter().enumerate() {
+            out.push(if i + 1 == chunks.len() { 1 } else { 0 });
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    /// 单页 PDF（612x792pt）+ 一张自定义图片 XObject /Im1
+    fn build_pdf_with_image(content: &str, image_dict: &str, stream: &[u8]) -> Vec<u8> {
+        let mut objects: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        objects.insert(1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        objects.insert(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
+        objects.insert(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+              /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+        );
+        objects.insert(
+            4,
+            format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                content
+            )
+            .into_bytes(),
+        );
+        let mut img = format!(
+            "<< /Type /XObject /Subtype /Image {image_dict} /Length {} >>\nstream\n",
+            stream.len()
+        )
+        .into_bytes();
+        img.extend_from_slice(stream);
+        img.extend_from_slice(b"\nendstream");
+        objects.insert(5, img);
+        let mut out: Vec<u8> = b"%PDF-1.4\n".to_vec();
+        let mut offsets: BTreeMap<usize, usize> = BTreeMap::new();
+        for (id, body) in &objects {
+            offsets.insert(*id, out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_at = out.len();
+        out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for id in 1..6 {
+            out.extend_from_slice(format!("{:010} 00000 n \n", offsets[&id]).as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn pdf_scanned_flate_rgb_predictor_underlay() {
+        // 8x4 RGB：上两行红、下两行蓝；Predictor 12（PNG Up 过滤行验证还原）
+        let red_row: Vec<u8> = [230u8, 30, 30].repeat(8);
+        let blue_row: Vec<u8> = [30u8, 30, 230].repeat(8);
+        let mut raw = Vec::new();
+        raw.push(0); // filter None
+        raw.extend_from_slice(&red_row);
+        raw.push(2); // filter Up：与上一行差 0
+        raw.extend_from_slice(&[0u8; 24]);
+        raw.push(0);
+        raw.extend_from_slice(&blue_row);
+        raw.push(2);
+        raw.extend_from_slice(&[0u8; 24]);
+        let pdf = build_pdf_with_image(
+            "q 612 0 0 792 0 0 cm /Im1 Do Q\n",
+            "/Width 8 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
+             /Filter /FlateDecode \
+             /DecodeParms << /Predictor 12 /Columns 8 /Colors 3 /BitsPerComponent 8 >>",
+            &zlib_stored(&raw),
+        );
+        let path = write_temp_pdf("gcsp_pdf_scanned_flate_test.pdf", &pdf);
+        let doc = load_cad_file(&path).expect("scanned flate pdf as underlay");
+        let _ = std::fs::remove_file(&path);
+        assert!(doc.primitives.is_empty());
+        let underlay = doc.underlay.as_ref().expect("underlay extracted");
+        assert_eq!((underlay.width_px, underlay.height_px), (8, 4));
+        // bounds 为页面 pt 尺寸
+        assert_eq!(underlay.bounds, (0.0, 0.0, 612.0, 792.0));
+        assert_eq!(doc.bounds, underlay.bounds);
+        assert_eq!(
+            (doc.scale, doc.unit_label.as_str(), doc.unit_source),
+            (1.0, "未校准", UnitSource::Inferred)
+        );
+        assert_eq!(
+            doc.layers[UNDERLAY_LAYER_NAME].semantic,
+            crate::LayerSemantic::NonQuantifiable
+        );
+        assert!(
+            doc.note.contains("扫描") && doc.note.contains("两点校准"),
+            "{}",
+            doc.note
+        );
+        // 渲染方向：上红下蓝（图片顶行对应 bounds.3）
+        let out = std::env::temp_dir().join("gcsp_pdf_scanned_render_test.png");
+        crate::render_cad_preview_png_ex(
+            &doc,
+            &out,
+            306,
+            396,
+            &crate::CadRenderOptions {
+                zoom: 1.0,
+                manual_points: vec![(100.0, 100.0), (500.0, 100.0), (500.0, 700.0)],
+                manual_closed: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&out).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let top = pm.pixel(153, 60).unwrap();
+        let bottom = pm.pixel(153, 336).unwrap();
+        assert!(top.red() > 150 && top.blue() < 110, "top red: {top:?}");
+        assert!(
+            bottom.blue() > 150 && bottom.red() < 110,
+            "bottom blue: {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn pdf_scanned_dct_jpeg_and_gray_flate_underlay() {
+        // DCTDecode：JPEG 直通解码转 PNG 底图
+        let mut img = image::RgbImage::new(64, 48);
+        for (_x, y, px) in img.enumerate_pixels_mut() {
+            *px = if y < 24 {
+                image::Rgb([230, 30, 30])
+            } else {
+                image::Rgb([30, 30, 230])
+            };
+        }
+        let mut jpeg: Vec<u8> = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let pdf = build_pdf_with_image(
+            "q 612 0 0 792 0 0 cm /Im1 Do Q\n",
+            "/Width 64 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
+             /Filter /DCTDecode",
+            &jpeg,
+        );
+        let path = write_temp_pdf("gcsp_pdf_scanned_dct_test.pdf", &pdf);
+        let doc = crate::load_cad_file_typed(&path).expect("scanned dct pdf as underlay");
+        let _ = std::fs::remove_file(&path);
+        let underlay = doc.underlay.as_ref().expect("underlay extracted");
+        assert_eq!((underlay.width_px, underlay.height_px), (64, 48));
+        assert_eq!(underlay.bounds, (0.0, 0.0, 612.0, 792.0));
+        assert_eq!(&underlay.png_bytes().unwrap()[..4], b"\x89PNG");
+
+        // DeviceGray Flate 原始像素（无 Predictor）
+        let gray: Vec<u8> = vec![255, 255, 255, 255, 0, 0, 0, 0];
+        let pdf = build_pdf_with_image(
+            "q 612 0 0 792 0 0 cm /Im1 Do Q\n",
+            "/Width 4 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+             /Filter /FlateDecode",
+            &zlib_stored(&gray),
+        );
+        let path = write_temp_pdf("gcsp_pdf_scanned_gray_test.pdf", &pdf);
+        let doc = load_cad_file(&path).expect("scanned gray pdf as underlay");
+        let _ = std::fs::remove_file(&path);
+        let underlay = doc.underlay.as_ref().expect("underlay extracted");
+        assert_eq!((underlay.width_px, underlay.height_px), (4, 2));
+    }
+
+    #[test]
+    fn pdf_vector_large_image_becomes_underlay() {
+        // 矢量矩形 + 600x400 灰度大图（24 万像素）：底图衬于矢量之下
+        let gray = vec![200u8; 600 * 400];
+        let pdf = build_pdf_with_image(
+            "q 612 0 0 792 0 0 cm /Im1 Do Q 1 0 0 RG 0.5 w 72 72 144 72 re S\n",
+            "/Width 600 /Height 400 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+             /Filter /FlateDecode",
+            &zlib_stored(&gray),
+        );
+        let path = write_temp_pdf("gcsp_pdf_vector_underlay_test.pdf", &pdf);
+        let doc = load_cad_file(&path).expect("vector pdf with underlay");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(doc.primitives.len(), 1);
+        let underlay = doc.underlay.as_ref().expect("underlay extracted");
+        assert_eq!((underlay.width_px, underlay.height_px), (600, 400));
+        // bounds 为该页 mm 矩形（612pt=215.9mm、792pt=279.4mm）
+        assert!(
+            (underlay.bounds.2 - 215.9).abs() < 1e-9
+                && (underlay.bounds.3 - 279.4).abs() < 1e-9
+                && underlay.bounds.0 == 0.0
+                && underlay.bounds.1 == 0.0,
+            "{:?}",
+            underlay.bounds
+        );
+        assert_eq!(doc.diagnostics.unsupported_count, 0);
+        assert!(doc.layers.contains_key(UNDERLAY_LAYER_NAME));
+        assert!(doc.note.contains("栅格底图已提取"), "{}", doc.note);
+        // 含底图渲染不崩
+        let out = std::env::temp_dir().join("gcsp_pdf_vector_underlay_render.png");
+        crate::render_cad_preview_png_ex(
+            &doc,
+            &out,
+            480,
+            600,
+            &crate::CadRenderOptions {
+                zoom: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

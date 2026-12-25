@@ -11,6 +11,9 @@ pub mod geometry;
 mod pdf;
 mod proxy;
 pub mod rebar;
+mod underlay;
+
+pub use underlay::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, UnderlayImage};
 
 pub use geometry::{
     GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, confidence_band, detect_geometry_candidates,
@@ -791,6 +794,10 @@ pub struct CadDocument {
     /// 平法标注解析输入。旧工程文件无此字段时为空。
     #[serde(default)]
     pub text_items: Vec<CadTextItem>,
+    /// 图片底图（PNG/JPG 导入或扫描/矢量 PDF 提取的最大图片，PNG base64
+    /// 内嵌）：渲染时衬在图元之下供校准描量。旧工程文件无此字段时为 None。
+    #[serde(default)]
+    pub underlay: Option<UnderlayImage>,
 }
 
 fn default_unit_scale() -> f64 {
@@ -814,7 +821,11 @@ impl CadDocument {
     /// 这样老工程打开后编号徽章、点击拾取、定位缩放同样可用。
     pub fn backfill_geometry(&mut self) {
         if self.view_bounds.is_none() {
-            self.view_bounds = Some(robust_view_bounds(&self.primitives, self.bounds));
+            // 纯底图图纸（图片/扫描 PDF）无图元：显示范围即底图范围
+            self.view_bounds = Some(match (&self.underlay, self.primitives.is_empty()) {
+                (Some(u), true) => u.bounds,
+                _ => robust_view_bounds(&self.primitives, self.bounds),
+            });
         }
         // 按图层收集闭合图元几何（顺序与导入时一致）
         let mut geom_by_layer: BTreeMap<String, Vec<((f64, f64), (f64, f64, f64, f64))>> =
@@ -862,6 +873,11 @@ impl CadDocument {
     pub fn effective_view_bounds(&self) -> (f64, f64, f64, f64) {
         match self.view_bounds {
             Some(b) if (b.2 - b.0).abs() > 1e-9 && (b.3 - b.1).abs() > 1e-9 => b,
+            _ if self.primitives.is_empty() => self
+                .underlay
+                .as_ref()
+                .map(|u| u.bounds)
+                .unwrap_or(self.bounds),
             _ => robust_view_bounds(&self.primitives, self.bounds),
         }
     }
@@ -1652,9 +1668,10 @@ $doc.Close($false)
     ))
 }
 
-/// 与 `load_cad_file` 相同，但错误为可区分类型：扫描 PDF 返回
-/// `PdfImportError::ScannedPdf{pages, image_count}`，app 据此走图片图纸
-/// 手动校准入口（两点校准 `calibrate_two_point` + 手动量测）；
+/// 与 `load_cad_file` 相同，但错误为可区分类型：扫描 PDF 提取底图失败时
+/// 返回 `PdfImportError::ScannedPdf{pages, image_count}`（提取成功则直接
+/// 返回带 `underlay` 底图的 CadDocument）；PNG/JPG 图片图纸同样返回带
+/// 底图的文档。手动校准入口见两点校准 `calibrate_two_point` + 手动量测；
 /// 其余失败为 `PdfImportError::Other(中文消息)`，可直接展示。
 pub fn load_cad_file_typed(path: &Path) -> Result<CadDocument, PdfImportError> {
     let ext = path
@@ -1688,17 +1705,24 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let sha = compute_file_sha256(path);
 
     if ext == "pdf" {
-        // 矢量 PDF：解析内容流路径转几何；扫描件（仅图片）报错文本与
-        // PdfImportError::ScannedPdf 的 Display 一致（可区分类型见
-        // load_cad_file_typed）
+        // 矢量 PDF：解析内容流路径转几何；扫描件（仅图片）提取最大图片
+        // 作底图返回，提取失败才报错（文本与 PdfImportError::ScannedPdf
+        // 的 Display 一致，可区分类型见 load_cad_file_typed）
         return pdf::load_pdf_document(path, &display_name, &sha).map_err(|e| e.to_string());
+    }
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        // 图片图纸：内嵌为底图（像素坐标系），两点校准后描量测，无 OCR
+        return underlay::load_image_document(path, &display_name, &sha);
     }
     let (dxf_path, note) = if ext == "dwg" {
         convert_dwg_to_temp_dxf(path)?
     } else if ext == "dxf" {
         (path.to_path_buf(), "标准 DXF 图纸".into())
     } else {
-        return Err("仅支持导入 .dwg、.dxf 或 .pdf（矢量 PDF）格式图纸".into());
+        return Err(
+            "仅支持导入 .dwg、.dxf、.pdf（矢量/扫描 PDF）或 .png/.jpg/.jpeg（图片底图）格式图纸"
+                .into(),
+        );
     };
 
     let drawing = Drawing::load_file(&dxf_path)
@@ -2124,6 +2148,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         insunits_code,
         block_instances,
         text_items,
+        underlay: None,
     })
 }
 
@@ -2369,6 +2394,7 @@ pub fn build_demo_drawing() -> CadDocument {
                 y: 3600.0,
             },
         ],
+        underlay: None,
     }
 }
 
@@ -2706,6 +2732,12 @@ pub struct CadRenderOptions {
     pub rebar_markers: Vec<(f64, f64, bool)>,
     /// 平法列表中定位选中的标注下标（红色放大标记）
     pub rebar_selected: Option<usize>,
+    /// beta.12 手动描量叠加标记（描长/描面积）：世界坐标顶点序列，
+    /// 画顶点圆点 + 连线；空=不画。坐标系与图元一致（图片图纸为像素
+    /// 坐标、扫描 PDF 为 pt 坐标），由 app 按点击反算后传入。
+    pub manual_points: Vec<(f64, f64)>,
+    /// 描面积闭合：true 时末点回连首点且多边形半透明填充
+    pub manual_closed: bool,
 }
 
 /// 画布变换：返回 (scale, 世界中心)；渲染与点击反算共用，保证坐标一致
@@ -2784,6 +2816,8 @@ pub fn render_cad_preview_png(
         fast_preview: false,
         rebar_markers: Vec::new(),
         rebar_selected: None,
+        manual_points: Vec::new(),
+        manual_closed: false,
     };
     render_cad_preview_png_ex(doc, out_png, width, height, &opts)
 }
@@ -2832,6 +2866,16 @@ pub fn render_cad_preview_png_with_blocks(
             (cy_s - (wy - cy_w) * scale) as f32,
         )
     };
+
+    // 图片底图最先画（衬在图元之下）：图层「图片底图」隐藏时不画
+    draw_underlay(
+        &mut pixmap,
+        doc,
+        scale,
+        (cx_w, cy_w),
+        (cx_s, cy_s),
+        opts.fast_preview,
+    );
 
     // 图层 -> 类别缓存，避免每个图元重复分类
     let layer_cat: std::collections::HashMap<&str, ComponentCategory> = doc
@@ -3164,10 +3208,202 @@ pub fn render_cad_preview_png_with_blocks(
             (cr, cg, cb),
         );
     }
+    // beta.12 手动描量标记（最上层）：顶点圆点 + 连线 + 闭合半透明填充
+    draw_manual_points(&mut pixmap, opts, &to_s);
     pixmap
         .save_png(out_png)
         .map_err(|e| format!("保存图纸预览图失败: {e}"))?;
     Ok(())
+}
+
+thread_local! {
+    /// 底图 PNG 解码缓存（单张）：拖拽重绘时避免每帧重复 base64+PNG 解码
+    /// 大图。键为 png_base64 的 FNV-1a 哈希 + 尺寸，换图自动失效。
+    static UNDERLAY_PIXMAP_CACHE: std::cell::RefCell<Option<(u64, tiny_skia::Pixmap)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 画图片底图：bounds 世界 y 向上、图片行向下，故图片顶行映射到
+/// bounds.3 的屏幕位置（靠上），行向下对应屏幕 y 增大，变换为
+/// scale(sx, +sy) + translate(左上角屏幕坐标)（屏幕坐标系内无需负高，
+/// y 翻转已含在 bounds.3 -> 屏幕顶的映射里）。半透明压暗衬底，
+/// 保证其上图元/描量标记醒目。底图数据损坏时静默跳过（不阻断渲染）。
+fn draw_underlay(
+    pixmap: &mut tiny_skia::Pixmap,
+    doc: &CadDocument,
+    scale: f64,
+    center: (f64, f64),
+    canvas_center: (f64, f64),
+    fast_preview: bool,
+) {
+    let Some(underlay) = &doc.underlay else {
+        return;
+    };
+    if !doc
+        .layers
+        .get(UNDERLAY_LAYER_NAME)
+        .map(|l| l.visible)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let b = underlay.bounds;
+    if ![b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()) || b.2 <= b.0 || b.3 <= b.1 {
+        return;
+    }
+    // FNV-1a 哈希作缓存键（比 PNG 解码便宜两个数量级）
+    let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in underlay.png_base64.as_bytes() {
+        key ^= byte as u64;
+        key = key.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    key ^= (underlay.width_px as u64) << 32 | underlay.height_px as u64;
+    UNDERLAY_PIXMAP_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.as_ref().map(|(k, _)| *k) != Some(key) {
+            let decoded = underlay
+                .png_bytes()
+                .ok()
+                .and_then(|bytes| tiny_skia::Pixmap::decode_png(&bytes).ok());
+            *cache = decoded.map(|pm| (key, pm));
+        }
+        let Some((_, src)) = cache.as_ref() else {
+            return;
+        };
+        if src.width() == 0 || src.height() == 0 {
+            return;
+        }
+        let sx = ((b.2 - b.0) * scale / src.width() as f64) as f32;
+        let sy = ((b.3 - b.1) * scale / src.height() as f64) as f32;
+        // 左上角屏幕坐标：世界 (bounds.0, bounds.3)
+        let tx = (canvas_center.0 + (b.0 - center.0) * scale) as f32;
+        let ty = (canvas_center.1 - (b.3 - center.1) * scale) as f32;
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+            return;
+        }
+        // 完全在画布外则跳过
+        let (sw, sh) = (src.width() as f32 * sx, src.height() as f32 * sy);
+        if tx + sw < 0.0
+            || ty + sh < 0.0
+            || tx > pixmap.width() as f32
+            || ty > pixmap.height() as f32
+        {
+            return;
+        }
+        let paint = tiny_skia::PixmapPaint {
+            opacity: 0.82,
+            quality: if fast_preview {
+                tiny_skia::FilterQuality::Nearest
+            } else {
+                tiny_skia::FilterQuality::Bilinear
+            },
+            ..Default::default()
+        };
+        pixmap.draw_pixmap(
+            0,
+            0,
+            src.as_ref(),
+            &paint,
+            tiny_skia::Transform {
+                sx,
+                kx: 0.0,
+                ky: 0.0,
+                sy,
+                tx,
+                ty,
+            },
+            None,
+        );
+    });
+}
+
+/// 手动描量叠加标记：绿线连顶点、顶点圆点（首点琥珀色示闭合目标），
+/// manual_closed 且 ≥3 点时闭合回连 + 半透明绿填充（描面积）。
+fn draw_manual_points(
+    pixmap: &mut tiny_skia::Pixmap,
+    opts: &CadRenderOptions,
+    to_s: &dyn Fn(f64, f64) -> (f32, f32),
+) {
+    let pts: Vec<(f32, f32)> = opts
+        .manual_points
+        .iter()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .map(|&(x, y)| to_s(x, y))
+        .collect();
+    if pts.is_empty() {
+        return;
+    }
+    if pts.len() >= 2 {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for &(x, y) in &pts[1..] {
+            pb.line_to(x, y);
+        }
+        if opts.manual_closed {
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            if opts.manual_closed && pts.len() >= 3 {
+                let mut fill = tiny_skia::Paint::default();
+                fill.set_color(tiny_skia::Color::from_rgba8(74, 222, 128, 56));
+                fill.anti_alias = true;
+                pixmap.fill_path(
+                    &path,
+                    &fill,
+                    tiny_skia::FillRule::Winding,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba8(74, 222, 128, 255));
+            paint.anti_alias = true;
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &tiny_skia::Stroke {
+                    width: 2.6,
+                    ..Default::default()
+                },
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.push_circle(x, y, 4.6);
+        if let Some(path) = pb.finish() {
+            let mut fill = tiny_skia::Paint::default();
+            // 首点琥珀色：描面积时点回此处闭合
+            fill.set_color(if i == 0 {
+                tiny_skia::Color::from_rgba8(251, 191, 36, 255)
+            } else {
+                tiny_skia::Color::from_rgba8(74, 222, 128, 255)
+            });
+            fill.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &fill,
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::identity(),
+                None,
+            );
+            let mut ring = tiny_skia::Paint::default();
+            ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+            ring.anti_alias = true;
+            pixmap.stroke_path(
+                &path,
+                &ring,
+                &tiny_skia::Stroke {
+                    width: 1.6,
+                    ..Default::default()
+                },
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 /// 正常图块小标记：青绿实心圆点 + 白描边，与编号徽章（大圆+数字）区分
@@ -6129,5 +6365,159 @@ mod tests {
         assert_eq!(anns.len(), 5, "{anns:?}");
         assert!(anns.iter().any(|a| a.member.as_deref() == Some("KL1")));
         assert!(anns.iter().any(|a| a.kind == RebarKind::Stirrup));
+    }
+
+    #[test]
+    fn image_import_png_jpg_underlay_and_manual_render() {
+        // 上红下蓝 80x60 测试图：PNG/JPG 均应内嵌为底图（像素坐标系）
+        let mut img = image::RgbImage::new(80, 60);
+        for (_x, y, px) in img.enumerate_pixels_mut() {
+            *px = if y < 30 {
+                image::Rgb([230, 30, 30])
+            } else {
+                image::Rgb([30, 30, 230])
+            };
+        }
+        let dyn_img = image::DynamicImage::ImageRgb8(img);
+        for (name, format) in [
+            ("gcsp_underlay_test.png", image::ImageFormat::Png),
+            ("gcsp_underlay_test.jpg", image::ImageFormat::Jpeg),
+        ] {
+            let path = std::env::temp_dir().join(name);
+            dyn_img.save_with_format(&path, format).unwrap();
+            let doc = load_cad_file(&path).expect("load image drawing");
+            let _ = std::fs::remove_file(&path);
+            assert!(doc.primitives.is_empty());
+            let underlay = doc.underlay.as_ref().expect("underlay present");
+            assert_eq!((underlay.width_px, underlay.height_px), (80, 60));
+            assert_eq!(underlay.bounds, (0.0, 0.0, 80.0, 60.0));
+            assert_eq!(doc.bounds, underlay.bounds);
+            assert_eq!(doc.effective_view_bounds(), underlay.bounds);
+            assert_eq!(
+                (doc.scale, doc.unit_label.as_str(), doc.unit_source),
+                (1.0, "未校准", UnitSource::Inferred)
+            );
+            assert_eq!(
+                doc.layers[UNDERLAY_LAYER_NAME].semantic,
+                LayerSemantic::NonQuantifiable
+            );
+            assert!(
+                doc.note.contains("两点校准") && doc.note.contains("OCR"),
+                "{}",
+                doc.note
+            );
+            // 内嵌统一为 PNG
+            assert_eq!(&underlay.png_bytes().unwrap()[..4], b"\x89PNG");
+
+            // 渲染：底图方向正确（上红下蓝）+ 描面积闭合标记可见
+            let out = std::env::temp_dir().join("gcsp_underlay_render_test.png");
+            let opts = CadRenderOptions {
+                zoom: 1.0,
+                manual_points: vec![(10.0, 10.0), (70.0, 10.0), (70.0, 50.0), (10.0, 50.0)],
+                manual_closed: true,
+                ..Default::default()
+            };
+            render_cad_preview_png_ex(&doc, &out, 400, 300, &opts).unwrap();
+            let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&out).unwrap()).unwrap();
+            let top = pm.pixel(200, 60).unwrap();
+            let bottom = pm.pixel(200, 240).unwrap();
+            assert!(
+                top.red() > 150 && top.blue() < 110,
+                "top should be red: {top:?}"
+            );
+            assert!(
+                bottom.blue() > 150 && bottom.red() < 110,
+                "bottom should be blue: {bottom:?}"
+            );
+            let has_manual_green = (0..pm.height()).any(|y| {
+                (0..pm.width()).any(|x| {
+                    pm.pixel(x, y)
+                        .map(|px| px.green() > 190 && px.red() < 140)
+                        .unwrap_or(false)
+                })
+            });
+            assert!(has_manual_green, "manual points overlay not drawn");
+            // 无描点渲染应与有描点不同（像素变化）
+            let out2 = std::env::temp_dir().join("gcsp_underlay_render_plain_test.png");
+            render_cad_preview_png_ex(
+                &doc,
+                &out2,
+                400,
+                300,
+                &CadRenderOptions {
+                    zoom: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_ne!(std::fs::read(&out).unwrap(), std::fs::read(&out2).unwrap());
+            // 隐藏底图图层后不再绘制底图
+            let mut hidden = doc.clone();
+            hidden.layers.get_mut(UNDERLAY_LAYER_NAME).unwrap().visible = false;
+            render_cad_preview_png_ex(
+                &hidden,
+                &out2,
+                400,
+                300,
+                &CadRenderOptions {
+                    zoom: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let pm2 = tiny_skia::Pixmap::decode_png(&std::fs::read(&out2).unwrap()).unwrap();
+            assert!(pm2.pixel(200, 60).unwrap().red() < 80);
+            let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(&out2);
+        }
+    }
+
+    #[test]
+    fn image_import_rejects_oversize_and_bad_file() {
+        // 超 30MB（稀疏文件，只查元数据即报错）
+        let path = std::env::temp_dir().join("gcsp_underlay_huge_test.png");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_IMAGE_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = load_cad_file(&path).expect_err("oversize must error");
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("过大"), "{err}");
+        // 损坏图片
+        let path = std::env::temp_dir().join("gcsp_underlay_bad_test.png");
+        std::fs::write(&path, b"not a png").unwrap();
+        let err = load_cad_file(&path).expect_err("bad png must error");
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("图片"), "{err}");
+        // 不支持扩展名
+        let path = std::env::temp_dir().join("gcsp_underlay_test.gif");
+        std::fs::write(&path, b"GIF89a").unwrap();
+        let err = load_cad_file(&path).expect_err("gif must error");
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("仅支持"), "{err}");
+    }
+
+    #[test]
+    fn underlay_old_json_compat_and_roundtrip() {
+        // 旧工程 JSON 无 underlay 字段 -> None，其余照常恢复
+        let doc = build_demo_drawing();
+        let mut v: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("underlay");
+        let restored = CadDocument::from_json(&v.to_string()).unwrap();
+        assert!(restored.underlay.is_none());
+        assert_eq!(restored.primitives.len(), doc.primitives.len());
+        // 带底图往返不丢失
+        let mut doc = build_demo_drawing();
+        let (b64, w, h) = crate::underlay::dynamic_to_png_base64(&image::DynamicImage::ImageRgb8(
+            image::RgbImage::from_pixel(4, 3, image::Rgb([10, 20, 30])),
+        ))
+        .unwrap();
+        doc.underlay = Some(UnderlayImage {
+            png_base64: b64,
+            width_px: w,
+            height_px: h,
+            bounds: (0.0, 0.0, 9000.0, 4200.0),
+        });
+        let restored = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(restored.underlay, doc.underlay);
     }
 }

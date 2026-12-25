@@ -5,7 +5,9 @@ use std::collections::HashMap;
 /// 内置向导模板元数据版本（scope/assumptions 变更时递增）。
 pub const BUILTIN_TEMPLATE_VERSION: &str = "1.0";
 
-fn default_template_version() -> String { BUILTIN_TEMPLATE_VERSION.into() }
+fn default_template_version() -> String {
+    BUILTIN_TEMPLATE_VERSION.into()
+}
 
 /// 模板元数据：适用范围 / 前提假设 / 版本，供 UI 展示与审计。
 #[derive(Debug, Clone, PartialEq)]
@@ -63,7 +65,11 @@ impl TemplateParam {
     /// 实际显示标签：label 非空用 label，否则用参数名。
     pub fn effective_label(&self) -> &str {
         let l = self.label.trim();
-        if l.is_empty() { self.effective_name() } else { l }
+        if l.is_empty() {
+            self.effective_name()
+        } else {
+            l
+        }
     }
 }
 
@@ -159,7 +165,11 @@ pub fn render_custom_template(tpl: &CustomTemplate, values: &HashMap<String, Str
             }
         }
         let d = p.default_value.trim();
-        if d.is_empty() { "0".to_string() } else { d.to_string() }
+        if d.is_empty() {
+            "0".to_string()
+        } else {
+            d.to_string()
+        }
     };
     crate::formula::replace_placeholders(&tpl.formula_template, |name| {
         if let Ok(n) = name.parse::<usize>() {
@@ -194,7 +204,11 @@ impl CustomTemplate {
             desc: self.note.clone(),
             scope: self.scope.clone(),
             assumptions: self.assumptions.clone(),
-            version: if self.version.trim().is_empty() { default_template_version() } else { self.version.clone() },
+            version: if self.version.trim().is_empty() {
+                default_template_version()
+            } else {
+                self.version.clone()
+            },
             specialty: self.specialty,
         }
     }
@@ -224,8 +238,15 @@ impl CustomTemplate {
         self.params = parsed
             .into_iter()
             .map(|fresh| {
-                match self.params.iter().find(|p| p.effective_name() == fresh.name) {
-                    Some(old) => TemplateParam { name: fresh.name, ..old.clone() },
+                match self
+                    .params
+                    .iter()
+                    .find(|p| p.effective_name() == fresh.name)
+                {
+                    Some(old) => TemplateParam {
+                        name: fresh.name,
+                        ..old.clone()
+                    },
                     None => fresh,
                 }
             })
@@ -286,7 +307,11 @@ impl CustomTemplate {
             level,
             self.specialty,
             "",
-            if self.name.trim().is_empty() { "自定义项目" } else { self.name.trim() },
+            if self.name.trim().is_empty() {
+                "自定义项目"
+            } else {
+                self.name.trim()
+            },
             formula,
             "1",
             self.unit.clone(),
@@ -313,8 +338,17 @@ pub const DIVISION_OPTIONS: [(&str, Specialty); 9] = [
     ("钢筋工程", Specialty::Rebar),
 ];
 
-pub fn build_custom_project(name: String, selected: [bool; 9], expr_d: u8, total_d: u8) -> ProjectDoc {
-    let clean_name = if name.trim().is_empty() { "未命名工程".into() } else { name.trim().to_string() };
+pub fn build_custom_project(
+    name: String,
+    selected: [bool; 9],
+    expr_d: u8,
+    total_d: u8,
+) -> ProjectDoc {
+    let clean_name = if name.trim().is_empty() {
+        "未命名工程".into()
+    } else {
+        name.trim().to_string()
+    };
     let mut rows = Vec::new();
     let any_civil = selected[0] || selected[1] || selected[2];
     let any_mep = selected[3] || selected[4] || selected[5];
@@ -324,79 +358,253 @@ pub fn build_custom_project(name: String, selected: [bool; 9], expr_d: u8, total
         rows.push(CalcRow::group(0, Specialty::Civil, "土建工程"));
         if selected[0] {
             rows.push(CalcRow::group(1, Specialty::Civil, "土方与基础"));
-            rows.push(CalcRow::item(2, Specialty::Civil, "", "基坑挖土方", "0", "1", "m³", "土方"));
-            rows.push(CalcRow::item(2, Specialty::Civil, "", "独立基础混凝土", "0", "1", "m³", "C30"));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Civil,
+                "",
+                "基坑挖土方",
+                "0",
+                "1",
+                "m³",
+                "土方",
+            ));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Civil,
+                "",
+                "独立基础混凝土",
+                "0",
+                "1",
+                "m³",
+                "C30",
+            ));
         }
         if selected[1] {
             rows.push(CalcRow::group(1, Specialty::Civil, "主体结构"));
-            rows.push(CalcRow::item(2, Specialty::Civil, "", "框架柱/梁/板混凝土", "0", "1", "m³", "C30"));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Civil,
+                "",
+                "框架柱/梁/板混凝土",
+                "0",
+                "1",
+                "m³",
+                "C30",
+            ));
         }
         if selected[2] {
             rows.push(CalcRow::group(1, Specialty::Civil, "砌体与屋面"));
-            rows.push(CalcRow::item(2, Specialty::Civil, "", "外墙/内墙砌筑", "0", "1", "m³", "扣门窗"));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Civil,
+                "",
+                "外墙/内墙砌筑",
+                "0",
+                "1",
+                "m³",
+                "扣门窗",
+            ));
         }
     }
     if any_mep {
         rows.push(CalcRow::group(0, Specialty::Mep, "水电安装工程"));
         if selected[3] {
             rows.push(CalcRow::group(1, Specialty::Mep, "给排水与保温"));
-            rows.push(CalcRow::item(2, Specialty::Mep, "", "给水管道安装", "0", "1", "m", "PPR"));
-            rows.push(CalcRow::item(2, Specialty::Mep, "", "管道绝热保温", "0", "1", "m³", "1.033系数"));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Mep,
+                "",
+                "给水管道安装",
+                "0",
+                "1",
+                "m",
+                "PPR",
+            ));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Mep,
+                "",
+                "管道绝热保温",
+                "0",
+                "1",
+                "m³",
+                "1.033系数",
+            ));
         }
         if selected[4] {
             rows.push(CalcRow::group(1, Specialty::Mep, "强弱电配管"));
-            rows.push(CalcRow::item(2, Specialty::Mep, "", "电气配管配线", "0", "1", "m", "平面+立管"));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Mep,
+                "",
+                "电气配管配线",
+                "0",
+                "1",
+                "m",
+                "平面+立管",
+            ));
         }
         if selected[5] {
             rows.push(CalcRow::group(1, Specialty::Mep, "暖通风管"));
-            rows.push(CalcRow::item(2, Specialty::Mep, "", "矩形风管展开面积", "0", "1", "m²", "镀锌钢板"));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Mep,
+                "",
+                "矩形风管展开面积",
+                "0",
+                "1",
+                "m²",
+                "镀锌钢板",
+            ));
         }
     }
     if any_deco {
         rows.push(CalcRow::group(0, Specialty::Decoration, "装饰装修工程"));
         if selected[6] {
             rows.push(CalcRow::group(1, Specialty::Decoration, "地面与踢脚"));
-            rows.push(CalcRow::item(2, Specialty::Decoration, "S地", "地面铺贴面积", "0", "1", "m²", ""));
-            rows.push(CalcRow::item(2, Specialty::Decoration, "", "踢脚线长度", "0", "1", "m", ""));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Decoration,
+                "S地",
+                "地面铺贴面积",
+                "0",
+                "1",
+                "m²",
+                "",
+            ));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Decoration,
+                "",
+                "踢脚线长度",
+                "0",
+                "1",
+                "m",
+                "",
+            ));
         }
         if selected[7] {
             rows.push(CalcRow::group(1, Specialty::Decoration, "墙面与天棚"));
-            rows.push(CalcRow::item(2, Specialty::Decoration, "", "墙面抹灰/乳胶漆", "0", "1", "m²", "扣门窗"));
-            rows.push(CalcRow::item(2, Specialty::Decoration, "", "天棚吊顶面积", "0", "1", "m²", ""));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Decoration,
+                "",
+                "墙面抹灰/乳胶漆",
+                "0",
+                "1",
+                "m²",
+                "扣门窗",
+            ));
+            rows.push(CalcRow::item(
+                2,
+                Specialty::Decoration,
+                "",
+                "天棚吊顶面积",
+                "0",
+                "1",
+                "m²",
+                "",
+            ));
         }
     }
     if selected[8] {
         rows.push(CalcRow::group(0, Specialty::Rebar, "钢筋工程"));
-        rows.push(CalcRow::item(1, Specialty::Rebar, "", "梁/柱纵筋", "0", "1", "kg", "HRB400"));
-        rows.push(CalcRow::item(1, Specialty::Rebar, "", "矩形箍筋", "0", "1", "kg", "135度弯钩"));
+        rows.push(CalcRow::item(
+            1,
+            Specialty::Rebar,
+            "",
+            "梁/柱纵筋",
+            "0",
+            "1",
+            "kg",
+            "HRB400",
+        ));
+        rows.push(CalcRow::item(
+            1,
+            Specialty::Rebar,
+            "",
+            "矩形箍筋",
+            "0",
+            "1",
+            "kg",
+            "135度弯钩",
+        ));
     }
     if rows.is_empty() {
         rows.push(CalcRow::group(0, Specialty::Civil, "分部工程一"));
-        rows.push(CalcRow::item(1, Specialty::Civil, "", "新算量项目", "1.0*1.0", "1", "m³", ""));
+        rows.push(CalcRow::item(
+            1,
+            Specialty::Civil,
+            "",
+            "新算量项目",
+            "1.0*1.0",
+            "1",
+            "m³",
+            "",
+        ));
     }
-    ProjectDoc { schema_version: 2, project_name: clean_name, expr_decimals: expr_d, total_decimals: total_d, rows, drawings: Vec::new(), measurements: Vec::new(), mappings: Vec::new(), custom_templates: Vec::new(), parameters: crate::default_parameters(), diff_records: Vec::new() }
+    ProjectDoc {
+        schema_version: 2,
+        project_name: clean_name,
+        expr_decimals: expr_d,
+        total_decimals: total_d,
+        rows,
+        drawings: Vec::new(),
+        measurements: Vec::new(),
+        mappings: Vec::new(),
+        custom_templates: Vec::new(),
+        parameters: crate::default_parameters(),
+        diff_records: Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardKind {
-    PitEarthwork, PadFoundation, BrickWall, ConcreteSlab,
-    PipeInsulation, RectDuctArea, ElecWire,
-    RoomDecoration3, CeilingArea, StairFinish,
-    RebarWeight, StirrupWeight,
+    PitEarthwork,
+    PadFoundation,
+    BrickWall,
+    ConcreteSlab,
+    PipeInsulation,
+    RectDuctArea,
+    ElecWire,
+    RoomDecoration3,
+    CeilingArea,
+    StairFinish,
+    RebarWeight,
+    StirrupWeight,
     // beta.6 钢筋参数化模板：箍筋下料长度 / 弯钩增加 / 搭接 / 锚固
-    StirrupLength, HookExtraLength, LapLength, AnchorLength,
+    StirrupLength,
+    HookExtraLength,
+    LapLength,
+    AnchorLength,
 }
 
 impl WizardKind {
     pub fn for_specialty(spec: Specialty) -> Vec<WizardKind> {
         match spec {
-            Specialty::Civil => vec![WizardKind::PitEarthwork, WizardKind::PadFoundation, WizardKind::BrickWall, WizardKind::ConcreteSlab],
-            Specialty::Mep => vec![WizardKind::PipeInsulation, WizardKind::RectDuctArea, WizardKind::ElecWire],
-            Specialty::Decoration => vec![WizardKind::RoomDecoration3, WizardKind::CeilingArea, WizardKind::StairFinish],
+            Specialty::Civil => vec![
+                WizardKind::PitEarthwork,
+                WizardKind::PadFoundation,
+                WizardKind::BrickWall,
+                WizardKind::ConcreteSlab,
+            ],
+            Specialty::Mep => vec![
+                WizardKind::PipeInsulation,
+                WizardKind::RectDuctArea,
+                WizardKind::ElecWire,
+            ],
+            Specialty::Decoration => vec![
+                WizardKind::RoomDecoration3,
+                WizardKind::CeilingArea,
+                WizardKind::StairFinish,
+            ],
             Specialty::Rebar => vec![
-                WizardKind::RebarWeight, WizardKind::StirrupWeight,
-                WizardKind::StirrupLength, WizardKind::HookExtraLength,
-                WizardKind::LapLength, WizardKind::AnchorLength,
+                WizardKind::RebarWeight,
+                WizardKind::StirrupWeight,
+                WizardKind::StirrupLength,
+                WizardKind::HookExtraLength,
+                WizardKind::LapLength,
+                WizardKind::AnchorLength,
             ],
         }
     }
@@ -445,24 +653,43 @@ impl WizardKind {
 
     pub fn all() -> [WizardKind; 16] {
         [
-            WizardKind::PitEarthwork, WizardKind::PadFoundation, WizardKind::BrickWall,
-            WizardKind::ConcreteSlab, WizardKind::PipeInsulation, WizardKind::RectDuctArea,
-            WizardKind::ElecWire, WizardKind::RoomDecoration3, WizardKind::CeilingArea,
-            WizardKind::StairFinish, WizardKind::RebarWeight, WizardKind::StirrupWeight,
-            WizardKind::StirrupLength, WizardKind::HookExtraLength,
-            WizardKind::LapLength, WizardKind::AnchorLength,
+            WizardKind::PitEarthwork,
+            WizardKind::PadFoundation,
+            WizardKind::BrickWall,
+            WizardKind::ConcreteSlab,
+            WizardKind::PipeInsulation,
+            WizardKind::RectDuctArea,
+            WizardKind::ElecWire,
+            WizardKind::RoomDecoration3,
+            WizardKind::CeilingArea,
+            WizardKind::StairFinish,
+            WizardKind::RebarWeight,
+            WizardKind::StirrupWeight,
+            WizardKind::StirrupLength,
+            WizardKind::HookExtraLength,
+            WizardKind::LapLength,
+            WizardKind::AnchorLength,
         ]
     }
 
     pub fn specialty(&self) -> Specialty {
         match self {
-            WizardKind::PitEarthwork | WizardKind::PadFoundation | WizardKind::BrickWall
+            WizardKind::PitEarthwork
+            | WizardKind::PadFoundation
+            | WizardKind::BrickWall
             | WizardKind::ConcreteSlab => Specialty::Civil,
-            WizardKind::PipeInsulation | WizardKind::RectDuctArea | WizardKind::ElecWire => Specialty::Mep,
-            WizardKind::RoomDecoration3 | WizardKind::CeilingArea | WizardKind::StairFinish => Specialty::Decoration,
-            WizardKind::RebarWeight | WizardKind::StirrupWeight
-            | WizardKind::StirrupLength | WizardKind::HookExtraLength
-            | WizardKind::LapLength | WizardKind::AnchorLength => Specialty::Rebar,
+            WizardKind::PipeInsulation | WizardKind::RectDuctArea | WizardKind::ElecWire => {
+                Specialty::Mep
+            }
+            WizardKind::RoomDecoration3 | WizardKind::CeilingArea | WizardKind::StairFinish => {
+                Specialty::Decoration
+            }
+            WizardKind::RebarWeight
+            | WizardKind::StirrupWeight
+            | WizardKind::StirrupLength
+            | WizardKind::HookExtraLength
+            | WizardKind::LapLength
+            | WizardKind::AnchorLength => Specialty::Rebar,
         }
     }
 
@@ -491,14 +718,18 @@ impl WizardKind {
     /// 前提假设（不含项/系数来源），审计时须知
     pub fn assumptions(&self) -> &'static [&'static str] {
         match self {
-            WizardKind::PitEarthwork => &["四面放坡系数相同", "工作面四边相同", "不含地下水处理与支护"],
+            WizardKind::PitEarthwork => {
+                &["四面放坡系数相同", "工作面四边相同", "不含地下水处理与支护"]
+            }
             WizardKind::PadFoundation => &["顶面为正方形（顶面宽=长）", "不含垫层与钢筋"],
             WizardKind::BrickWall => &["门窗按洞口面积全扣", "不含过梁、构造柱体积增减"],
             WizardKind::ConcreteSlab => &["按净长×净宽×厚，不扣柱头/洞口（除非改公式）"],
             WizardKind::PipeInsulation => &["绝热系数 1.033 按规范取定", "不含阀门法兰保温增量"],
             WizardKind::RectDuctArea => &["按外周长×长度，不含弯头三通增量（除非改附加系数）"],
             WizardKind::ElecWire => &["立管按处数×单处高估算", "预留长度为箱体半周长等经验值"],
-            WizardKind::RoomDecoration3 => &["踢脚按周长减 0.9m 门洞、150mm 高估算", "墙面扣门窗洞口面积"],
+            WizardKind::RoomDecoration3 => {
+                &["踢脚按周长减 0.9m 门洞、150mm 高估算", "墙面扣门窗洞口面积"]
+            }
             WizardKind::CeilingArea => &["灯槽按展开长×展开宽计", "扣洞/柱面积需人工填"],
             WizardKind::StairFinish => &["每级踏面+踢面展开相同", "不含休息平台"],
             WizardKind::RebarWeight => &["理论重量 0.00617×d² kg/m", "锚固弯钩长度人工填"],
@@ -528,7 +759,9 @@ impl WizardKind {
         }
     }
 
-    pub fn version(&self) -> &'static str { BUILTIN_TEMPLATE_VERSION }
+    pub fn version(&self) -> &'static str {
+        BUILTIN_TEMPLATE_VERSION
+    }
 
     pub fn metadata(&self) -> TemplateMeta {
         TemplateMeta {
@@ -543,138 +776,438 @@ impl WizardKind {
 
     pub fn fields(&self) -> [(&'static str, &'static str); 5] {
         match self {
-            WizardKind::PitEarthwork => [("垫层长 a(m)", "10.0"), ("垫层宽 b(m)", "8.0"), ("工作面 c(m)", "0.3"), ("挖深 H(m)", "2.0"), ("放坡系数 K", "0.5")],
-            WizardKind::PadFoundation => [("底板长 A(m)", "2.4"), ("底板宽 B(m)", "2.4"), ("底阶高 h1(m)", "0.3"), ("顶面宽 a(m)", "0.8"), ("棱台高 h2(m)", "0.25")],
-            WizardKind::BrickWall => [("墙中心总长 L(m)", "42.0"), ("墙高 H(m)", "3.0"), ("墙厚 d(m)", "0.24"), ("扣门面积(m²)", "3.15"), ("扣窗面积(m²)", "10.8")],
-            WizardKind::ConcreteSlab => [("板净长 L(m)", "6.0"), ("板净宽 W(m)", "4.5"), ("板厚 h(m)", "0.12"), ("块数", "1"), ("损耗系数", "1.0")],
-            WizardKind::PipeInsulation => [("管外径 D(m)", "0.108"), ("保温厚 δ(m)", "0.030"), ("水平管长(m)", "45.5"), ("立管根数", "2"), ("单根立管高(m)", "3.6")],
-            WizardKind::RectDuctArea => [("风管宽 a(m)", "0.8"), ("风管高 b(m)", "0.4"), ("总长度 L(m)", "28.5"), ("数量", "1"), ("附加系数", "1.0")],
-            WizardKind::ElecWire => [("平面管长(m)", "36.4"), ("立管数量(处)", "5"), ("单处立管高(m)", "1.9"), ("箱体预留(m)", "1.0"), ("导线根数", "3")],
-            WizardKind::RoomDecoration3 => [("房间净长 L(m)", "5.4"), ("房间净宽 W(m)", "4.2"), ("房间净高 H(m)", "2.8"), ("扣门面积(m²)", "1.89"), ("扣窗面积(m²)", "4.32")],
-            WizardKind::CeilingArea => [("房间长 L(m)", "5.4"), ("房间宽 W(m)", "4.2"), ("扣洞/柱面积(m²)", "0"), ("跌级/灯槽长(m)", "12.0"), ("灯槽展开宽(m)", "0.25")],
-            WizardKind::StairFinish => [("梯段宽 B(m)", "1.2"), ("踏步宽 b(m)", "0.28"), ("踏步高 h(m)", "0.16"), ("踏步级数", "10"), ("损耗系数", "1.03")],
-            WizardKind::RebarWeight => [("构件名称", "KL1纵筋"), ("单根净长 L(m)", "6.0"), ("锚固弯钩(m)", "1.4"), ("直径 d(mm)", "20"), ("根数 n", "4")],
-            WizardKind::StirrupWeight => [("截面宽 b(mm)", "300"), ("截面高 h(mm)", "600"), ("保护层 c(mm)", "25"), ("直径 d(mm)", "8"), ("箍筋根数", "28")],
-            WizardKind::StirrupLength => [("截面宽 b(mm)", "300"), ("截面高 h(mm)", "600"), ("保护层 c(mm)", "25"), ("箍筋直径 d(mm)", "8"), ("箍筋根数", "28")],
-            WizardKind::HookExtraLength => [("钢筋直径 d(mm)", "20"), ("弯钩增加系数 k(×d)", "11.9"), ("每根弯钩个数", "2"), ("钢筋根数", "4"), ("损耗系数", "1.0")],
-            WizardKind::LapLength => [("钢筋直径 d(mm)", "20"), ("锚固倍数 la/d(查16G101)", "35"), ("搭接修正系数 ζl", "1.4"), ("搭接接头个数", "4"), ("损耗系数", "1.0")],
-            WizardKind::AnchorLength => [("钢筋直径 d(mm)", "20"), ("基本锚固倍数 lab/d(查16G101)", "35"), ("锚固修正系数 ζa", "1.0"), ("锚固端数", "8"), ("损耗系数", "1.0")],
+            WizardKind::PitEarthwork => [
+                ("垫层长 a(m)", "10.0"),
+                ("垫层宽 b(m)", "8.0"),
+                ("工作面 c(m)", "0.3"),
+                ("挖深 H(m)", "2.0"),
+                ("放坡系数 K", "0.5"),
+            ],
+            WizardKind::PadFoundation => [
+                ("底板长 A(m)", "2.4"),
+                ("底板宽 B(m)", "2.4"),
+                ("底阶高 h1(m)", "0.3"),
+                ("顶面宽 a(m)", "0.8"),
+                ("棱台高 h2(m)", "0.25"),
+            ],
+            WizardKind::BrickWall => [
+                ("墙中心总长 L(m)", "42.0"),
+                ("墙高 H(m)", "3.0"),
+                ("墙厚 d(m)", "0.24"),
+                ("扣门面积(m²)", "3.15"),
+                ("扣窗面积(m²)", "10.8"),
+            ],
+            WizardKind::ConcreteSlab => [
+                ("板净长 L(m)", "6.0"),
+                ("板净宽 W(m)", "4.5"),
+                ("板厚 h(m)", "0.12"),
+                ("块数", "1"),
+                ("损耗系数", "1.0"),
+            ],
+            WizardKind::PipeInsulation => [
+                ("管外径 D(m)", "0.108"),
+                ("保温厚 δ(m)", "0.030"),
+                ("水平管长(m)", "45.5"),
+                ("立管根数", "2"),
+                ("单根立管高(m)", "3.6"),
+            ],
+            WizardKind::RectDuctArea => [
+                ("风管宽 a(m)", "0.8"),
+                ("风管高 b(m)", "0.4"),
+                ("总长度 L(m)", "28.5"),
+                ("数量", "1"),
+                ("附加系数", "1.0"),
+            ],
+            WizardKind::ElecWire => [
+                ("平面管长(m)", "36.4"),
+                ("立管数量(处)", "5"),
+                ("单处立管高(m)", "1.9"),
+                ("箱体预留(m)", "1.0"),
+                ("导线根数", "3"),
+            ],
+            WizardKind::RoomDecoration3 => [
+                ("房间净长 L(m)", "5.4"),
+                ("房间净宽 W(m)", "4.2"),
+                ("房间净高 H(m)", "2.8"),
+                ("扣门面积(m²)", "1.89"),
+                ("扣窗面积(m²)", "4.32"),
+            ],
+            WizardKind::CeilingArea => [
+                ("房间长 L(m)", "5.4"),
+                ("房间宽 W(m)", "4.2"),
+                ("扣洞/柱面积(m²)", "0"),
+                ("跌级/灯槽长(m)", "12.0"),
+                ("灯槽展开宽(m)", "0.25"),
+            ],
+            WizardKind::StairFinish => [
+                ("梯段宽 B(m)", "1.2"),
+                ("踏步宽 b(m)", "0.28"),
+                ("踏步高 h(m)", "0.16"),
+                ("踏步级数", "10"),
+                ("损耗系数", "1.03"),
+            ],
+            WizardKind::RebarWeight => [
+                ("构件名称", "KL1纵筋"),
+                ("单根净长 L(m)", "6.0"),
+                ("锚固弯钩(m)", "1.4"),
+                ("直径 d(mm)", "20"),
+                ("根数 n", "4"),
+            ],
+            WizardKind::StirrupWeight => [
+                ("截面宽 b(mm)", "300"),
+                ("截面高 h(mm)", "600"),
+                ("保护层 c(mm)", "25"),
+                ("直径 d(mm)", "8"),
+                ("箍筋根数", "28"),
+            ],
+            WizardKind::StirrupLength => [
+                ("截面宽 b(mm)", "300"),
+                ("截面高 h(mm)", "600"),
+                ("保护层 c(mm)", "25"),
+                ("箍筋直径 d(mm)", "8"),
+                ("箍筋根数", "28"),
+            ],
+            WizardKind::HookExtraLength => [
+                ("钢筋直径 d(mm)", "20"),
+                ("弯钩增加系数 k(×d)", "11.9"),
+                ("每根弯钩个数", "2"),
+                ("钢筋根数", "4"),
+                ("损耗系数", "1.0"),
+            ],
+            WizardKind::LapLength => [
+                ("钢筋直径 d(mm)", "20"),
+                ("锚固倍数 la/d(查16G101)", "35"),
+                ("搭接修正系数 ζl", "1.4"),
+                ("搭接接头个数", "4"),
+                ("损耗系数", "1.0"),
+            ],
+            WizardKind::AnchorLength => [
+                ("钢筋直径 d(mm)", "20"),
+                ("基本锚固倍数 lab/d(查16G101)", "35"),
+                ("锚固修正系数 ζa", "1.0"),
+                ("锚固端数", "8"),
+                ("损耗系数", "1.0"),
+            ],
         }
     }
 
     pub fn build_rows(&self, level: u8, v: &[String; 5]) -> Vec<CalcRow> {
-        let g = |i: usize| -> String { let s = v[i].trim(); if s.is_empty() { "0".into() } else { s.to_string() } };
+        let g = |i: usize| -> String {
+            let s = v[i].trim();
+            if s.is_empty() {
+                "0".into()
+            } else {
+                s.to_string()
+            }
+        };
         let mut rows = match self {
             WizardKind::PitEarthwork => {
                 let (a, b, c, h, k) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Civil, "", "放坡基坑挖土方",
-                    format!("PRISMOID({a}+2*{c}[下长], {b}+2*{c}[下宽], {a}+2*{c}+2*{k}*{h}[上长], {b}+2*{c}+2*{k}*{h}[上宽], {h}[挖深])"), "1", "m³", format!("c={c}, K={k}"))]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Civil,
+                    "",
+                    "放坡基坑挖土方",
+                    format!(
+                        "PRISMOID({a}+2*{c}[下长], {b}+2*{c}[下宽], {a}+2*{c}+2*{k}*{h}[上长], {b}+2*{c}+2*{k}*{h}[上宽], {h}[挖深])"
+                    ),
+                    "1",
+                    "m³",
+                    format!("c={c}, K={k}"),
+                )]
             }
             WizardKind::PadFoundation => {
                 let (a, b, h1, top, h2) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Civil, "", "独立基础混凝土",
-                    format!("{a}*{b}*{h1}[下阶] + PRISMOID({a},{b},{top},{top},{h2})[上阶棱台]"), "1", "m³", "四棱台独基")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Civil,
+                    "",
+                    "独立基础混凝土",
+                    format!("{a}*{b}*{h1}[下阶] + PRISMOID({a},{b},{top},{top},{h2})[上阶棱台]"),
+                    "1",
+                    "m³",
+                    "四棱台独基",
+                )]
             }
             WizardKind::BrickWall => {
                 let (l, h, d, door, win) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Civil, "", "砌体墙工程量",
-                    format!("({l}*{h}[毛墙] - {door}[扣门] - {win}[扣窗]) * {d}[墙厚]"), "1", "m³", "扣门窗洞口")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Civil,
+                    "",
+                    "砌体墙工程量",
+                    format!("({l}*{h}[毛墙] - {door}[扣门] - {win}[扣窗]) * {d}[墙厚]"),
+                    "1",
+                    "m³",
+                    "扣门窗洞口",
+                )]
             }
             WizardKind::ConcreteSlab => {
                 let (l, w, h, cnt, loss) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Civil, "", "现浇混凝土板",
-                    format!("{l}*{w}*{h}[单块] * {cnt}[块数] * {loss}[系数]"), "1", "m³", "楼板/垫层")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Civil,
+                    "",
+                    "现浇混凝土板",
+                    format!("{l}*{w}*{h}[单块] * {cnt}[块数] * {loss}[系数]"),
+                    "1",
+                    "m³",
+                    "楼板/垫层",
+                )]
             }
             WizardKind::PipeInsulation => {
                 let (d, delta, hlen, r, rh) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Mep, "", "管道绝热保温",
-                    format!("PIPE_INSU({d}[外径], {delta}[保温厚], {hlen}[水平]+{r}*{rh}[立管])"), "1", "m³", "1.033绝热系数")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Mep,
+                    "",
+                    "管道绝热保温",
+                    format!("PIPE_INSU({d}[外径], {delta}[保温厚], {hlen}[水平]+{r}*{rh}[立管])"),
+                    "1",
+                    "m³",
+                    "1.033绝热系数",
+                )]
             }
             WizardKind::RectDuctArea => {
                 let (a, b, l, cnt, k) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Mep, "", "矩形风管展开面积",
-                    format!("({a}+{b})*2[周长] * {l}[长] * {cnt}[数量] * {k}[系数]"), "1", "m²", "镀锌钢板风管")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Mep,
+                    "",
+                    "矩形风管展开面积",
+                    format!("({a}+{b})*2[周长] * {l}[长] * {cnt}[数量] * {k}[系数]"),
+                    "1",
+                    "m²",
+                    "镀锌钢板风管",
+                )]
             }
             WizardKind::ElecWire => {
                 let (hlen, r, rh, res, n) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Mep, "", "电气配管配线",
-                    format!("({hlen}[平面] + {r}*{rh}[立管] + {res}[预留]) * {n}[根数]"), "1", "m", "强弱电穿线")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Mep,
+                    "",
+                    "电气配管配线",
+                    format!("({hlen}[平面] + {r}*{rh}[立管] + {res}[预留]) * {n}[根数]"),
+                    "1",
+                    "m",
+                    "强弱电穿线",
+                )]
             }
             WizardKind::RoomDecoration3 => {
                 let (l, w, h, door, win) = (g(0), g(1), g(2), g(3), g(4));
                 vec![
-                    CalcRow::item(level, Specialty::Decoration, "", "房间地面面积", format!("{l}*{w}[长x宽]"), "1", "m²", "装修三件套"),
-                    CalcRow::item(level, Specialty::Decoration, "", "房间踢脚线", format!("(({l}+{w})*2[周长]-0.9[门]) * 0.15[150高]"), "1", "m²", "装修三件套"),
-                    CalcRow::item(level, Specialty::Decoration, "", "房间墙面涂料", format!("({l}+{w})*2*{h}[周长x高] - {door}[门] - {win}[窗]"), "1", "m²", "装修三件套"),
+                    CalcRow::item(
+                        level,
+                        Specialty::Decoration,
+                        "",
+                        "房间地面面积",
+                        format!("{l}*{w}[长x宽]"),
+                        "1",
+                        "m²",
+                        "装修三件套",
+                    ),
+                    CalcRow::item(
+                        level,
+                        Specialty::Decoration,
+                        "",
+                        "房间踢脚线",
+                        format!("(({l}+{w})*2[周长]-0.9[门]) * 0.15[150高]"),
+                        "1",
+                        "m²",
+                        "装修三件套",
+                    ),
+                    CalcRow::item(
+                        level,
+                        Specialty::Decoration,
+                        "",
+                        "房间墙面涂料",
+                        format!("({l}+{w})*2*{h}[周长x高] - {door}[门] - {win}[窗]"),
+                        "1",
+                        "m²",
+                        "装修三件套",
+                    ),
                 ]
             }
             WizardKind::CeilingArea => {
                 let (l, w, ded, cl, cw) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Decoration, "", "天棚吊顶面积",
-                    format!("{l}*{w}[净面积] - {ded}[扣减] + {cl}*{cw}[灯槽展开]"), "1", "m²", "含灯槽展开")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Decoration,
+                    "",
+                    "天棚吊顶面积",
+                    format!("{l}*{w}[净面积] - {ded}[扣减] + {cl}*{cw}[灯槽展开]"),
+                    "1",
+                    "m²",
+                    "含灯槽展开",
+                )]
             }
             WizardKind::StairFinish => {
                 let (bw, sw, sh, n, loss) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Decoration, "", "台阶/踏步饰面",
-                    format!("{bw}[梯宽] * ({sw}+{sh})[踏+踢] * {n}[级数] * {loss}[损耗]"), "1", "m²", "石材/地砖踏步")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Decoration,
+                    "",
+                    "台阶/踏步饰面",
+                    format!("{bw}[梯宽] * ({sw}+{sh})[踏+踢] * {n}[级数] * {loss}[损耗]"),
+                    "1",
+                    "m²",
+                    "石材/地砖踏步",
+                )]
             }
             WizardKind::RebarWeight => {
-                let name = if v[0].trim().is_empty() { "钢筋".to_string() } else { v[0].trim().to_string() };
+                let name = if v[0].trim().is_empty() {
+                    "钢筋".to_string()
+                } else {
+                    v[0].trim().to_string()
+                };
                 let (l, anc, d, n) = (g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Rebar, "", name,
-                    format!("({l}[净长]+{anc}[锚固]) * REBAR_W({d}) * {n}[根数]"), "1", "kg", format!("0.00617*{d}^2"))]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Rebar,
+                    "",
+                    name,
+                    format!("({l}[净长]+{anc}[锚固]) * REBAR_W({d}) * {n}[根数]"),
+                    "1",
+                    "kg",
+                    format!("0.00617*{d}^2"),
+                )]
             }
             WizardKind::StirrupWeight => {
                 let (b, h, c, d, n) = (g(0), g(1), g(2), g(3), g(4));
-                vec![CalcRow::item(level, Specialty::Rebar, "", "矩形箍筋",
-                    format!("((({b}-2*{c})*2+({h}-2*{c})*2+2*11.9*{d})/1000)[单根长m] * REBAR_W({d}) * {n}[根]"), "1", "kg", "135度抗震弯钩")]
+                vec![CalcRow::item(
+                    level,
+                    Specialty::Rebar,
+                    "",
+                    "矩形箍筋",
+                    format!(
+                        "((({b}-2*{c})*2+({h}-2*{c})*2+2*11.9*{d})/1000)[单根长m] * REBAR_W({d}) * {n}[根]"
+                    ),
+                    "1",
+                    "kg",
+                    "135度抗震弯钩",
+                )]
             }
             WizardKind::StirrupLength => {
                 let (b, h, c, d, n) = (g(0), g(1), g(2), g(3), g(4));
                 vec![
-                    CalcRow::item(level, Specialty::Rebar, "", "箍筋下料总长",
-                        format!("((2*( ({b}-2*{c})[内净宽] + ({h}-2*{c})[内净高] ))[内净周长mm] + 2*11.9*{d}[两端弯钩增加mm]) / 1000[换算m] * {n}[根数]"),
-                        "1", "m", format!("Φ{d}箍筋，135°弯钩11.9d/个")),
-                    CalcRow::item(level, Specialty::Rebar, "", "箍筋重量",
-                        format!("((2*( ({b}-2*{c}) + ({h}-2*{c}) ) + 2*11.9*{d}) / 1000)[单根长m] * REBAR_W({d})[理论重kg/m] * {n}[根数]"),
-                        "1", "kg", format!("Φ{d}箍筋，0.00617*{d}^2")),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "箍筋下料总长",
+                        format!(
+                            "((2*( ({b}-2*{c})[内净宽] + ({h}-2*{c})[内净高] ))[内净周长mm] + 2*11.9*{d}[两端弯钩增加mm]) / 1000[换算m] * {n}[根数]"
+                        ),
+                        "1",
+                        "m",
+                        format!("Φ{d}箍筋，135°弯钩11.9d/个"),
+                    ),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "箍筋重量",
+                        format!(
+                            "((2*( ({b}-2*{c}) + ({h}-2*{c}) ) + 2*11.9*{d}) / 1000)[单根长m] * REBAR_W({d})[理论重kg/m] * {n}[根数]"
+                        ),
+                        "1",
+                        "kg",
+                        format!("Φ{d}箍筋，0.00617*{d}^2"),
+                    ),
                 ]
             }
             WizardKind::HookExtraLength => {
                 let (d, k, hooks, n, loss) = (g(0), g(1), g(2), g(3), g(4));
                 vec![
-                    CalcRow::item(level, Specialty::Rebar, "", "弯钩增加总长",
-                        format!("{k}*{d}/1000[单个弯钩增加m] * {hooks}[每根弯钩个数] * {n}[根数] * {loss}[损耗]"),
-                        "1", "m", format!("Φ{d}，增加系数{k}d/个")),
-                    CalcRow::item(level, Specialty::Rebar, "", "弯钩增加重量",
-                        format!("{k}*{d}/1000[单个弯钩增加m] * {hooks}[每根弯钩个数] * {n}[根数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"),
-                        "1", "kg", format!("Φ{d}，0.00617*{d}^2")),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "弯钩增加总长",
+                        format!(
+                            "{k}*{d}/1000[单个弯钩增加m] * {hooks}[每根弯钩个数] * {n}[根数] * {loss}[损耗]"
+                        ),
+                        "1",
+                        "m",
+                        format!("Φ{d}，增加系数{k}d/个"),
+                    ),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "弯钩增加重量",
+                        format!(
+                            "{k}*{d}/1000[单个弯钩增加m] * {hooks}[每根弯钩个数] * {n}[根数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"
+                        ),
+                        "1",
+                        "kg",
+                        format!("Φ{d}，0.00617*{d}^2"),
+                    ),
                 ]
             }
             WizardKind::LapLength => {
                 let (d, la, zeta, joints, loss) = (g(0), g(1), g(2), g(3), g(4));
                 vec![
-                    CalcRow::item(level, Specialty::Rebar, "", "钢筋搭接总长",
-                        format!("MAX({zeta}[ζl]*{la}[la倍数]*{d}[直径mm], 300[最小搭接mm]) / 1000[换算m] * {joints}[接头个数] * {loss}[损耗]"),
-                        "1", "m", format!("Φ{d}搭接 ll=ζl·la，la={la}d")),
-                    CalcRow::item(level, Specialty::Rebar, "", "钢筋搭接重量",
-                        format!("MAX({zeta}[ζl]*{la}[la倍数]*{d}[直径mm], 300[最小搭接mm]) / 1000[换算m] * {joints}[接头个数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"),
-                        "1", "kg", format!("Φ{d}搭接，0.00617*{d}^2")),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "钢筋搭接总长",
+                        format!(
+                            "MAX({zeta}[ζl]*{la}[la倍数]*{d}[直径mm], 300[最小搭接mm]) / 1000[换算m] * {joints}[接头个数] * {loss}[损耗]"
+                        ),
+                        "1",
+                        "m",
+                        format!("Φ{d}搭接 ll=ζl·la，la={la}d"),
+                    ),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "钢筋搭接重量",
+                        format!(
+                            "MAX({zeta}[ζl]*{la}[la倍数]*{d}[直径mm], 300[最小搭接mm]) / 1000[换算m] * {joints}[接头个数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"
+                        ),
+                        "1",
+                        "kg",
+                        format!("Φ{d}搭接，0.00617*{d}^2"),
+                    ),
                 ]
             }
             WizardKind::AnchorLength => {
                 let (d, lab, zeta, ends, loss) = (g(0), g(1), g(2), g(3), g(4));
                 vec![
-                    CalcRow::item(level, Specialty::Rebar, "", "钢筋锚固总长",
-                        format!("MAX({zeta}[ζa]*{lab}[lab倍数]*{d}[直径mm], 200[最小锚固mm]) / 1000[换算m] * {ends}[锚固端数] * {loss}[损耗]"),
-                        "1", "m", format!("Φ{d}锚固 la=ζa·lab，lab={lab}d")),
-                    CalcRow::item(level, Specialty::Rebar, "", "钢筋锚固重量",
-                        format!("MAX({zeta}[ζa]*{lab}[lab倍数]*{d}[直径mm], 200[最小锚固mm]) / 1000[换算m] * {ends}[锚固端数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"),
-                        "1", "kg", format!("Φ{d}锚固，0.00617*{d}^2")),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "钢筋锚固总长",
+                        format!(
+                            "MAX({zeta}[ζa]*{lab}[lab倍数]*{d}[直径mm], 200[最小锚固mm]) / 1000[换算m] * {ends}[锚固端数] * {loss}[损耗]"
+                        ),
+                        "1",
+                        "m",
+                        format!("Φ{d}锚固 la=ζa·lab，lab={lab}d"),
+                    ),
+                    CalcRow::item(
+                        level,
+                        Specialty::Rebar,
+                        "",
+                        "钢筋锚固重量",
+                        format!(
+                            "MAX({zeta}[ζa]*{lab}[lab倍数]*{d}[直径mm], 200[最小锚固mm]) / 1000[换算m] * {ends}[锚固端数] * {loss}[损耗] * REBAR_W({d})[理论重kg/m]"
+                        ),
+                        "1",
+                        "kg",
+                        format!("Φ{d}锚固，0.00617*{d}^2"),
+                    ),
                 ]
             }
         };
-        for r in &mut rows { r.review_status = ReviewStatus::FormulaOnly; }
+        for r in &mut rows {
+            r.review_status = ReviewStatus::FormulaOnly;
+        }
         rows
     }
 }
@@ -708,7 +1241,11 @@ mod tests {
         let params = parse_params_from_formula("{长}*{宽}*{长}+{1}+{ 厚 }[注释]+{}+{未闭合");
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["长", "宽", "厚"]);
-        assert!(params.iter().all(|p| p.label == p.name && p.default_value.is_empty() && p.unit.is_empty()));
+        assert!(
+            params
+                .iter()
+                .all(|p| p.label == p.name && p.default_value.is_empty() && p.unit.is_empty())
+        );
         assert!(parse_params_from_formula("5*0.24").is_empty());
     }
 
@@ -747,7 +1284,11 @@ mod tests {
         tpl.formula_template = "{宽}*{厚}*{损耗系数}".into();
         tpl.sync_params_from_formula();
         let names: Vec<&str> = tpl.params.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["宽", "厚", "损耗系数"], "删长/块数、加损耗系数、按公式顺序");
+        assert_eq!(
+            names,
+            ["宽", "厚", "损耗系数"],
+            "删长/块数、加损耗系数、按公式顺序"
+        );
         assert_eq!(tpl.params[0].label, "板宽");
         assert_eq!(tpl.params[1].default_value, "0.12");
         assert_eq!(tpl.params[1].unit, "m");
@@ -776,8 +1317,10 @@ mod tests {
     fn rebar_templates_metadata_and_evaluation() {
         // beta.6 新增 4 个钢筋模板：元数据齐全、归钢筋专业、公式可求值
         let kinds = [
-            WizardKind::StirrupLength, WizardKind::HookExtraLength,
-            WizardKind::LapLength, WizardKind::AnchorLength,
+            WizardKind::StirrupLength,
+            WizardKind::HookExtraLength,
+            WizardKind::LapLength,
+            WizardKind::AnchorLength,
         ];
         let rebar = WizardKind::for_specialty(Specialty::Rebar);
         for k in kinds {
@@ -786,7 +1329,11 @@ mod tests {
             let meta = k.metadata();
             assert!(!meta.title.is_empty() && !meta.scope.is_empty());
             assert!(!meta.assumptions.is_empty() && meta.version == "1.0");
-            assert!(k.fields().iter().all(|(label, def)| !label.is_empty() && !def.is_empty()));
+            assert!(
+                k.fields()
+                    .iter()
+                    .all(|(label, def)| !label.is_empty() && !def.is_empty())
+            );
         }
         assert_eq!(WizardKind::all().len(), 16);
         assert_eq!(builtin_template_metas().len(), 16);
@@ -795,8 +1342,14 @@ mod tests {
         let eval = |kind: WizardKind| -> Vec<f64> {
             let defaults: [String; 5] = kind.fields().map(|(_, d)| d.to_string());
             let rows = kind.build_rows(1, &defaults);
-            assert!(rows.iter().all(|r| r.review_status == ReviewStatus::FormulaOnly));
-            let doc = ProjectDoc { rows, ..Default::default() };
+            assert!(
+                rows.iter()
+                    .all(|r| r.review_status == ReviewStatus::FormulaOnly)
+            );
+            let doc = ProjectDoc {
+                rows,
+                ..Default::default()
+            };
             crate::evaluate_tree(&doc)
                 .iter()
                 .map(|ev| ev.subtotal.clone().expect("钢筋模板公式应可求值"))
@@ -823,25 +1376,50 @@ mod tests {
         // 最小值兜底：小直径搭接不小于 300mm、锚固不小于 200mm
         let rows = WizardKind::LapLength.build_rows(
             1,
-            &["6".into(), "25".into(), "1.2".into(), "1".into(), "1".into()],
+            &[
+                "6".into(),
+                "25".into(),
+                "1.2".into(),
+                "1".into(),
+                "1".into(),
+            ],
         );
-        let doc = ProjectDoc { rows, ..Default::default() };
+        let doc = ProjectDoc {
+            rows,
+            ..Default::default()
+        };
         let ev = crate::evaluate_tree(&doc);
-        assert!((ev[0].subtotal.clone().unwrap() - 0.3).abs() < 1e-9, "1.2*25*6=180<300");
+        assert!(
+            (ev[0].subtotal.clone().unwrap() - 0.3).abs() < 1e-9,
+            "1.2*25*6=180<300"
+        );
         let rows = WizardKind::AnchorLength.build_rows(
             1,
-            &["6".into(), "25".into(), "1.0".into(), "1".into(), "1".into()],
+            &[
+                "6".into(),
+                "25".into(),
+                "1.0".into(),
+                "1".into(),
+                "1".into(),
+            ],
         );
-        let doc = ProjectDoc { rows, ..Default::default() };
+        let doc = ProjectDoc {
+            rows,
+            ..Default::default()
+        };
         let ev = crate::evaluate_tree(&doc);
-        assert!((ev[0].subtotal.clone().unwrap() - 0.2).abs() < 1e-9, "25*6=150<200");
+        assert!(
+            (ev[0].subtotal.clone().unwrap() - 0.2).abs() < 1e-9,
+            "25*6=150<200"
+        );
     }
 
     #[test]
     fn validate_rejects_duplicate_and_bad_default() {
         let mut tpl = slab();
         tpl.validate().unwrap();
-        tpl.params.push(TemplateParam::new("长", "另一个长", "1", "m"));
+        tpl.params
+            .push(TemplateParam::new("长", "另一个长", "1", "m"));
         assert!(tpl.validate().unwrap_err().contains("重复"));
         let mut tpl = slab();
         tpl.params[0].default_value = "abc**".into();

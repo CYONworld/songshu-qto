@@ -20,7 +20,11 @@ pub struct WallDeductionOptions {
 
 impl Default for WallDeductionOptions {
     fn default() -> Self {
-        Self { height_expr: "层高".into(), thickness_expr: "墙厚".into(), min_deduct_area_m2: 0.0 }
+        Self {
+            height_expr: "层高".into(),
+            thickness_expr: "墙厚".into(),
+            min_deduct_area_m2: 0.0,
+        }
     }
 }
 
@@ -76,7 +80,14 @@ pub struct OpeningIssue {
 
 impl OpeningIssue {
     fn new(kind: OpeningIssueKind, message: String, ids: Vec<String>) -> Self {
-        Self { kind, message, measurement_ids: ids, overlap_area_m2: None, overlap_length_m: None, intersection: None }
+        Self {
+            kind,
+            message,
+            measurement_ids: ids,
+            overlap_area_m2: None,
+            overlap_length_m: None,
+            intersection: None,
+        }
     }
 }
 
@@ -123,7 +134,12 @@ pub fn build_wall_deduction_formula(
                 return Err("墙长量测生成扣洞口公式需要墙高表达式（如工程参数「层高」）".into());
             }
             (
-                format!("{}[墙长:{}]*{}[层高]", wall.id, short_label(&wall.label), height_expr),
+                format!(
+                    "{}[墙长:{}]*{}[层高]",
+                    wall.id,
+                    short_label(&wall.label),
+                    height_expr
+                ),
                 height_value_m.map(|h| wall.raw_value * h),
             )
         }
@@ -152,7 +168,12 @@ pub fn build_wall_deduction_formula(
             skipped_ids.push(op.id.clone());
             issues.push(OpeningIssue::new(
                 OpeningIssueKind::NonAreaOpening,
-                format!("洞口量测 {}（{}）是{}类而非面积，未扣除", op.id, op.label, op.kind.label()),
+                format!(
+                    "洞口量测 {}（{}）是{}类而非面积，未扣除",
+                    op.id,
+                    op.label,
+                    op.kind.label()
+                ),
                 vec![op.id.clone()],
             ));
             continue;
@@ -196,7 +217,10 @@ pub fn build_wall_deduction_formula(
     let (formula, unit) = if thickness_expr.is_empty() {
         (net_expr, "m²".to_string())
     } else {
-        (format!("{net_expr}*{thickness_expr}[墙厚]"), "m³".to_string())
+        (
+            format!("{net_expr}*{thickness_expr}[墙厚]"),
+            "m³".to_string(),
+        )
     };
 
     Ok(WallFormulaResult {
@@ -224,17 +248,30 @@ pub fn build_wall_row(
     let note = if result.deducted_opening_ids.is_empty() {
         "墙体量测生成，无洞口扣除".to_string()
     } else {
-        format!("扣门窗洞口 {} 处（{}）", result.deducted_opening_ids.len(), result.deducted_opening_ids.join("、"))
+        format!(
+            "扣门窗洞口 {} 处（{}）",
+            result.deducted_opening_ids.len(),
+            result.deducted_opening_ids.join("、")
+        )
     };
     let row = CalcRow::item_from_measurement(
-        level, Specialty::Civil, name, result.formula.clone(), result.unit.clone(), note, wall,
+        level,
+        Specialty::Civil,
+        name,
+        result.formula.clone(),
+        result.unit.clone(),
+        note,
+        wall,
     );
     Ok((row, result))
 }
 
 fn short_label(label: &str) -> String {
     // 注释里不能含 []，去掉并截断，避免破坏公式注释语法
-    let cleaned: String = label.chars().filter(|c| !matches!(c, '[' | ']' | '【' | '】')).collect();
+    let cleaned: String = label
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '【' | '】'))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.chars().count() > 24 {
         format!("{}…", trimmed.chars().take(24).collect::<String>())
@@ -259,7 +296,14 @@ pub struct OpeningRect {
 }
 
 impl OpeningRect {
-    pub fn new(measurement_id: impl Into<String>, label: impl Into<String>, x: f64, y: f64, width_m: f64, height_m: f64) -> Self {
+    pub fn new(
+        measurement_id: impl Into<String>,
+        label: impl Into<String>,
+        x: f64,
+        y: f64,
+        width_m: f64,
+        height_m: f64,
+    ) -> Self {
         Self {
             measurement_id: measurement_id.into(),
             label: label.into(),
@@ -372,9 +416,9 @@ fn segment_relation(a: &WallSegment, b: &WallSegment, tol: f64) -> Option<Openin
     if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
         let point = (p.0 + t * r.0, p.1 + t * r.1);
         // 交点落在任一端点附近 = 正常相接（转角/T 接），不报
-        let near_endpoint = [p, p2, q, q2].iter().any(|e| {
-            ((point.0 - e.0).powi(2) + (point.1 - e.1).powi(2)).sqrt() <= tol
-        });
+        let near_endpoint = [p, p2, q, q2]
+            .iter()
+            .any(|e| ((point.0 - e.0).powi(2) + (point.1 - e.1).powi(2)).sqrt() <= tol);
         if near_endpoint {
             return None;
         }
@@ -395,24 +439,43 @@ fn segment_relation(a: &WallSegment, b: &WallSegment, tol: f64) -> Option<Openin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ProjectDoc;
     use crate::evaluate_tree;
     use crate::params::default_parameters;
-    use crate::ProjectDoc;
 
     fn meas(id: &str, kind: MeasureKind, value: f64, unit: &str, label: &str) -> MeasurementRecord {
         MeasurementRecord {
-            id: id.into(), drawing_id: "D01".into(), layer: "WALL".into(),
-            kind, raw_value: value, unit: unit.into(), label: label.into(),
+            id: id.into(),
+            drawing_id: "D01".into(),
+            layer: "WALL".into(),
+            kind,
+            raw_value: value,
+            unit: unit.into(),
+            label: label.into(),
         }
     }
 
     #[test]
     fn wall_length_deducts_opening_vars_and_evaluates() {
-        let wall = meas("D01_M001", MeasureKind::Length, 42.0, "m", "D01 / WALL / 墙长");
+        let wall = meas(
+            "D01_M001",
+            MeasureKind::Length,
+            42.0,
+            "m",
+            "D01 / WALL / 墙长",
+        );
         let door = meas("D01_M010", MeasureKind::Area, 1.89, "m²", "门 M0921 洞口");
         let win = meas("D01_M011", MeasureKind::Area, 9.0, "m²", "窗 C1515 洞口x4");
         let opts = WallDeductionOptions::default();
-        let (row, res) = build_wall_row(2, "一层砌体墙", &wall, &[door.clone(), win.clone()], &opts, Some(3.0)).unwrap();
+        let (row, res) = build_wall_row(
+            2,
+            "一层砌体墙",
+            &wall,
+            &[door.clone(), win.clone()],
+            &opts,
+            Some(3.0),
+        )
+        .unwrap();
         assert_eq!(res.unit, "m³");
         assert!(res.formula.contains("D01_M001[墙长:"), "{}", res.formula);
         assert!(res.formula.contains("*层高[层高]"), "{}", res.formula);
@@ -433,7 +496,11 @@ mod tests {
             ..Default::default()
         };
         let evals = evaluate_tree(&doc);
-        assert!((evals[0].subtotal.clone().unwrap() - 27.626).abs() < 1e-9, "{:?}", evals[0].subtotal);
+        assert!(
+            (evals[0].subtotal.clone().unwrap() - 27.626).abs() < 1e-9,
+            "{:?}",
+            evals[0].subtotal
+        );
     }
 
     #[test]
@@ -442,10 +509,13 @@ mod tests {
         let small = meas("D01_M020", MeasureKind::Area, 0.2, "m²", "小孔洞");
         let cnt = meas("D01_M021", MeasureKind::Count, 2.0, "樘", "门樘数");
         let big = meas("D01_M022", MeasureKind::Area, 2.1, "m²", "门洞");
-        let opts = WallDeductionOptions { thickness_expr: String::new(), min_deduct_area_m2: 0.3, ..Default::default() };
-        let res = build_wall_deduction_formula(
-            &wall, &[small, cnt, big.clone(), big], &opts, None,
-        ).unwrap();
+        let opts = WallDeductionOptions {
+            thickness_expr: String::new(),
+            min_deduct_area_m2: 0.3,
+            ..Default::default()
+        };
+        let res = build_wall_deduction_formula(&wall, &[small, cnt, big.clone(), big], &opts, None)
+            .unwrap();
         assert_eq!(res.unit, "m²"); // 厚度留空 -> 面积
         assert_eq!(res.deducted_opening_ids, vec!["D01_M022"]);
         assert_eq!(res.skipped_opening_ids.len(), 2);
@@ -460,12 +530,25 @@ mod tests {
     fn openings_exceed_wall_warns() {
         let wall = meas("D01_M003", MeasureKind::Length, 5.0, "m", "短墙");
         let win = meas("D01_M030", MeasureKind::Area, 20.0, "m²", "大窗");
-        let res = build_wall_deduction_formula(&wall, &[win], &WallDeductionOptions::default(), Some(3.0)).unwrap();
+        let res = build_wall_deduction_formula(
+            &wall,
+            &[win],
+            &WallDeductionOptions::default(),
+            Some(3.0),
+        )
+        .unwrap();
         assert_eq!(res.net_area_m2, Some(-5.0));
-        assert!(res.issues.iter().any(|i| i.kind == OpeningIssueKind::OpeningsExceedWall));
+        assert!(
+            res.issues
+                .iter()
+                .any(|i| i.kind == OpeningIssueKind::OpeningsExceedWall)
+        );
         // 数量类墙量测直接报错
         let bad = meas("D01_M004", MeasureKind::Count, 3.0, "个", "x");
-        assert!(build_wall_deduction_formula(&bad, &[], &WallDeductionOptions::default(), None).is_err());
+        assert!(
+            build_wall_deduction_formula(&bad, &[], &WallDeductionOptions::default(), None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -485,28 +568,43 @@ mod tests {
     #[test]
     fn wall_crossing_and_collinear_detection() {
         let seg = |id: &str, s: (f64, f64), e: (f64, f64)| WallSegment {
-            measurement_id: id.into(), label: id.into(), start: s, end: e,
+            measurement_id: id.into(),
+            label: id.into(),
+            start: s,
+            end: e,
         };
         // 十字交叉
-        let issues = detect_wall_crossings(&[
-            seg("W1", (0.0, 0.0), (10.0, 0.0)),
-            seg("W2", (5.0, -3.0), (5.0, 3.0)),
-        ], 1e-6);
+        let issues = detect_wall_crossings(
+            &[
+                seg("W1", (0.0, 0.0), (10.0, 0.0)),
+                seg("W2", (5.0, -3.0), (5.0, 3.0)),
+            ],
+            1e-6,
+        );
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].kind, OpeningIssueKind::WallCrossing);
         assert_eq!(issues[0].intersection, Some((5.0, 0.0)));
         // T 形相接不报、转角不报
-        assert!(detect_wall_crossings(&[
-            seg("W1", (0.0, 0.0), (10.0, 0.0)),
-            seg("W2", (5.0, 0.0), (5.0, 3.0)),
-            seg("W3", (10.0, 0.0), (10.0, 4.0)),
-        ], 1e-6).is_empty());
+        assert!(
+            detect_wall_crossings(
+                &[
+                    seg("W1", (0.0, 0.0), (10.0, 0.0)),
+                    seg("W2", (5.0, 0.0), (5.0, 3.0)),
+                    seg("W3", (10.0, 0.0), (10.0, 4.0)),
+                ],
+                1e-6
+            )
+            .is_empty()
+        );
         // 共线重叠 4m
-        let issues = detect_wall_crossings(&[
-            seg("W1", (0.0, 0.0), (10.0, 0.0)),
-            seg("W2", (6.0, 0.0), (14.0, 0.0)),
-            seg("W3", (0.0, 1.0), (10.0, 1.0)), // 平行不共线
-        ], 1e-6);
+        let issues = detect_wall_crossings(
+            &[
+                seg("W1", (0.0, 0.0), (10.0, 0.0)),
+                seg("W2", (6.0, 0.0), (14.0, 0.0)),
+                seg("W3", (0.0, 1.0), (10.0, 1.0)), // 平行不共线
+            ],
+            1e-6,
+        );
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].kind, OpeningIssueKind::WallCollinearOverlap);
         assert!((issues[0].overlap_length_m.unwrap() - 4.0).abs() < 1e-9);

@@ -283,6 +283,8 @@ enum AppMsg {
     PickSaveProject,
     ProjectSaved(Result<PathBuf, String>),
     PickExportXlsx,
+    /// beta.12 导出 PDF 计算书（清单+公式+来源）
+    PickExportPdf,
     XlsxExported(Result<PathBuf, String>),
 
     SelectRow(usize),
@@ -599,6 +601,7 @@ fn manual_sheet_document(source_name: &str) -> CadDocument {
         insunits_code: None,
         block_instances: Vec::new(),
         text_items: Vec::new(),
+        underlay: None,
     }
 }
 
@@ -1813,6 +1816,15 @@ impl GcspApp {
                 }
                 markers
             },
+            // beta.12 描长/描面积/校准叠加标记：顶点+连线画在底图之上
+            manual_points: {
+                let mut pts = self.cad_poly_pts.clone();
+                if let Some(a) = self.cad_measure_first.or(self.calib_first) {
+                    pts.push(a);
+                }
+                pts
+            },
+            manual_closed: self.cad_tool == CadTool::MeasurePolygon && self.cad_poly_pts.len() >= 3,
             rebar_selected: match self.geo_selected {
                 Some(gi)
                     if self.geo_scanned_for.as_deref()
@@ -1880,6 +1892,7 @@ impl GcspApp {
                     );
                 }
             }
+            self.rerender_cad_preview();
             return;
         }
         let scale = self.cad_scale_len();
@@ -1888,6 +1901,7 @@ impl GcspApp {
             CadTool::MeasureLength => match self.cad_measure_first.take() {
                 None => {
                     self.cad_measure_first = Some((ex, ey));
+                    self.rerender_cad_preview();
                     self.status_text = format!(
                         "测长：已取第 1 点 ({ex:.1}, {ey:.1})，{}；再点第 2 点",
                         self.cad_snap_text
@@ -1957,6 +1971,7 @@ impl GcspApp {
                 } else {
                     String::new()
                 };
+                self.rerender_cad_preview();
                 self.status_text = format!(
                     "描面积：已点 {n} 个顶点{area_txt}；继续点顶点，点工具栏「完成描面积」确认入待确认区（可撤销上一点/清空）"
                 );
@@ -3357,7 +3372,7 @@ impl Component for GcspApp {
         match message {
             AppMsg::InitTray => {
                 tray::install_tray_hook_on_ui();
-                tray::sync_native_theme(self.settings.is_dark);
+                tray::sync_native_theme(self.settings.is_dark, false);
                 tray::sync_layout_snapshot(&self.settings, self.show_settings);
             }
             AppMsg::DragPollTick(tick) => {
@@ -3430,9 +3445,14 @@ impl Component for GcspApp {
             }
             AppMsg::ToggleDarkTheme => {
                 // 先同步原生窗口主题再翻转调色板，避免切换瞬间闪白帧
-                tray::sync_native_theme(!self.settings.is_dark);
+                tray::sync_native_theme(!self.settings.is_dark, true);
                 self.settings.is_dark = !self.settings.is_dark;
                 tray::save_settings(&self.settings);
+                // 冻结帧约 150ms 后解锁，此时新主题整树已重建绘制
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(150));
+                    tray::unfreeze_frame();
+                });
             }
             AppMsg::ToggleWizardPanel => {
                 self.settings.show_wizard = !self.settings.show_wizard;
@@ -3784,8 +3804,25 @@ impl Component for GcspApp {
                     }
                 });
             }
+            AppMsg::PickExportPdf => {
+                let doc_clone = self.doc.clone();
+                context.spawn_background(move |_| {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("导出 PDF 计算书")
+                        .add_filter("PDF 文档", &["pdf"])
+                        .set_file_name(format!("{}-计算书.pdf", doc_clone.project_name))
+                        .save_file();
+                    match picked {
+                        Some(path) => match gcsp_export::export_to_pdf(&doc_clone, &path) {
+                            Ok(_) => AppMsg::XlsxExported(Ok(path)),
+                            Err(e) => AppMsg::XlsxExported(Err(e)),
+                        },
+                        None => AppMsg::XlsxExported(Err("已取消导出".into())),
+                    }
+                });
+            }
             AppMsg::XlsxExported(Ok(path)) => {
-                self.status_text = format!("Excel 已导出: {}", path.display())
+                self.status_text = format!("已导出: {}", path.display())
             }
             AppMsg::XlsxExported(Err(e)) => self.status_text = e,
 
@@ -4120,8 +4157,8 @@ impl Component for GcspApp {
             AppMsg::PickImportCad => {
                 context.spawn_background(|_| {
                     let picked = rfd::FileDialog::new()
-                        .set_title("导入 AutoCAD / 天正图纸 (.dwg / .dxf)")
-                        .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
+                        .set_title("导入图纸 (.dwg / .dxf / .pdf / .png / .jpg)")
+                        .add_filter("图纸", &["dwg", "dxf", "pdf", "png", "jpg", "jpeg"])
                         .pick_file();
                     match picked {
                         Some(path) => {
@@ -4143,8 +4180,8 @@ impl Component for GcspApp {
             AppMsg::PickImportCadBatch => {
                 context.spawn_background(|_| {
                     let picked = rfd::FileDialog::new()
-                        .set_title("批量导入图纸（可多选 .dwg / .dxf / .pdf）")
-                        .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
+                        .set_title("批量导入图纸（可多选 .dwg / .dxf / .pdf / .png / .jpg）")
+                        .add_filter("图纸", &["dwg", "dxf", "pdf", "png", "jpg", "jpeg"])
                         .pick_files();
                     match picked {
                         Some(paths) if !paths.is_empty() => AppMsg::CadBatchLoaded(
@@ -5506,7 +5543,7 @@ impl Component for GcspApp {
                     context.spawn_background(|_| {
                         let picked = rfd::FileDialog::new()
                             .set_title("重新导入当前图纸（同 id 差异对比）")
-                            .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
+                            .add_filter("图纸", &["dwg", "dxf", "pdf", "png", "jpg", "jpeg"])
                             .pick_file();
                         match picked {
                             Some(path) => AppMsg::CadReimportLoaded(load_cad_file(&path)),
@@ -7236,6 +7273,8 @@ impl Component for GcspApp {
                                 StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
                                     Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt("导出 Excel 计算书", pal.text_acc)).on_click(context.message(AppMsg::PickExportXlsx)),
+                                    Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
+                                        .content(btn_txt("导出 PDF 计算书", pal.text_pri)).on_click(context.message(AppMsg::PickExportPdf)),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt(if self.is_dirty { "保存工程 *" } else { "保存工程" }, pal.text_pri)).on_click(context.message(AppMsg::SaveProject)),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))

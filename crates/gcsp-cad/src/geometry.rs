@@ -1647,6 +1647,7 @@ mod tests {
             insunits_code: None,
             block_instances: blocks,
             text_items: Vec::new(),
+            underlay: None,
         }
     }
 

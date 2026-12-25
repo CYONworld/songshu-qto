@@ -71,10 +71,16 @@ pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResul
         return Err("房间名不能为空".into());
     }
     if input.area_measurement.kind != MeasureKind::Area {
-        return Err(format!("房间面积量测 {} 不是面积类", input.area_measurement.id));
+        return Err(format!(
+            "房间面积量测 {} 不是面积类",
+            input.area_measurement.id
+        ));
     }
     if input.perimeter_measurement.kind != MeasureKind::Length {
-        return Err(format!("房间周长量测 {} 不是长度类", input.perimeter_measurement.id));
+        return Err(format!(
+            "房间周长量测 {} 不是长度类",
+            input.perimeter_measurement.id
+        ));
     }
     if let Some(op) = &input.wall_opening_measurement {
         if op.kind != MeasureKind::Area {
@@ -95,40 +101,68 @@ pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResul
     let floor_note = format!("房间闭合环联动（{}）", area.label);
 
     let mut floor_row = CalcRow::item_from_measurement(
-        level, Specialty::Decoration, format!("{room}地面"),
+        level,
+        Specialty::Decoration,
+        format!("{room}地面"),
         format!("{}[房间面积:{}]", area.id, short(&area.label)),
-        "m²", floor_note.clone(), area,
+        "m²",
+        floor_note.clone(),
+        area,
     );
 
     let skirting_base = if input.door_width_m > 0.0 {
-        format!("({}[房间周长:{}]-{}[扣门洞宽])", peri.id, short(&peri.label), fmt_num(input.door_width_m))
+        format!(
+            "({}[房间周长:{}]-{}[扣门洞宽])",
+            peri.id,
+            short(&peri.label),
+            fmt_num(input.door_width_m)
+        )
     } else {
         format!("{}[房间周长:{}]", peri.id, short(&peri.label))
     };
     let mut skirting_row = CalcRow::item_from_measurement(
-        level, Specialty::Decoration, format!("{room}踢脚线"),
+        level,
+        Specialty::Decoration,
+        format!("{room}踢脚线"),
         format!("{skirting_base}*{skirting_expr}[踢脚高]"),
-        "m²", format!("房间闭合环联动（{}）", peri.label), peri,
+        "m²",
+        format!("房间闭合环联动（{}）", peri.label),
+        peri,
     );
 
-    let mut wall_formula = format!("{}[房间周长:{}]*{}[层高]", peri.id, short(&peri.label), storey_expr);
+    let mut wall_formula = format!(
+        "{}[房间周长:{}]*{}[层高]",
+        peri.id,
+        short(&peri.label),
+        storey_expr
+    );
     if let Some(op) = &input.wall_opening_measurement {
         wall_formula = format!("({wall_formula}-{}[扣洞口:{}])", op.id, short(&op.label));
     }
     let mut wall_row = CalcRow::item_from_measurement(
-        level, Specialty::Decoration, format!("{room}墙面"),
-        wall_formula, "m²", format!("房间闭合环联动（{}）", peri.label), peri,
+        level,
+        Specialty::Decoration,
+        format!("{room}墙面"),
+        wall_formula,
+        "m²",
+        format!("房间闭合环联动（{}）", peri.label),
+        peri,
     );
 
     for row in [&mut floor_row, &mut skirting_row, &mut wall_row] {
         row.floor = input.floor.trim().to_string();
     }
 
-    let skirting_area = input.skirting_height_m
+    let skirting_area = input
+        .skirting_height_m
         .map(|h| (peri.raw_value - input.door_width_m).max(0.0) * h);
     let wall_area = input.storey_height_m.map(|h| {
         peri.raw_value * h
-            - input.wall_opening_measurement.as_ref().map(|op| op.raw_value).unwrap_or(0.0)
+            - input
+                .wall_opening_measurement
+                .as_ref()
+                .map(|op| op.raw_value)
+                .unwrap_or(0.0)
     });
 
     Ok(RoomRowsResult {
@@ -148,7 +182,10 @@ fn fmt_num(v: f64) -> String {
 }
 
 fn short(label: &str) -> String {
-    let cleaned: String = label.chars().filter(|c| !matches!(c, '[' | ']' | '【' | '】')).collect();
+    let cleaned: String = label
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '【' | '】'))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.chars().count() > 24 {
         format!("{}…", trimmed.chars().take(24).collect::<String>())
@@ -190,19 +227,36 @@ impl RoomRowKind {
 mod tests {
     use super::*;
     use crate::params::default_parameters;
-    use crate::{evaluate_tree, ProjectDoc};
+    use crate::{ProjectDoc, evaluate_tree};
 
     fn meas(id: &str, kind: MeasureKind, value: f64, unit: &str, label: &str) -> MeasurementRecord {
         MeasurementRecord {
-            id: id.into(), drawing_id: "D01".into(), layer: "ROOM".into(),
-            kind, raw_value: value, unit: unit.into(), label: label.into(),
+            id: id.into(),
+            drawing_id: "D01".into(),
+            layer: "ROOM".into(),
+            kind,
+            raw_value: value,
+            unit: unit.into(),
+            label: label.into(),
         }
     }
 
     #[test]
     fn room_loop_generates_three_linked_rows() {
-        let area = meas("D01_M101", MeasureKind::Area, 22.68, "m²", "D01 / ROOM / 闭合#1 / 面积");
-        let peri = meas("D01_M102", MeasureKind::Length, 19.2, "m", "D01 / ROOM / 闭合#1 / 周长");
+        let area = meas(
+            "D01_M101",
+            MeasureKind::Area,
+            22.68,
+            "m²",
+            "D01 / ROOM / 闭合#1 / 面积",
+        );
+        let peri = meas(
+            "D01_M102",
+            MeasureKind::Length,
+            19.2,
+            "m",
+            "D01 / ROOM / 闭合#1 / 周长",
+        );
         let opening = meas("D01_M110", MeasureKind::Area, 3.78, "m²", "客厅门窗洞口");
         let mut input = RoomLinkInput::new("客厅", area.clone(), peri.clone());
         input.floor = "一层".into();
@@ -218,11 +272,37 @@ mod tests {
         assert_eq!(res.rows[ROOM_ROW_WALL].name, "客厅墙面");
         assert!(res.rows.iter().all(|r| r.floor == "一层" && r.unit == "m²"));
         assert!(res.rows.iter().all(is_room_linked_row));
-        assert!(res.rows[ROOM_ROW_FLOOR].formula.starts_with("D01_M101[房间面积:"), "{}", res.rows[0].formula);
-        assert!(res.rows[ROOM_ROW_SKIRTING].formula.contains("-0.9[扣门洞宽]"), "{}", res.rows[1].formula);
-        assert!(res.rows[ROOM_ROW_SKIRTING].formula.contains("*踢脚高[踢脚高]"));
-        assert!(res.rows[ROOM_ROW_WALL].formula.contains("*层高[层高]"), "{}", res.rows[2].formula);
-        assert!(res.rows[ROOM_ROW_WALL].formula.contains("-D01_M110[扣洞口:"), "{}", res.rows[2].formula);
+        assert!(
+            res.rows[ROOM_ROW_FLOOR]
+                .formula
+                .starts_with("D01_M101[房间面积:"),
+            "{}",
+            res.rows[0].formula
+        );
+        assert!(
+            res.rows[ROOM_ROW_SKIRTING]
+                .formula
+                .contains("-0.9[扣门洞宽]"),
+            "{}",
+            res.rows[1].formula
+        );
+        assert!(
+            res.rows[ROOM_ROW_SKIRTING]
+                .formula
+                .contains("*踢脚高[踢脚高]")
+        );
+        assert!(
+            res.rows[ROOM_ROW_WALL].formula.contains("*层高[层高]"),
+            "{}",
+            res.rows[2].formula
+        );
+        assert!(
+            res.rows[ROOM_ROW_WALL]
+                .formula
+                .contains("-D01_M110[扣洞口:"),
+            "{}",
+            res.rows[2].formula
+        );
         assert_eq!(res.floor_area_m2, 22.68);
         assert!((res.skirting_area_m2.unwrap() - 1.83).abs() < 1e-9);
         assert!((res.wall_area_m2.unwrap() - 53.82).abs() < 1e-9);
@@ -240,7 +320,11 @@ mod tests {
         assert!((evals[2].subtotal.clone().unwrap() - 53.82).abs() < 1e-9);
         doc.set_parameter("层高", 3.3).unwrap();
         let evals = evaluate_tree(&doc);
-        assert!((evals[2].subtotal.clone().unwrap() - 59.58).abs() < 1e-9, "{:?}", evals[2].subtotal);
+        assert!(
+            (evals[2].subtotal.clone().unwrap() - 59.58).abs() < 1e-9,
+            "{:?}",
+            evals[2].subtotal
+        );
     }
 
     #[test]

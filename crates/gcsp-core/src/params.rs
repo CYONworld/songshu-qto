@@ -29,13 +29,25 @@ pub struct ProjectParameter {
 
 impl Default for ProjectParameter {
     fn default() -> Self {
-        Self { name: String::new(), value: 0.0, unit: String::new(), note: String::new(), group: String::new() }
+        Self {
+            name: String::new(),
+            value: 0.0,
+            unit: String::new(),
+            note: String::new(),
+            group: String::new(),
+        }
     }
 }
 
 impl ProjectParameter {
     pub fn new(name: impl Into<String>, value: f64, unit: impl Into<String>) -> Self {
-        Self { name: name.into(), value, unit: unit.into(), note: String::new(), group: String::new() }
+        Self {
+            name: name.into(),
+            value,
+            unit: unit.into(),
+            note: String::new(),
+            group: String::new(),
+        }
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
@@ -52,7 +64,11 @@ impl ProjectParameter {
     pub fn validate(&self) -> Result<(), String> {
         validate_parameter_name(&self.name)?;
         if !self.value.is_finite() {
-            return Err(format!("参数「{}」的值必须为有限数，收到 {}", self.name.trim(), self.value));
+            return Err(format!(
+                "参数「{}」的值必须为有限数，收到 {}",
+                self.name.trim(),
+                self.value
+            ));
         }
         Ok(())
     }
@@ -60,9 +76,31 @@ impl ProjectParameter {
 
 /// 公式函数名/保留名，参数名不得与之冲突（否则公式解析歧义）。
 const RESERVED_NAMES: &[&str] = &[
-    "PI", "SQRT", "ABS", "INT", "ROUND", "ROUNDUP", "ROUNDDOWN", "POWER", "MOD",
-    "MAX", "MIN", "SUM", "IF", "SIN", "COS", "TAN", "SIND", "COSD", "TAND",
-    "TRAPEZOID", "PRISMOID", "CIRCLE_S", "CIRCLE_C", "REBAR_W", "PIPE_INSU",
+    "PI",
+    "SQRT",
+    "ABS",
+    "INT",
+    "ROUND",
+    "ROUNDUP",
+    "ROUNDDOWN",
+    "POWER",
+    "MOD",
+    "MAX",
+    "MIN",
+    "SUM",
+    "IF",
+    "SIN",
+    "COS",
+    "TAN",
+    "SIND",
+    "COSD",
+    "TAND",
+    "TRAPEZOID",
+    "PRISMOID",
+    "CIRCLE_S",
+    "CIRCLE_C",
+    "REBAR_W",
+    "PIPE_INSU",
 ];
 
 /// 参数名是否为合法公式标识符（与 formula 分词规则一致）且非保留名/行号名。
@@ -74,7 +112,8 @@ pub fn validate_parameter_name(name: &str) -> Result<(), String> {
     let mut chars = n.chars();
     let first = chars.next().unwrap();
     // 与 formula::is_ident_start 一致：字母 / 下划线 / 非 ASCII 非标点（中文等）
-    let first_ok = first.is_alphabetic() || first == '_' || (!first.is_ascii() && !is_formula_punct(first));
+    let first_ok =
+        first.is_alphabetic() || first == '_' || (!first.is_ascii() && !is_formula_punct(first));
     if !first_ok {
         return Err(format!("参数名「{n}」首字符必须是字母、下划线或中文"));
     }
@@ -88,7 +127,10 @@ pub fn validate_parameter_name(name: &str) -> Result<(), String> {
         return Err(format!("参数名「{n}」与公式函数/保留名冲突"));
     }
     // R<数字> 是行号引用保留名
-    if n.len() > 1 && (n.starts_with('R') || n.starts_with('r')) && n[1..].chars().all(|c| c.is_ascii_digit()) {
+    if n.len() > 1
+        && (n.starts_with('R') || n.starts_with('r'))
+        && n[1..].chars().all(|c| c.is_ascii_digit())
+    {
         return Err(format!("参数名「{n}」与行号引用（R1/R2…）冲突"));
     }
     Ok(())
@@ -97,9 +139,33 @@ pub fn validate_parameter_name(name: &str) -> Result<(), String> {
 fn is_formula_punct(c: char) -> bool {
     matches!(
         c,
-        '+' | '-' | '*' | '/' | '^' | '%' | '(' | ')' | ',' | '<' | '>' | '=' | '!' | '.'
-            | '[' | ']' | '【' | '】' | '{' | '}' | '（' | '）' | '×' | '÷' | '＋' | '－'
-            | '，' | '．'
+        '+' | '-'
+            | '*'
+            | '/'
+            | '^'
+            | '%'
+            | '('
+            | ')'
+            | ','
+            | '<'
+            | '>'
+            | '='
+            | '!'
+            | '.'
+            | '['
+            | ']'
+            | '【'
+            | '】'
+            | '{'
+            | '}'
+            | '（'
+            | '）'
+            | '×'
+            | '÷'
+            | '＋'
+            | '－'
+            | '，'
+            | '．'
     )
 }
 
@@ -114,7 +180,11 @@ pub fn validate_parameters(params: &[ProjectParameter]) -> Vec<String> {
         let key = p.name.trim().to_string();
         if !key.is_empty() {
             if let Some(&first) = seen.get(&key) {
-                problems.push(format!("参数名「{key}」重复（第{}条与第{}条），公式引用不确定", first + 1, i + 1));
+                problems.push(format!(
+                    "参数名「{key}」重复（第{}条与第{}条），公式引用不确定",
+                    first + 1,
+                    i + 1
+                ));
             } else {
                 seen.insert(key, i);
             }
@@ -139,15 +209,27 @@ pub fn parameter_vars(params: &[ProjectParameter]) -> HashMap<String, f64> {
 /// 需要时调用 `ProjectDoc::ensure_default_parameters`。
 pub fn default_parameters() -> Vec<ProjectParameter> {
     vec![
-        ProjectParameter::new("层高", 3.0, "m").with_group("建筑").with_note("标准层层高，墙体/墙面公式引用"),
-        ProjectParameter::new("墙厚", 0.24, "m").with_group("建筑").with_note("默认墙厚（240墙），外墙/内墙不同时另设参数"),
+        ProjectParameter::new("层高", 3.0, "m")
+            .with_group("建筑")
+            .with_note("标准层层高，墙体/墙面公式引用"),
+        ProjectParameter::new("墙厚", 0.24, "m")
+            .with_group("建筑")
+            .with_note("默认墙厚（240墙），外墙/内墙不同时另设参数"),
         ProjectParameter::new("外墙厚", 0.24, "m").with_group("建筑"),
         ProjectParameter::new("内墙厚", 0.12, "m").with_group("建筑"),
         ProjectParameter::new("板厚", 0.12, "m").with_group("结构"),
-        ProjectParameter::new("保温系数", 1.033, "-").with_group("安装").with_note("绝热工程量规范系数（PIPE_INSU 已内置，手工公式可引用）"),
-        ProjectParameter::new("保温厚", 0.03, "m").with_group("安装").with_note("保温层厚度"),
-        ProjectParameter::new("踢脚高", 0.1, "m").with_group("装修").with_note("踢脚线高度，房间联动公式引用"),
-        ProjectParameter::new("损耗率", 0.02, "-").with_group("通用").with_note("材料损耗率，如公式 *(1+损耗率)"),
+        ProjectParameter::new("保温系数", 1.033, "-")
+            .with_group("安装")
+            .with_note("绝热工程量规范系数（PIPE_INSU 已内置，手工公式可引用）"),
+        ProjectParameter::new("保温厚", 0.03, "m")
+            .with_group("安装")
+            .with_note("保温层厚度"),
+        ProjectParameter::new("踢脚高", 0.1, "m")
+            .with_group("装修")
+            .with_note("踢脚线高度，房间联动公式引用"),
+        ProjectParameter::new("损耗率", 0.02, "-")
+            .with_group("通用")
+            .with_note("材料损耗率，如公式 *(1+损耗率)"),
     ]
 }
 

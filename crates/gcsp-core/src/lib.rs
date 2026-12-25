@@ -7,39 +7,46 @@ pub mod rooms;
 pub mod summary;
 pub mod templates;
 
-pub use check::{check_project, Issue, IssueKind, IssueSeverity};
+pub use check::{Issue, IssueKind, IssueSeverity, check_project};
 pub use diff::{
-    apply_measurement_diff, apply_measurement_diff_at, diff_measurements, diff_report_markdown,
-    diff_report_summary, AffectedRow, DiffKind, DiffRecord, DiffReportSummary, DiffTopChange,
-    DrawingDiffSummary, MeasurementDiff, DIFF_REPORT_TOP_LIMIT, MAX_DIFF_RECORDS,
+    AffectedRow, DIFF_REPORT_TOP_LIMIT, DiffKind, DiffRecord, DiffReportSummary, DiffTopChange,
+    DrawingDiffSummary, MAX_DIFF_RECORDS, MeasurementDiff, apply_measurement_diff,
+    apply_measurement_diff_at, diff_measurements, diff_report_markdown, diff_report_summary,
 };
 pub use openings::{
-    build_wall_deduction_formula, build_wall_row, detect_opening_overlaps, detect_wall_crossings,
-    OpeningIssue, OpeningIssueKind, OpeningRect, WallDeductionOptions, WallFormulaResult, WallSegment,
+    OpeningIssue, OpeningIssueKind, OpeningRect, WallDeductionOptions, WallFormulaResult,
+    WallSegment, build_wall_deduction_formula, build_wall_row, detect_opening_overlaps,
+    detect_wall_crossings,
 };
 pub use params::{
-    default_parameters, parameter_vars, validate_parameter_name, validate_parameters,
-    ProjectParameter,
+    ProjectParameter, default_parameters, parameter_vars, validate_parameter_name,
+    validate_parameters,
 };
 pub use rooms::{
-    build_room_rows, is_room_linked_row, RoomLinkInput, RoomRowKind, RoomRowsResult,
-    ROOM_ROW_FLOOR, ROOM_ROW_SKIRTING, ROOM_ROW_WALL,
+    ROOM_ROW_FLOOR, ROOM_ROW_SKIRTING, ROOM_ROW_WALL, RoomLinkInput, RoomRowKind, RoomRowsResult,
+    build_room_rows, is_room_linked_row,
 };
 pub use summary::{
-    row_floor, summarize, summarize_all, summarize_by_floor, summarize_by_list_item,
-    summarize_by_specialty, summary_content_hash, ProjectSummary, SummaryCache, SummaryDimension,
-    SummaryEntry, UNASSIGNED_FLOOR,
+    ProjectSummary, SummaryCache, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR, row_floor,
+    summarize, summarize_all, summarize_by_floor, summarize_by_list_item, summarize_by_specialty,
+    summary_content_hash,
 };
 pub use templates::{
-    parse_params_from_formula, render_custom_template, CustomTemplate, TemplateField, TemplateMeta,
-    TemplateParam,
+    CustomTemplate, TemplateField, TemplateMeta, TemplateParam, parse_params_from_formula,
+    render_custom_template,
 };
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-pub enum Specialty { #[default] Civil, Mep, Decoration, Rebar }
+pub enum Specialty {
+    #[default]
+    Civil,
+    Mep,
+    Decoration,
+    Rebar,
+}
 
 impl Specialty {
     pub fn label(&self) -> &'static str {
@@ -53,7 +60,10 @@ impl Specialty {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum RowKind { Group, Item }
+pub enum RowKind {
+    Group,
+    Item,
+}
 
 /// 计算行核对状态（持久化到 .gcsp；旧文件无此字段时默认「待核对」）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -105,7 +115,12 @@ impl ReviewStatus {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum MeasureKind { #[default] Length, Area, Count }
+pub enum MeasureKind {
+    #[default]
+    Length,
+    Area,
+    Count,
+}
 
 impl MeasureKind {
     pub fn label(&self) -> &'static str {
@@ -120,13 +135,13 @@ impl MeasureKind {
 /// 持久化保存到 .gcsp 的量测来源记录（可重算、可追溯）
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MeasurementRecord {
-    pub id: String,          // 例如 "D01_M001"，同时作为公式稳定引用变量
-    pub drawing_id: String,  // 例如 "D01"
+    pub id: String,         // 例如 "D01_M001"，同时作为公式稳定引用变量
+    pub drawing_id: String, // 例如 "D01"
     pub layer: String,
     pub kind: MeasureKind,
-    pub raw_value: f64,      // 已按图纸单位换算后的数值
+    pub raw_value: f64, // 已按图纸单位换算后的数值
     pub unit: String,
-    pub label: String,       // 可读来源说明，例如 "D01 / ROOM / 闭合#1 / 面积"
+    pub label: String, // 可读来源说明，例如 "D01 / ROOM / 闭合#1 / 面积"
 }
 
 /// 持久化二维图纸快照（序列化进 .gcsp，跨电脑/重开完整恢复）
@@ -167,7 +182,11 @@ impl SavedCadDrawing {
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-        if parts.is_empty() { self.name.clone() } else { parts.join(" / ") }
+        if parts.is_empty() {
+            self.name.clone()
+        } else {
+            parts.join(" / ")
+        }
     }
 }
 
@@ -259,7 +278,11 @@ impl MappingRule {
         } else {
             meas.label.clone()
         };
-        let unit = if self.unit.trim().is_empty() { meas.unit.clone() } else { self.unit.clone() };
+        let unit = if self.unit.trim().is_empty() {
+            meas.unit.clone()
+        } else {
+            self.unit.clone()
+        };
         let mut row = CalcRow::item_from_measurement(
             level,
             self.specialty,
@@ -481,63 +504,123 @@ pub struct CalcRow {
 impl Default for CalcRow {
     fn default() -> Self {
         Self {
-            kind: RowKind::Item, level: 0, collapsed: false, specialty: Specialty::Civil,
-            var_name: String::new(), name: String::new(), formula: String::new(),
-            count_expr: default_count(), unit: String::new(), note: String::new(),
-            source_measurement_id: None, source_label: None, manual_override: false,
+            kind: RowKind::Item,
+            level: 0,
+            collapsed: false,
+            specialty: Specialty::Civil,
+            var_name: String::new(),
+            name: String::new(),
+            formula: String::new(),
+            count_expr: default_count(),
+            unit: String::new(),
+            note: String::new(),
+            source_measurement_id: None,
+            source_label: None,
+            manual_override: false,
             override_reason: String::new(),
-            review_status: ReviewStatus::Pending, locked: false,
-            floor: String::new(), item_code: String::new(), item_feature: String::new(),
+            review_status: ReviewStatus::Pending,
+            locked: false,
+            floor: String::new(),
+            item_code: String::new(),
+            item_feature: String::new(),
         }
     }
 }
 
-fn default_count() -> String { "1".into() }
-fn default_schema_ver() -> u32 { 2 }
+fn default_count() -> String {
+    "1".into()
+}
+fn default_schema_ver() -> u32 {
+    2
+}
 
 impl CalcRow {
     pub fn group(level: u8, specialty: Specialty, name: impl Into<String>) -> Self {
         Self {
-            kind: RowKind::Group, level: level.min(3), collapsed: false, specialty,
-            var_name: String::new(), name: name.into(), formula: String::new(),
-            count_expr: String::new(), unit: String::new(), note: String::new(),
-            source_measurement_id: None, source_label: None, manual_override: false,
+            kind: RowKind::Group,
+            level: level.min(3),
+            collapsed: false,
+            specialty,
+            var_name: String::new(),
+            name: name.into(),
+            formula: String::new(),
+            count_expr: String::new(),
+            unit: String::new(),
+            note: String::new(),
+            source_measurement_id: None,
+            source_label: None,
+            manual_override: false,
             override_reason: String::new(),
-            review_status: ReviewStatus::Pending, locked: false,
-            floor: String::new(), item_code: String::new(), item_feature: String::new(),
+            review_status: ReviewStatus::Pending,
+            locked: false,
+            floor: String::new(),
+            item_code: String::new(),
+            item_feature: String::new(),
         }
     }
 
     pub fn item(
-        level: u8, specialty: Specialty, var_name: impl Into<String>, name: impl Into<String>,
-        formula: impl Into<String>, count_expr: impl Into<String>, unit: impl Into<String>, note: impl Into<String>,
+        level: u8,
+        specialty: Specialty,
+        var_name: impl Into<String>,
+        name: impl Into<String>,
+        formula: impl Into<String>,
+        count_expr: impl Into<String>,
+        unit: impl Into<String>,
+        note: impl Into<String>,
     ) -> Self {
         Self {
-            kind: RowKind::Item, level: level.min(3), collapsed: false, specialty,
-            var_name: var_name.into(), name: name.into(), formula: formula.into(),
-            count_expr: count_expr.into(), unit: unit.into(), note: note.into(),
-            source_measurement_id: None, source_label: None, manual_override: false,
+            kind: RowKind::Item,
+            level: level.min(3),
+            collapsed: false,
+            specialty,
+            var_name: var_name.into(),
+            name: name.into(),
+            formula: formula.into(),
+            count_expr: count_expr.into(),
+            unit: unit.into(),
+            note: note.into(),
+            source_measurement_id: None,
+            source_label: None,
+            manual_override: false,
             override_reason: String::new(),
-            review_status: ReviewStatus::Pending, locked: false,
-            floor: String::new(), item_code: String::new(), item_feature: String::new(),
+            review_status: ReviewStatus::Pending,
+            locked: false,
+            floor: String::new(),
+            item_code: String::new(),
+            item_feature: String::new(),
         }
     }
 
     pub fn item_from_measurement(
-        level: u8, specialty: Specialty, name: impl Into<String>,
-        formula: impl Into<String>, unit: impl Into<String>, note: impl Into<String>,
+        level: u8,
+        specialty: Specialty,
+        name: impl Into<String>,
+        formula: impl Into<String>,
+        unit: impl Into<String>,
+        note: impl Into<String>,
         meas: &MeasurementRecord,
     ) -> Self {
         Self {
-            kind: RowKind::Item, level: level.min(3), collapsed: false, specialty,
-            var_name: String::new(), name: name.into(), formula: formula.into(),
-            count_expr: "1".into(), unit: unit.into(), note: note.into(),
+            kind: RowKind::Item,
+            level: level.min(3),
+            collapsed: false,
+            specialty,
+            var_name: String::new(),
+            name: name.into(),
+            formula: formula.into(),
+            count_expr: "1".into(),
+            unit: unit.into(),
+            note: note.into(),
             source_measurement_id: Some(meas.id.clone()),
             source_label: Some(meas.label.clone()),
             manual_override: false,
             override_reason: String::new(),
-            review_status: ReviewStatus::Pending, locked: false,
-            floor: String::new(), item_code: String::new(), item_feature: String::new(),
+            review_status: ReviewStatus::Pending,
+            locked: false,
+            floor: String::new(),
+            item_code: String::new(),
+            item_feature: String::new(),
         }
     }
 }
@@ -564,7 +647,9 @@ impl CalcRow {
         }
     }
 
-    pub fn is_editable(&self) -> bool { !self.locked }
+    pub fn is_editable(&self) -> bool {
+        !self.locked
+    }
 
     /// 重导/批量更新时是否必须人工确认（手动覆盖或已锁定，不得静默覆盖）。
     pub fn requires_manual_confirm(&self) -> bool {
@@ -574,9 +659,15 @@ impl CalcRow {
 
 pub fn builtin_constants() -> Vec<(&'static str, f64, &'static str)> {
     vec![
-        ("Φ6", 0.222, "kg/m"), ("Φ8", 0.395, "kg/m"), ("Φ10", 0.617, "kg/m"),
-        ("Φ12", 0.888, "kg/m"), ("Φ14", 1.208, "kg/m"), ("Φ16", 1.578, "kg/m"),
-        ("Φ18", 1.998, "kg/m"), ("Φ20", 2.466, "kg/m"), ("Φ22", 2.984, "kg/m"),
+        ("Φ6", 0.222, "kg/m"),
+        ("Φ8", 0.395, "kg/m"),
+        ("Φ10", 0.617, "kg/m"),
+        ("Φ12", 0.888, "kg/m"),
+        ("Φ14", 1.208, "kg/m"),
+        ("Φ16", 1.578, "kg/m"),
+        ("Φ18", 1.998, "kg/m"),
+        ("Φ20", 2.466, "kg/m"),
+        ("Φ22", 2.984, "kg/m"),
         ("Φ25", 3.853, "kg/m"),
     ]
 }
@@ -640,7 +731,10 @@ impl ProjectDoc {
 
     /// 按名取工程参数值（公式变量），无此参数返回 None。
     pub fn parameter_value(&self, name: &str) -> Option<f64> {
-        self.parameters.iter().find(|p| p.name.trim() == name.trim()).map(|p| p.value)
+        self.parameters
+            .iter()
+            .find(|p| p.name.trim() == name.trim())
+            .map(|p| p.value)
     }
 
     /// 设置已有参数的值；参数不存在或值非有限时报错（不自动新建，避免拼写错误静默建参）。
@@ -648,8 +742,15 @@ impl ProjectDoc {
         if !value.is_finite() {
             return Err(format!("参数「{name}」的值必须为有限数"));
         }
-        match self.parameters.iter_mut().find(|p| p.name.trim() == name.trim()) {
-            Some(p) => { p.value = value; Ok(()) }
+        match self
+            .parameters
+            .iter_mut()
+            .find(|p| p.name.trim() == name.trim())
+        {
+            Some(p) => {
+                p.value = value;
+                Ok(())
+            }
             None => Err(format!("工程参数「{name}」不存在")),
         }
     }
@@ -705,16 +806,79 @@ impl Default for ProjectDoc {
             rows: vec![
                 CalcRow::group(0, Specialty::Civil, "土建工程"),
                 CalcRow::group(1, Specialty::Civil, "基础与砌体工程"),
-                CalcRow::item(2, Specialty::Civil, "V独基", "独立基础混凝土", "(2.4*2.4*0.3[下阶] + PRISMOID(2.4,2.4,0.8,0.8,0.25)[棱台]) * 6[6个基础]", "1", "m³", "C30商砼，6个相同独基"),
-                CalcRow::item(2, Specialty::Civil, "V外墙", "一层外墙砌筑", "((12.6+8.4)*2*3.0[毛墙] - 1.5*2.1[门] - 1.8*1.5*4[窗]) * 0.24[240墙厚]", "1", "m³", "240砖墙，扣除门窗洞口"),
+                CalcRow::item(
+                    2,
+                    Specialty::Civil,
+                    "V独基",
+                    "独立基础混凝土",
+                    "(2.4*2.4*0.3[下阶] + PRISMOID(2.4,2.4,0.8,0.8,0.25)[棱台]) * 6[6个基础]",
+                    "1",
+                    "m³",
+                    "C30商砼，6个相同独基",
+                ),
+                CalcRow::item(
+                    2,
+                    Specialty::Civil,
+                    "V外墙",
+                    "一层外墙砌筑",
+                    "((12.6+8.4)*2*3.0[毛墙] - 1.5*2.1[门] - 1.8*1.5*4[窗]) * 0.24[240墙厚]",
+                    "1",
+                    "m³",
+                    "240砖墙，扣除门窗洞口",
+                ),
                 CalcRow::group(0, Specialty::Mep, "水电安装工程"),
-                CalcRow::item(1, Specialty::Mep, "V保温", "给水管橡塑保温", "PIPE_INSU(0.108[外径],0.03[厚],45.5[水平]+3.6*2[立管])", "1", "m³", "按1.033绝热规范系数"),
-                CalcRow::item(1, Specialty::Mep, "L照明", "照明穿线 BV-2.5", "(36.4[平面] + (3.2-1.3)*5[开关立管] + 0.5*2[预留]) * 3[3根线]", "1", "m", "平面+竖向立管+配电箱预留"),
+                CalcRow::item(
+                    1,
+                    Specialty::Mep,
+                    "V保温",
+                    "给水管橡塑保温",
+                    "PIPE_INSU(0.108[外径],0.03[厚],45.5[水平]+3.6*2[立管])",
+                    "1",
+                    "m³",
+                    "按1.033绝热规范系数",
+                ),
+                CalcRow::item(
+                    1,
+                    Specialty::Mep,
+                    "L照明",
+                    "照明穿线 BV-2.5",
+                    "(36.4[平面] + (3.2-1.3)*5[开关立管] + 0.5*2[预留]) * 3[3根线]",
+                    "1",
+                    "m",
+                    "平面+竖向立管+配电箱预留",
+                ),
                 CalcRow::group(0, Specialty::Decoration, "室内装修工程"),
-                CalcRow::item(1, Specialty::Decoration, "S客厅", "客厅地面面积", "5.4*4.2[主客厅] + 1.2*2.4[过道]", "1", "m²", "供下方找平层引用"),
-                CalcRow::item(1, Specialty::Decoration, "V找平", "客厅砂浆找平层", "S客厅 * 0.03[30mm厚] * 1.02[2%损耗]", "1", "m³", "自动联动 S客厅"),
+                CalcRow::item(
+                    1,
+                    Specialty::Decoration,
+                    "S客厅",
+                    "客厅地面面积",
+                    "5.4*4.2[主客厅] + 1.2*2.4[过道]",
+                    "1",
+                    "m²",
+                    "供下方找平层引用",
+                ),
+                CalcRow::item(
+                    1,
+                    Specialty::Decoration,
+                    "V找平",
+                    "客厅砂浆找平层",
+                    "S客厅 * 0.03[30mm厚] * 1.02[2%损耗]",
+                    "1",
+                    "m³",
+                    "自动联动 S客厅",
+                ),
                 CalcRow::group(0, Specialty::Rebar, "钢筋工程"),
-                CalcRow::item(1, Specialty::Rebar, "G纵筋", "KL1 上部通长筋", "(6.0[净跨] + 1.4[两端锚固]) * Φ20 * 4[4根]", "1", "kg", "HRB400 Φ20，理论重2.466"),
+                CalcRow::item(
+                    1,
+                    Specialty::Rebar,
+                    "G纵筋",
+                    "KL1 上部通长筋",
+                    "(6.0[净跨] + 1.4[两端锚固]) * Φ20 * 4[4根]",
+                    "1",
+                    "kg",
+                    "HRB400 Φ20，理论重2.466",
+                ),
             ],
         }
     }
@@ -763,26 +927,48 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
     for (idx, row) in doc.rows.iter().enumerate() {
         if row.kind == RowKind::Item {
             let vn = row.var_name.trim();
-            if !vn.is_empty() { var_owner_row.insert(vn.to_string(), idx); }
+            if !vn.is_empty() {
+                var_owner_row.insert(vn.to_string(), idx);
+            }
         }
     }
 
     for (idx, row) in doc.rows.iter().enumerate() {
         let visible = if let Some(cl) = collapsed_at {
-            if row.level > cl { false } else { collapsed_at = None; true }
-        } else { true };
-        if visible && row.kind == RowKind::Group && row.collapsed { collapsed_at = Some(row.level); }
+            if row.level > cl {
+                false
+            } else {
+                collapsed_at = None;
+                true
+            }
+        } else {
+            true
+        };
+        if visible && row.kind == RowKind::Group && row.collapsed {
+            collapsed_at = Some(row.level);
+        }
 
         let lvl = (row.level as usize).min(3);
         level_counters[lvl] += 1;
-        for c in &mut level_counters[(lvl + 1)..] { *c = 0; }
-        let code = level_counters[..=lvl].iter().map(|c| c.max(&1).to_string()).collect::<Vec<_>>().join(".");
+        for c in &mut level_counters[(lvl + 1)..] {
+            *c = 0;
+        }
+        let code = level_counters[..=lvl]
+            .iter()
+            .map(|c| c.max(&1).to_string())
+            .collect::<Vec<_>>()
+            .join(".");
 
         if row.kind == RowKind::Group {
             outputs.push(EvalRowOutput {
-                visible, tree_code: code, seq_label: String::new(),
-                expr_value: Ok(0.0), count_value: Ok(0.0), subtotal: Ok(0.0),
-                group_totals: BTreeMap::new(), single_unit_sum: None,
+                visible,
+                tree_code: code,
+                seq_label: String::new(),
+                expr_value: Ok(0.0),
+                count_value: Ok(0.0),
+                subtotal: Ok(0.0),
+                group_totals: BTreeMap::new(),
+                single_unit_sum: None,
             });
             continue;
         }
@@ -797,8 +983,12 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
                 let mut ref_err = None;
                 let mut seen = HashSet::new();
                 for r in refs {
-                    if !seen.insert(r.clone()) { continue; }
-                    if r.eq_ignore_ascii_case(&row_tag) || (!row.var_name.trim().is_empty() && r == row.var_name.trim()) {
+                    if !seen.insert(r.clone()) {
+                        continue;
+                    }
+                    if r.eq_ignore_ascii_case(&row_tag)
+                        || (!row.var_name.trim().is_empty() && r == row.var_name.trim())
+                    {
                         ref_err = Some(format!("自引用 '{r}'"));
                         break;
                     }
@@ -809,14 +999,25 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
                         }
                     }
                 }
-                if let Some(err) = ref_err { Err(err) } else { formula::eval_expr(&ast, &vars).map(|v| round_n(v, doc.expr_decimals)) }
+                if let Some(err) = ref_err {
+                    Err(err)
+                } else {
+                    formula::eval_expr(&ast, &vars).map(|v| round_n(v, doc.expr_decimals))
+                }
             }
             Ok(None) => Ok(0.0),
             Err(e) => Err(e),
         };
 
-        let count_res = if row.count_expr.trim().is_empty() { Ok(1.0) }
-        else { match formula::parse_formula(&row.count_expr) { Ok(Some(ast)) => formula::eval_expr(&ast, &vars), Ok(None) => Ok(1.0), Err(e) => Err(e) } };
+        let count_res = if row.count_expr.trim().is_empty() {
+            Ok(1.0)
+        } else {
+            match formula::parse_formula(&row.count_expr) {
+                Ok(Some(ast)) => formula::eval_expr(&ast, &vars),
+                Ok(None) => Ok(1.0),
+                Err(e) => Err(e),
+            }
+        };
 
         let subtotal = match (&expr_res, &count_res) {
             (Ok(ev), Ok(cv)) => Ok(round_n(ev * cv, doc.total_decimals)),
@@ -827,31 +1028,48 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
         if let Ok(sub_val) = subtotal {
             vars.insert(row_tag.clone(), sub_val);
             let vn = row.var_name.trim();
-            if !vn.is_empty() { vars.insert(vn.to_string(), sub_val); }
+            if !vn.is_empty() {
+                vars.insert(vn.to_string(), sub_val);
+            }
         }
 
         outputs.push(EvalRowOutput {
-            visible, tree_code: code, seq_label: row_tag,
-            expr_value: expr_res, count_value: count_res, subtotal,
-            group_totals: BTreeMap::new(), single_unit_sum: None,
+            visible,
+            tree_code: code,
+            seq_label: row_tag,
+            expr_value: expr_res,
+            count_value: count_res,
+            subtotal,
+            group_totals: BTreeMap::new(),
+            single_unit_sum: None,
         });
     }
 
     for g_idx in 0..n {
-        if doc.rows[g_idx].kind != RowKind::Group { continue; }
+        if doc.rows[g_idx].kind != RowKind::Group {
+            continue;
+        }
         let g_lvl = doc.rows[g_idx].level;
         let mut sums: BTreeMap<String, f64> = BTreeMap::new();
         for j in (g_idx + 1)..n {
-            if doc.rows[j].level <= g_lvl { break; }
+            if doc.rows[j].level <= g_lvl {
+                break;
+            }
             if doc.rows[j].kind == RowKind::Item {
                 if let Ok(val) = outputs[j].subtotal {
-                    let u = if doc.rows[j].unit.trim().is_empty() { "无单位".to_string() } else { doc.rows[j].unit.trim().to_string() };
+                    let u = if doc.rows[j].unit.trim().is_empty() {
+                        "无单位".to_string()
+                    } else {
+                        doc.rows[j].unit.trim().to_string()
+                    };
                     *sums.entry(u).or_insert(0.0) += val;
                 }
             }
         }
         if sums.len() == 1 {
-            if let Some((u, v)) = sums.iter().next() { outputs[g_idx].single_unit_sum = Some((*v, u.clone())); }
+            if let Some((u, v)) = sums.iter().next() {
+                outputs[g_idx].single_unit_sum = Some((*v, u.clone()));
+            }
         }
         outputs[g_idx].group_totals = sums;
     }
@@ -860,7 +1078,7 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates::{builtin_template_metas, CustomTemplate, TemplateParam, WizardKind};
+    use crate::templates::{CustomTemplate, TemplateParam, WizardKind, builtin_template_metas};
 
     #[test]
     fn old_gcsp_json_loads_with_defaults() {
@@ -878,7 +1096,11 @@ mod tests {
             "measurements": []
         }"#;
         let doc = ProjectDoc::from_json_str(old).expect("旧文件应可加载");
-        assert_eq!(doc.rows[1].review_status, ReviewStatus::ManualOverride, "manual_override 应提升状态");
+        assert_eq!(
+            doc.rows[1].review_status,
+            ReviewStatus::ManualOverride,
+            "manual_override 应提升状态"
+        );
         assert_eq!(doc.rows[1].override_reason, "", "旧文件无覆盖原因默认空");
         assert!(doc.diff_records.is_empty(), "旧文件无差异记录默认空");
         assert!(!doc.rows[1].locked);
@@ -903,14 +1125,25 @@ mod tests {
         doc.rows[2].item_feature = "C30商砼".into();
         doc.set_parameter("层高", 3.3).unwrap();
         doc.mappings.push(MappingRule {
-            id: "M1".into(), layer_pattern: "WALL*".into(), block_pattern: String::new(),
-            category: "墙".into(), specialty: Specialty::Civil, item_name: "砌体墙".into(),
-            unit: "m³".into(), formula_template: "{value}*0.24[墙厚]".into(), note: String::new(),
+            id: "M1".into(),
+            layer_pattern: "WALL*".into(),
+            block_pattern: String::new(),
+            category: "墙".into(),
+            specialty: Specialty::Civil,
+            item_name: "砌体墙".into(),
+            unit: "m³".into(),
+            formula_template: "{value}*0.24[墙厚]".into(),
+            note: String::new(),
         });
         doc.custom_templates.push(CustomTemplate {
-            id: "T1".into(), name: "自定义板".into(), specialty: Specialty::Civil,
-            scope: "矩形板".into(), assumptions: vec!["不扣洞".into()], version: "1.1".into(),
-            unit: "m³".into(), formula_template: "{长}*{宽}*{厚}".into(),
+            id: "T1".into(),
+            name: "自定义板".into(),
+            specialty: Specialty::Civil,
+            scope: "矩形板".into(),
+            assumptions: vec!["不扣洞".into()],
+            version: "1.1".into(),
+            unit: "m³".into(),
+            formula_template: "{长}*{宽}*{厚}".into(),
             params: vec![
                 TemplateParam::new("长", "长", "6", "m"),
                 TemplateParam::new("宽", "宽", "4", "m"),
@@ -919,9 +1152,15 @@ mod tests {
             note: String::new(),
         });
         doc.drawings.push(SavedCadDrawing {
-            id: "D01".into(), name: "一层平面".into(), source_sha256: String::new(),
-            unit_mm_to_m: true, payload_json: "{}".into(), building: "1#楼".into(),
-            floor: "一层".into(), discipline: "建筑".into(), sheet_no: "建施-101".into(),
+            id: "D01".into(),
+            name: "一层平面".into(),
+            source_sha256: String::new(),
+            unit_mm_to_m: true,
+            payload_json: "{}".into(),
+            building: "1#楼".into(),
+            floor: "一层".into(),
+            discipline: "建筑".into(),
+            sheet_no: "建施-101".into(),
             revision: "A".into(),
         });
         let txt = serde_json::to_string(&doc).unwrap();
@@ -929,7 +1168,10 @@ mod tests {
         assert_eq!(back.rows[2].review_status, ReviewStatus::Verified);
         assert!(back.rows[3].manual_override);
         assert_eq!(back.rows[3].review_status, ReviewStatus::ManualOverride);
-        assert_eq!(back.rows[3].override_reason, "图纸标注与量测不符，按现场签证");
+        assert_eq!(
+            back.rows[3].override_reason,
+            "图纸标注与量测不符，按现场签证"
+        );
         assert_eq!(back.rows[2].floor, "一层");
         assert_eq!(back.rows[2].item_code, "010501001001");
         assert_eq!(back.rows[2].item_feature, "C30商砼");
@@ -941,21 +1183,32 @@ mod tests {
         assert_eq!(back.custom_templates[0].params[2].default_value, "0.12");
         assert_eq!(back.custom_templates[0].version, "1.1");
         assert_eq!(back.drawings[0].sheet_no, "建施-101");
-        assert_eq!(back.drawings[0].meta_label(), "1#楼 / 一层 / 建筑 / 建施-101 / A");
+        assert_eq!(
+            back.drawings[0].meta_label(),
+            "1#楼 / 一层 / 建筑 / 建施-101 / A"
+        );
     }
 
     #[test]
     fn mapping_match_and_build_row() {
         let rule = MappingRule {
-            layer_pattern: "wall-*".into(), category: "墙".into(),
-            item_name: "砌体墙工程量".into(), unit: "m³".into(),
-            formula_template: "{value}*0.24[墙厚]".into(), ..Default::default()
+            layer_pattern: "wall-*".into(),
+            category: "墙".into(),
+            item_name: "砌体墙工程量".into(),
+            unit: "m³".into(),
+            formula_template: "{value}*0.24[墙厚]".into(),
+            ..Default::default()
         };
         assert!(rule.matches("WALL-240", None));
         assert!(!rule.matches("COLUMN", None));
         let meas = MeasurementRecord {
-            id: "D01_M001".into(), drawing_id: "D01".into(), layer: "WALL-240".into(),
-            kind: MeasureKind::Area, raw_value: 30.0, unit: "m²".into(), label: "墙面".into(),
+            id: "D01_M001".into(),
+            drawing_id: "D01".into(),
+            layer: "WALL-240".into(),
+            kind: MeasureKind::Area,
+            raw_value: 30.0,
+            unit: "m²".into(),
+            label: "墙面".into(),
         };
         let row = rule.build_row(2, &meas);
         assert_eq!(row.formula, "D01_M001*0.24[墙厚]");
@@ -966,7 +1219,9 @@ mod tests {
     #[test]
     fn custom_template_and_wizard_metadata() {
         let t = CustomTemplate {
-            name: "板".into(), unit: "m³".into(), formula_template: "{1}*{2}".into(),
+            name: "板".into(),
+            unit: "m³".into(),
+            formula_template: "{1}*{2}".into(),
             params: vec![
                 TemplateParam::new("长", "长", "6", ""),
                 TemplateParam::new("宽", "宽", "4", ""),
@@ -981,8 +1236,21 @@ mod tests {
 
         let metas = builtin_template_metas();
         assert_eq!(metas.len(), 16);
-        assert!(metas.iter().all(|m| !m.scope.is_empty() && !m.assumptions.is_empty() && m.version == "1.0"));
-        let rows = WizardKind::BrickWall.build_rows(2, &["42".into(), "3".into(), "0.24".into(), "3".into(), "10".into()]);
+        assert!(
+            metas
+                .iter()
+                .all(|m| !m.scope.is_empty() && !m.assumptions.is_empty() && m.version == "1.0")
+        );
+        let rows = WizardKind::BrickWall.build_rows(
+            2,
+            &[
+                "42".into(),
+                "3".into(),
+                "0.24".into(),
+                "3".into(),
+                "10".into(),
+            ],
+        );
         assert_eq!(rows[0].review_status, ReviewStatus::FormulaOnly);
     }
 
@@ -1004,7 +1272,10 @@ mod tests {
             apply_mapping_formula(&rule, 42.5, 13.8, 2.0),
             "(42.5[墙长]*3[墙高]-13.8[扣洞])*2[段数]*0.24[墙厚]"
         );
-        assert_eq!(rule.apply_formula(42.5, 13.8, 2.0), apply_mapping_formula(&rule, 42.5, 13.8, 2.0));
+        assert_eq!(
+            rule.apply_formula(42.5, 13.8, 2.0),
+            apply_mapping_formula(&rule, 42.5, 13.8, 2.0)
+        );
         // 大小写不敏感 + 中文别名 + 旧 {value} 取主量测值（第一个非零）
         rule.formula_template = "{len}+{面积}+{数量}+{value}".into();
         assert_eq!(apply_mapping_formula(&rule, 0.0, 30.0, 4.0), "0+30+4+30");
@@ -1012,7 +1283,10 @@ mod tests {
         rule.formula_template = String::new();
         assert_eq!(apply_mapping_formula(&rule, 0.0, 0.0, 7.0), "7");
         rule.formula_template = "5-{LEN}+{AREA}".into();
-        assert_eq!(apply_mapping_formula(&rule, -2.5, f64::NAN, 0.0), "5-(-2.5)+0");
+        assert_eq!(
+            apply_mapping_formula(&rule, -2.5, f64::NAN, 0.0),
+            "5-(-2.5)+0"
+        );
         // 未知占位原样保留且校验报错
         rule.formula_template = "{FOO}*2".into();
         assert_eq!(apply_mapping_formula(&rule, 1.0, 1.0, 1.0), "{FOO}*2");
@@ -1020,46 +1294,68 @@ mod tests {
 
         // 校验失败情形
         let base = MappingRule {
-            layer_pattern: "WALL*".into(), category: "墙".into(),
-            item_name: "砌体墙".into(), unit: "m³".into(),
-            formula_template: "{LEN}*0.24".into(), ..Default::default()
+            layer_pattern: "WALL*".into(),
+            category: "墙".into(),
+            item_name: "砌体墙".into(),
+            unit: "m³".into(),
+            formula_template: "{LEN}*0.24".into(),
+            ..Default::default()
         };
         assert!(validate_mapping(&base).is_ok());
-        let mut r = base.clone(); r.layer_pattern.clear();
+        let mut r = base.clone();
+        r.layer_pattern.clear();
         assert!(validate_mapping(&r).is_err(), "图层/图块模式不能全空");
-        let mut r = base.clone(); r.category = "  ".into();
+        let mut r = base.clone();
+        r.category = "  ".into();
         assert!(validate_mapping(&r).is_err());
-        let mut r = base.clone(); r.item_name.clear();
+        let mut r = base.clone();
+        r.item_name.clear();
         assert!(validate_mapping(&r).is_err());
-        let mut r = base.clone(); r.unit.clear();
+        let mut r = base.clone();
+        r.unit.clear();
         assert!(validate_mapping(&r).is_err());
-        let mut r = base.clone(); r.formula_template = "{LEN**2".into();
+        let mut r = base.clone();
+        r.formula_template = "{LEN**2".into();
         assert!(validate_mapping(&r).is_err(), "占位未闭合");
-        let mut r = base.clone(); r.formula_template = "{}*2".into();
+        let mut r = base.clone();
+        r.formula_template = "{}*2".into();
         assert!(validate_mapping(&r).is_err(), "空占位");
-        let mut r = base.clone(); r.formula_template = "{LEN}**2".into();
+        let mut r = base.clone();
+        r.formula_template = "{LEN}**2".into();
         assert!(validate_mapping(&r).is_err(), "公式语法错误");
-        let mut r = base.clone(); r.formula_template = String::new();
+        let mut r = base.clone();
+        r.formula_template = String::new();
         assert!(validate_mapping(&r).is_ok(), "空公式=直接取主量测值");
     }
 
     #[test]
     fn mapping_block_pattern_wildcard_and_kind_render() {
         let rule = MappingRule {
-            block_pattern: "door-*".into(), category: "门窗".into(),
-            item_name: "门窗樘数".into(), unit: "樘".into(),
-            formula_template: "{COUNT}[樘]+{AREA}[面积]".into(), ..Default::default()
+            block_pattern: "door-*".into(),
+            category: "门窗".into(),
+            item_name: "门窗樘数".into(),
+            unit: "樘".into(),
+            formula_template: "{COUNT}[樘]+{AREA}[面积]".into(),
+            ..Default::default()
         };
         assert!(rule.matches("ANY", Some("DOOR-0921")));
         assert!(!rule.matches("ANY", Some("WIN-1515")));
         assert!(!rule.matches("ANY", None));
         let meas = MeasurementRecord {
-            id: "D01_M009".into(), drawing_id: "D01".into(), layer: "DOOR".into(),
-            kind: MeasureKind::Count, raw_value: 6.0, unit: "樘".into(), label: "门".into(),
+            id: "D01_M009".into(),
+            drawing_id: "D01".into(),
+            layer: "DOOR".into(),
+            kind: MeasureKind::Count,
+            raw_value: 6.0,
+            unit: "樘".into(),
+            label: "门".into(),
         };
         // COUNT 占位替换为量测 id 保持追溯，AREA 无此量替换为 0
         assert_eq!(rule.build_row(1, &meas).formula, "D01_M009[樘]+0[面积]");
-        assert_eq!(rule.render_formula("D01_M009"), "D01_M009[樘]+D01_M009[面积]");
+        assert_eq!(
+            rule.render_formula("D01_M009"),
+            "D01_M009[樘]+D01_M009[面积]"
+        );
     }
 
     #[test]
