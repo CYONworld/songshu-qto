@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-mod pdf;
 pub mod geometry;
+mod pdf;
+mod proxy;
 pub mod rebar;
 
-pub use geometry::{detect_geometry_candidates, GeoCandidate, GeoKind};
+pub use geometry::{GeoCandidate, GeoKind, confidence_band, detect_geometry_candidates};
+pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +316,14 @@ pub struct ImportDiagnostics {
     /// 代理/自定义对象警告文案（含 LCZH 处理指引），无则 None；旧文件默认 None
     #[serde(default)]
     pub proxy_warning: Option<String>,
+    /// 从代理图形提取出的可计量图形条数（多段线 + 文字，图层带「-代理提取」
+    /// 后缀）；DWG 内置转换注入或 DXF 代理实体组码 310 解码。旧文件默认 0
+    #[serde(default)]
+    pub proxy_extracted_count: usize,
+    /// 仍丢失的构件类型名（中文映射，如「墙体(TCH_WALL)」），
+    /// 这些类型未能从代理图形提取、可能漏量，需 LCZH 转 T3。旧文件默认空
+    #[serde(default)]
+    pub proxy_lost_types: Vec<String>,
 }
 
 /// DXF CLASSES 段一条自定义类登记。
@@ -343,6 +353,12 @@ pub struct ProxyDetection {
     pub tangent_like: bool,
     /// 警告文案（含 LCZH 指引），无代理/自定义对象时为 None
     pub warning: Option<String>,
+    /// 已从代理图形提取的可计量图形条数（多段线 + 文字）
+    #[serde(default)]
+    pub proxy_extracted_count: usize,
+    /// 仍丢失的构件类型名（中文映射），需 LCZH 转 T3
+    #[serde(default)]
+    pub proxy_lost_types: Vec<String>,
 }
 
 impl ProxyDetection {
@@ -380,10 +396,32 @@ pub fn is_tangent_like_class(record_name: &str, class_name: &str, application_na
 
 /// 生成代理/自定义对象警告文案；无代理且无带实例的自定义类时返回 None。
 /// 天正类/代理对象给出 LCZH 转 T3 的明确处理指引。
+/// 未做代理图形提取时的兼容入口，等价于
+/// `proxy_warning_text_with_extraction(.., 0, &[])`。
 pub fn proxy_warning_text(
     proxy_entity_count: usize,
     proxy_object_count: usize,
     custom_classes: &[CustomClassInfo],
+) -> Option<String> {
+    proxy_warning_text_with_extraction(
+        proxy_entity_count,
+        proxy_object_count,
+        custom_classes,
+        0,
+        &[],
+    )
+}
+
+/// 带代理图形提取结果的警告文案：
+/// - 已提取且无丢失：提示已提取 N 个代理图形可计量、原始参数未保留；
+/// - 已提取但仍有丢失类型：已提取 N 个可计量、仍丢失 X 类需 LCZH；
+/// - 未提取：原有漏量警告 + 丢失类型清单 + LCZH 指引。
+pub fn proxy_warning_text_with_extraction(
+    proxy_entity_count: usize,
+    proxy_object_count: usize,
+    custom_classes: &[CustomClassInfo],
+    proxy_extracted_count: usize,
+    proxy_lost_types: &[String],
 ) -> Option<String> {
     let tangent_classes: Vec<&CustomClassInfo> = custom_classes
         .iter()
@@ -394,8 +432,17 @@ pub fn proxy_warning_text(
         .filter(|c| c.instance_count > 0)
         .collect();
     let total_proxy = proxy_entity_count + proxy_object_count;
-    if total_proxy == 0 && custom_with_instances.is_empty() {
+    if total_proxy == 0
+        && custom_with_instances.is_empty()
+        && proxy_extracted_count == 0
+        && proxy_lost_types.is_empty()
+    {
         return None;
+    }
+    if proxy_extracted_count > 0 && proxy_lost_types.is_empty() {
+        return Some(format!(
+            "已提取 {proxy_extracted_count} 个代理图形（天正等自定义实体）转为可计量多段线/文字（图层带「-代理提取」后缀）；原始构件参数（墙厚/高度等）未保留，计量前请核对轮廓，如需完整构件信息请在天正中输入 LCZH 转 T3 后重新导入。"
+        ));
     }
     let mut parts: Vec<String> = Vec::new();
     if proxy_entity_count > 0 {
@@ -408,7 +455,7 @@ pub fn proxy_warning_text(
             "{proxy_object_count} 个代理对象(ACAD_PROXY_OBJECT)"
         ));
     }
-    if !custom_with_instances.is_empty() {
+    if !custom_with_instances.is_empty() && proxy_lost_types.is_empty() {
         let names: Vec<String> = custom_with_instances
             .iter()
             .take(5)
@@ -420,11 +467,27 @@ pub fn proxy_warning_text(
             names.join("、")
         ));
     }
-    let head = format!(
-        "检测到{}，这类对象不产生可计量几何，可能漏量（墙/门窗等可能缺失）",
-        parts.join("、")
+    let lost_desc = format!(
+        "仍丢失 {} 类构件（{}）",
+        proxy_lost_types.len(),
+        proxy_lost_types.join("、")
     );
-    if !tangent_classes.is_empty() || total_proxy > 0 {
+    let head = if proxy_extracted_count > 0 {
+        format!(
+            "已提取 {proxy_extracted_count} 个代理图形可计量；{lost_desc}，这类对象不产生可计量几何，可能漏量"
+        )
+    } else if !proxy_lost_types.is_empty() {
+        format!(
+            "检测到{}，{lost_desc}，这类对象不产生可计量几何，可能漏量（墙/门窗等可能缺失）",
+            parts.join("、")
+        )
+    } else {
+        format!(
+            "检测到{}，这类对象不产生可计量几何，可能漏量（墙/门窗等可能缺失）",
+            parts.join("、")
+        )
+    };
+    if !tangent_classes.is_empty() || total_proxy > 0 || proxy_extracted_count > 0 {
         Some(format!(
             "{head}。处理办法：在天正建筑中打开该图纸，输入 LCZH（另存旧版/图形导出）转成 T3 格式 DXF 后重新导入；或在 AutoCAD 中加载天正插件后另存 DXF。"
         ))
@@ -478,13 +541,27 @@ fn detect_proxy_objects(drawing: &Drawing) -> ProxyDetection {
         .collect();
     let tangent_like = custom_classes.iter().any(|c| c.is_tangent_like)
         || proxy_entity_count + proxy_object_count > 0;
-    let warning = proxy_warning_text(proxy_entity_count, proxy_object_count, &custom_classes);
+    let proxy_lost_types = proxy::lost_type_labels(
+        custom_classes
+            .iter()
+            .filter(|c| c.instance_count > 0)
+            .map(|c| c.record_name.as_str()),
+    );
+    let warning = proxy_warning_text_with_extraction(
+        proxy_entity_count,
+        proxy_object_count,
+        &custom_classes,
+        0,
+        &proxy_lost_types,
+    );
     ProxyDetection {
         proxy_entity_count,
         proxy_object_count,
         custom_classes,
         tangent_like,
         warning,
+        proxy_extracted_count: 0,
+        proxy_lost_types,
     }
 }
 
@@ -817,8 +894,71 @@ impl CadDocument {
             tangent_like: d.custom_classes.iter().any(|c| c.is_tangent_like)
                 || d.proxy_entity_count + d.proxy_object_count > 0,
             warning: d.proxy_warning.clone(),
+            proxy_extracted_count: d.proxy_extracted_count,
+            proxy_lost_types: d.proxy_lost_types.clone(),
         }
     }
+}
+
+/// 尺度合理性警告：比例/单位疑似错误时给出中文警告（含数值与校准指引），
+/// 无异常返回空。判据（米制，经 `doc.scale` 换算）：
+/// - 主体图纸跨度（`effective_view_bounds` 长边）>500m 或 <0.5m；
+/// - 单位来源为推断且跨度异常（推断不可靠，须人工确认）；
+/// - 闭合环面积（`closed_regions.area_raw × scale²`）>1000m²
+///   （多半比例错误，或把图框/场地边界当房间）。
+/// 校准指引统一为：两点校准（量取已知长度两点）或手动设置单位。
+pub fn scale_sanity_warnings(doc: &CadDocument) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let scale = doc.scale;
+    if !scale.is_finite() || scale <= 0.0 {
+        warnings.push(format!(
+            "图纸比例异常（scale={scale}），面积/长度换算不可信；请用两点校准（量取已知长度两点）或手动设置单位后复核。"
+        ));
+        return warnings;
+    }
+    let b = doc.effective_view_bounds();
+    let w_m = (b.2 - b.0).abs() * scale;
+    let h_m = (b.3 - b.1).abs() * scale;
+    let span_m = w_m.max(h_m);
+    let span_abnormal = span_m > 500.0 || (span_m > 0.0 && span_m < 0.5);
+    if span_m > 500.0 {
+        warnings.push(format!(
+            "主体图纸跨度约 {span_m:.1}m（宽 {w_m:.1}m × 高 {h_m:.1}m，当前单位 {}、比例 scale={scale}），超过常见建筑尺度 500m，疑似单位/比例错误；请用两点校准（量取已知长度两点）或手动设置单位后复核面积。",
+            doc.unit_label
+        ));
+    } else if span_m > 0.0 && span_m < 0.5 {
+        warnings.push(format!(
+            "主体图纸跨度仅约 {span_m:.3}m（宽 {w_m:.3}m × 高 {h_m:.3}m，当前单位 {}、比例 scale={scale}），小于常见建筑尺度 0.5m，疑似单位/比例错误（如米制图纸按 mm 换算）；请用两点校准（量取已知长度两点）或手动设置单位后复核面积。",
+            doc.unit_label
+        ));
+    }
+    if span_abnormal && doc.unit_source == UnitSource::Inferred {
+        warnings.push(format!(
+            "单位来源为按图幅推断（{}）且主体跨度异常（{span_m:.3}m），推断结果不可靠；请手动设置单位，或用两点校准确认比例后再计量。",
+            doc.unit_label
+        ));
+    }
+    let mut big_count = 0usize;
+    let mut big_max = 0.0f64;
+    let mut big_layer = String::new();
+    for stat in doc.layers.values() {
+        for region in &stat.closed_regions {
+            let area_m2 = region.area_raw * scale * scale;
+            if area_m2.is_finite() && area_m2 > 1000.0 {
+                big_count += 1;
+                if area_m2 > big_max {
+                    big_max = area_m2;
+                    big_layer = region.layer.clone();
+                }
+            }
+        }
+    }
+    if big_count > 0 {
+        warnings.push(format!(
+            "有 {big_count} 个闭合环面积超过 1000m²（最大 {big_max:.1}m²，图层「{big_layer}」），疑似比例错误或把图框/场地边界当房间；请用两点校准或手动设置单位复核，勿直接计入工程量。"
+        ));
+    }
+    warnings
 }
 
 fn classify_layer_semantic(
@@ -1133,28 +1273,173 @@ fn brief_output(out: &std::process::Output) -> String {
     parts.join(" | ")
 }
 
+/// 代理提取旁路文件路径：`<dxf 文件名>.proxy.json`，与临时 DXF 同目录。
+fn proxy_sidecar_path(dxf_path: &Path) -> PathBuf {
+    let mut name = dxf_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".proxy.json");
+    dxf_path.with_file_name(name)
+}
+
+/// 遍历 acadrust 文档中的自定义实体（天正等 Extended/Unknown），把其
+/// `common.graphic_data` 代理图形解码为标准 LWPOLYLINE/TEXT 注入文档
+/// （图层名加「-代理提取」后缀），随后写 DXF 时即成为可计量几何。
+/// 无 graphic_data 时 Arch 实体退回其已解码的 profiles 轮廓。
+/// 标准实体即使带 graphic_data 也不提取（已有标准几何，避免双份）。
+/// 返回提取统计与仍丢失的构件类型，供旁路文件传给 load 流程。
+fn extract_and_inject_proxy_graphics(
+    doc: &mut acadrust::CadDocument,
+) -> proxy::ProxyExtractionSidecar {
+    use acadrust::entities::{
+        EntityType as AcadEntityType, ExtendedEntityData, LwPolyline, Text as AcadText,
+    };
+    use acadrust::types::{Vector2, Vector3};
+    use proxy::ExtractedProxyGraphic;
+
+    let mut extracted: Vec<ExtractedProxyGraphic> = Vec::new();
+    let mut lost_names: Vec<String> = Vec::new();
+    let mut extracted_entities = 0usize;
+    let mut lost_entities = 0usize;
+    for entity in doc.entities() {
+        let (class_name, arch_profiles): (String, Option<Vec<Vec<Vector3>>>) = match entity {
+            AcadEntityType::Extended(e) => match &e.data {
+                ExtendedEntityData::Proxy(p) => (
+                    if p.dxf_subclass.trim().is_empty() {
+                        "ACAD_PROXY_ENTITY".to_string()
+                    } else {
+                        p.dxf_subclass.clone()
+                    },
+                    None,
+                ),
+                ExtendedEntityData::RegisteredClass(d) => (d.dxf_name.clone(), None),
+                ExtendedEntityData::Arch(d) => (d.dxf_name.clone(), Some(d.profiles.clone())),
+                _ => continue, // 标准扩展实体（相机/剖面等），非天正构件
+            },
+            AcadEntityType::Unknown(u) => (u.dxf_name.clone(), None),
+            _ => continue,
+        };
+        let layer = {
+            let l = entity.common().layer.trim();
+            if l.is_empty() {
+                "0".to_string()
+            } else {
+                l.to_string()
+            }
+        };
+        let mut items = match &entity.common().graphic_data {
+            Some(data) if !data.is_empty() => proxy::decode_proxy_graphics(data, &layer),
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            if let Some(profiles) = arch_profiles {
+                for profile in profiles {
+                    let pts: Vec<(f64, f64)> = profile
+                        .iter()
+                        .filter(|pt| pt.x.is_finite() && pt.y.is_finite())
+                        .map(|pt| (pt.x, pt.y))
+                        .collect();
+                    if pts.len() >= 2 {
+                        let closed = pts.len() >= 4
+                            && (pts.first().unwrap().0 - pts.last().unwrap().0).abs() <= 1e-9
+                            && (pts.first().unwrap().1 - pts.last().unwrap().1).abs() <= 1e-9;
+                        let pts = if closed {
+                            pts[..pts.len() - 1].to_vec()
+                        } else {
+                            pts
+                        };
+                        items.push(ExtractedProxyGraphic::Polyline {
+                            layer: format!("{layer}{}", proxy::PROXY_EXTRACTED_LAYER_SUFFIX),
+                            pts,
+                            closed,
+                        });
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            lost_entities += 1;
+            lost_names.push(class_name);
+        } else {
+            extracted_entities += 1;
+            extracted.extend(items);
+        }
+    }
+
+    let mut injected = 0usize;
+    for item in extracted {
+        let ok = match item {
+            ExtractedProxyGraphic::Polyline { layer, pts, closed } => {
+                let mut pl =
+                    LwPolyline::from_points(pts.iter().map(|&(x, y)| Vector2::new(x, y)).collect());
+                pl.is_closed = closed;
+                pl.common.layer = layer;
+                doc.add_entity(AcadEntityType::LwPolyline(pl)).is_ok()
+            }
+            ExtractedProxyGraphic::Text {
+                layer,
+                text,
+                x,
+                y,
+                height,
+            } => {
+                let mut t = AcadText::with_value(text, Vector3::new(x, y, 0.0)).with_height(height);
+                t.common.layer = layer;
+                doc.add_entity(AcadEntityType::Text(t)).is_ok()
+            }
+        };
+        if ok {
+            injected += 1;
+        }
+    }
+    proxy::ProxyExtractionSidecar {
+        extracted_count: injected,
+        extracted_entities,
+        lost_entities,
+        lost_types: proxy::lost_type_labels(lost_names.iter().map(|n| n.as_str())),
+    }
+}
+
 /// 内置纯 Rust DWG 转换（acadrust）：无需 AutoCAD/ODA，DWG R12-R2018+ -> DXF。
-/// 天正等自定义对象可能只保留代理图形或丢失，失败时由调用方回退外部转换。
+/// 天正等自定义实体先做代理图形提取：解码 graphic_data 为标准
+/// LWPOLYLINE/TEXT 注入后再写 DXF（图层带「-代理提取」后缀），
+/// 提取统计经旁路文件 `<dxf>.proxy.json` 传给 load 流程合并诊断，
+/// 避免 load 再从 DXF 代理实体重复提取导致双份计量。
 fn convert_dwg_builtin(dwg_path: &Path, out_dxf: &Path, log: &mut Vec<String>) -> bool {
     let dwg_owned = dwg_path.to_path_buf();
     let out_owned = out_dxf.to_path_buf();
     // 解析器面对损坏/非标文件可能 panic，捕获后回退外部路径，不拖垮应用
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        move || -> Result<usize, String> {
+        move || -> Result<(usize, proxy::ProxyExtractionSidecar), String> {
             let mut reader =
                 acadrust::DwgReader::from_file(&dwg_owned).map_err(|e| e.to_string())?;
-            let doc = reader.read().map_err(|e| e.to_string())?;
+            let mut doc = reader.read().map_err(|e| e.to_string())?;
+            let sidecar = extract_and_inject_proxy_graphics(&mut doc);
             let n = doc.entities().count();
             acadrust::DxfWriter::new(&doc)
                 .write_to_file(&out_owned)
                 .map_err(|e| e.to_string())?;
-            Ok(n)
+            if sidecar.extracted_count > 0 || sidecar.lost_entities > 0 {
+                if let Ok(json) = serde_json::to_string(&sidecar) {
+                    let _ = std::fs::write(proxy_sidecar_path(&out_owned), json);
+                }
+            }
+            Ok((n, sidecar))
         },
     ));
     match result {
-        Ok(Ok(n)) if out_dxf.exists() => {
+        Ok(Ok((n, sidecar))) if out_dxf.exists() => {
             log.push(format!(
-                "[内置 acadrust] DWG 解析成功，实体 {n} 个，已写出 DXF"
+                "[内置 acadrust] DWG 解析成功，实体 {n} 个，已写出 DXF；代理图形提取 {} 个（{} 个自定义实体成功、{} 个仍丢失{}）",
+                sidecar.extracted_count,
+                sidecar.extracted_entities,
+                sidecar.lost_entities,
+                if sidecar.lost_types.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{}", sidecar.lost_types.join("、"))
+                }
             ));
             true
         }
@@ -1182,6 +1467,8 @@ pub fn convert_dwg_to_temp_dxf(dwg_path: &Path) -> Result<(PathBuf, String), Str
         .unwrap_or("drawing");
     let out_dxf = temp_dir.join(format!("{stem}_converted.dxf"));
     let _ = std::fs::remove_file(&out_dxf);
+    // 清掉上次的代理提取旁路文件，防止外部转换成功时误读旧统计
+    let _ = std::fs::remove_file(proxy_sidecar_path(&out_dxf));
     let mut log: Vec<String> = Vec::new();
 
     // 0) 内置纯 Rust 转换（无 AutoCAD 也能导入 DWG）
@@ -1387,6 +1674,20 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let drawing = Drawing::load_file(&dxf_path)
         .map_err(|e| format!("DXF 解析失败（建议在 AutoCAD 中另存为 2013/2018 DXF）: {e}"))?;
 
+    // DWG 内置转换已把代理图形提取为标准实体注入 DXF，并写旁路统计；
+    // 有旁路文件时不再从 DXF 代理实体重复提取（防双份计量）。
+    // 直接导入 DXF（或外部转换）无旁路文件，走下方 310 组码解码。
+    let proxy_sidecar: Option<proxy::ProxyExtractionSidecar> = if ext == "dwg" {
+        std::fs::read_to_string(proxy_sidecar_path(&dxf_path))
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+    } else {
+        None
+    };
+    let mut proxy_extracted_items: Vec<proxy::ExtractedProxyGraphic> = Vec::new();
+    let mut proxy_extracted_entities = 0usize;
+    let mut proxy_lost_entities = 0usize;
+
     let mut primitives = Vec::new();
     let mut block_instances: Vec<BlockInstance> = Vec::new();
     let mut text_items: Vec<CadTextItem> = Vec::new();
@@ -1588,12 +1889,92 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
                     });
                 }
             }
-            // 天正等自定义实体的代理图形：单独计数并警告，不产生可计量几何
-            EntityType::ProxyEntity(_) => {
+            // 天正等自定义实体的代理图形：单独计数；dxf crate 的
+            // ProxyEntity 带 graphics_data_string（组码 310 拼接的代理
+            // 图形字节），可解码出多段线/文字转为可计量几何（循环后合并）。
+            // DWG 内置转换已注入提取结果（旁路文件）时跳过，防双份。
+            EntityType::ProxyEntity(proxy_entity) => {
                 diag.proxy_entity_count += 1;
+                if proxy_sidecar.is_none() {
+                    // graphics_data_string 为多个 310 分块，拼接后才是完整字节
+                    let graphics_bytes: Vec<u8> = proxy_entity
+                        .graphics_data_string
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    let items = if graphics_bytes.is_empty() {
+                        Vec::new()
+                    } else {
+                        proxy::decode_proxy_graphics(&graphics_bytes, &layer_name)
+                    };
+                    if items.is_empty() {
+                        proxy_lost_entities += 1;
+                    } else {
+                        proxy_extracted_entities += 1;
+                        proxy_extracted_items.extend(items);
+                    }
+                }
             }
             _ => {
                 diag.unsupported_count += 1;
+            }
+        }
+    }
+
+    // 合并 DXF 代理图形提取结果进 primitives/layers/诊断（与标准
+    // LWPOLYLINE/TEXT 同等计量，图层带「-代理提取」后缀标明来源）
+    let dxf_proxy_extracted_count = proxy_extracted_items.len();
+    for item in proxy_extracted_items {
+        match item {
+            proxy::ExtractedProxyGraphic::Polyline { layer, pts, closed } => {
+                if pts.len() < 2 {
+                    continue;
+                }
+                for &(x, y) in &pts {
+                    expand_pt(x, y);
+                }
+                let (peri, area) = calc_poly_metrics(&pts, closed);
+                let stat = layers.entry(layer.clone()).or_insert_with(|| LayerStat {
+                    layer_name: layer.clone(),
+                    visible: true,
+                    ..Default::default()
+                });
+                stat.entity_count += 1;
+                stat.total_length_raw += peri;
+                diag.geometry_count += 1;
+                if closed && area > 1e-6 {
+                    diag.closed_count += 1;
+                    stat.closed_regions.push(ClosedRegionItem::new(
+                        layer.clone(),
+                        area,
+                        peri,
+                        polygon_centroid(&pts),
+                        points_bounds(&pts),
+                    ));
+                }
+                primitives.push(CadPrimitive::Polyline {
+                    layer,
+                    pts,
+                    closed,
+                    color_idx: 7,
+                });
+            }
+            proxy::ExtractedProxyGraphic::Text {
+                layer, text, x, y, ..
+            } => {
+                let stat = layers.entry(layer.clone()).or_insert_with(|| LayerStat {
+                    layer_name: layer.clone(),
+                    visible: true,
+                    ..Default::default()
+                });
+                stat.entity_count += 1;
+                stat.text_count += 1;
+                diag.text_count += 1;
+                let text = clean_cad_text(&text);
+                if !text.is_empty() && text_items.len() < MAX_CAD_TEXT_ITEMS {
+                    text_items.push(CadTextItem { layer, text, x, y });
+                }
             }
         }
     }
@@ -1636,16 +2017,56 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         proxy.proxy_entity_count = proxy.proxy_entity_count.max(text_entity);
         proxy.proxy_object_count = proxy.proxy_object_count.max(text_object);
         proxy.tangent_like = proxy.tangent_like || proxy.has_proxy();
-        proxy.warning = proxy_warning_text(
-            proxy.proxy_entity_count,
-            proxy.proxy_object_count,
-            &proxy.custom_classes,
-        );
     }
+    // 合并代理图形提取结果：DWG 内置转换走旁路统计（注入的实体已在
+    // primitives 中），DXF 直接导入走 310 解码统计。仍丢失类型：
+    // 旁路文件直接给出；DXF 侧无法按类对应代理实体，有未提取的代理
+    // 实体/对象（或完全未提取而有带实例自定义类）时，带实例的自定义
+    // 类全部记为丢失（中文映射），无类登记时记「代理对象」。
+    if let Some(sidecar) = &proxy_sidecar {
+        proxy.proxy_extracted_count = sidecar.extracted_count;
+        proxy.proxy_lost_types = sidecar.lost_types.clone();
+    } else {
+        proxy.proxy_extracted_count = dxf_proxy_extracted_count;
+        let unextracted = proxy_lost_entities.max(
+            proxy
+                .proxy_entity_count
+                .saturating_sub(proxy_extracted_entities),
+        );
+        let has_loss = unextracted > 0
+            || proxy.proxy_object_count > 0
+            || (proxy.proxy_extracted_count == 0
+                && proxy.custom_classes.iter().any(|c| c.instance_count > 0));
+        proxy.proxy_lost_types = if has_loss {
+            let labels = proxy::lost_type_labels(
+                proxy
+                    .custom_classes
+                    .iter()
+                    .filter(|c| c.instance_count > 0)
+                    .map(|c| c.record_name.as_str()),
+            );
+            if labels.is_empty() && proxy.has_proxy() {
+                vec!["代理对象".to_string()]
+            } else {
+                labels
+            }
+        } else {
+            Vec::new()
+        };
+    }
+    proxy.warning = proxy_warning_text_with_extraction(
+        proxy.proxy_entity_count,
+        proxy.proxy_object_count,
+        &proxy.custom_classes,
+        proxy.proxy_extracted_count,
+        &proxy.proxy_lost_types,
+    );
     diag.proxy_entity_count = proxy.proxy_entity_count;
     diag.proxy_object_count = proxy.proxy_object_count;
     diag.custom_classes = proxy.custom_classes.clone();
     diag.proxy_warning = proxy.warning.clone();
+    diag.proxy_extracted_count = proxy.proxy_extracted_count;
+    diag.proxy_lost_types = proxy.proxy_lost_types.clone();
 
     let final_note = if let Some(warning) = &proxy.warning {
         format!("{note}；{unit_note}（警告：{warning}）")
@@ -5092,6 +5513,270 @@ mod tests {
         assert!(restored.diagnostics.custom_classes.is_empty());
         assert!(restored.diagnostics.proxy_warning.is_none());
         assert!(!restored.proxy_detection().needs_attention());
+    }
+
+    #[test]
+    fn scale_sanity_warnings_cases() {
+        // 示例图（9m×4.2m，手动单位，闭合环 <1000m²）-> 无警告
+        let doc = build_demo_drawing();
+        assert!(
+            scale_sanity_warnings(&doc).is_empty(),
+            "{:?}",
+            scale_sanity_warnings(&doc)
+        );
+
+        // 跨度 >500m + 推断单位：两条警告，含数值与校准指引
+        let mut doc = build_demo_drawing();
+        doc.view_bounds = Some((0.0, 0.0, 600_000.0, 10_000.0)); // 600m × 10m
+        doc.unit_source = UnitSource::Inferred;
+        let w = scale_sanity_warnings(&doc);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].contains("600.0m") && w[0].contains("两点校准") && w[0].contains("手动设置单位"),
+            "{}",
+            w[0]
+        );
+        assert!(
+            w[1].contains("推断") && w[1].contains("手动设置单位"),
+            "{}",
+            w[1]
+        );
+
+        // 跨度 <0.5m（米制图纸按 mm 换算的典型症状）
+        let mut doc = build_demo_drawing();
+        doc.view_bounds = Some((0.0, 0.0, 9.0, 4.2)); // scale=0.001 -> 9mm
+        let w = scale_sanity_warnings(&doc);
+        assert!(
+            w.iter()
+                .any(|x| x.contains("0.5m") && x.contains("两点校准")),
+            "{w:?}"
+        );
+
+        // 闭合环面积 >1000m²：含最大面积与图层
+        let mut doc = build_demo_drawing();
+        doc.layers
+            .get_mut("ROOM")
+            .unwrap()
+            .closed_regions
+            .push(ClosedRegionItem::new(
+                "ROOM".into(),
+                1_500_000_000.0, // ×0.001² = 1500m²
+                160_000.0,
+                (0.0, 0.0),
+                (0.0, 0.0, 50_000.0, 30_000.0),
+            ));
+        let w = scale_sanity_warnings(&doc);
+        assert!(
+            w.iter().any(|x| x.contains("1500.0m²")
+                && x.contains("ROOM")
+                && x.contains("勿直接计入工程量")),
+            "{w:?}"
+        );
+
+        // 比例非法
+        let mut doc = build_demo_drawing();
+        doc.scale = 0.0;
+        let w = scale_sanity_warnings(&doc);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("比例异常"), "{}", w[0]);
+    }
+
+    #[test]
+    fn proxy_warning_with_extraction_text() {
+        let tangent = vec![CustomClassInfo {
+            record_name: "TCH_WALL".into(),
+            class_name: "TDbWall".into(),
+            application_name: "Tangent".into(),
+            instance_count: 32,
+            is_entity: true,
+            is_tangent_like: true,
+        }];
+        // 已提取且无丢失
+        let w = proxy_warning_text_with_extraction(32, 0, &tangent, 32, &[]).unwrap();
+        assert!(
+            w.contains("已提取 32 个代理图形") && w.contains("可计量"),
+            "{w}"
+        );
+        // 已提取但仍丢失
+        let lost = vec!["门(TCH_DOOR)".to_string(), "窗(TCH_WINDOW)".to_string()];
+        let w = proxy_warning_text_with_extraction(33, 0, &tangent, 30, &lost).unwrap();
+        assert!(w.contains("已提取 30 个代理图形可计量"), "{w}");
+        assert!(
+            w.contains("仍丢失 2 类构件") && w.contains("门(TCH_DOOR)"),
+            "{w}"
+        );
+        assert!(w.contains("LCZH"), "{w}");
+        // 未提取 + 丢失清单
+        let lost = vec!["墙体(TCH_WALL)".to_string()];
+        let w = proxy_warning_text_with_extraction(32, 1, &tangent, 0, &lost).unwrap();
+        assert!(w.contains("仍丢失 1 类构件（墙体(TCH_WALL)）"), "{w}");
+        assert!(w.contains("LCZH"), "{w}");
+        // 无代理无提取 -> None
+        assert!(proxy_warning_text_with_extraction(0, 0, &[], 0, &[]).is_none());
+    }
+
+    #[test]
+    fn load_dxf_proxy_graphics_extracted() {
+        // DXF 代理实体带 310 代理图形（闭合矩形 type-6 + 文字）：
+        // 应提取为可计量多段线/文字，诊断记提取数、无丢失类型
+        use acadrust::entities::{ProxyGraphicRecord, ProxyGraphics, ProxyUnicodeText};
+        use acadrust::types::Vector3;
+        let mut payload = (5u32).to_le_bytes().to_vec();
+        for (x, y) in [
+            (0.0f64, 0.0f64),
+            (4000.0, 0.0),
+            (4000.0, 3000.0),
+            (0.0, 3000.0),
+            (0.0, 0.0),
+        ] {
+            payload.extend_from_slice(&x.to_le_bytes());
+            payload.extend_from_slice(&y.to_le_bytes());
+            payload.extend_from_slice(&0.0f64.to_le_bytes());
+        }
+        let graphics = ProxyGraphics {
+            records: vec![
+                ProxyGraphicRecord::Unknown {
+                    record_type: 6,
+                    data: payload,
+                },
+                ProxyGraphicRecord::UnicodeText(ProxyUnicodeText {
+                    position: Vector3::new(100.0, 100.0, 0.0),
+                    normal: Vector3::new(0.0, 0.0, 1.0),
+                    direction: Vector3::new(1.0, 0.0, 0.0),
+                    height: 250.0,
+                    width_factor: 0.8,
+                    oblique_angle: 0.0,
+                    text: "墙体".into(),
+                }),
+            ],
+        };
+        let bytes = graphics.encode().expect("encode proxy graphics");
+        let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        let text = format!(
+            concat!(
+                "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  0\nENDSEC\n",
+                "  0\nSECTION\n  2\nCLASSES\n",
+                "  0\nCLASS\n  1\nTCH_WALL\n  2\nTDbWall\n  3\nTangent\n 90\n     0\n 91\n     1\n280\n     0\n281\n     1\n",
+                "  0\nENDSEC\n",
+                "  0\nSECTION\n  2\nTABLES\n  0\nENDSEC\n",
+                "  0\nSECTION\n  2\nBLOCKS\n  0\nENDSEC\n",
+                "  0\nSECTION\n  2\nENTITIES\n",
+                "  0\nACAD_PROXY_ENTITY\n  5\n2A\n330\n1F\n100\nAcDbEntity\n  8\nWALL\n100\nAcDbProxyEntity\n 90\n   498\n 91\n   500\n 92\n{size}\n310\n{hex}\n 93\n     0\n 94\n     0\n",
+                "  0\nENDSEC\n  0\nEOF\n",
+            ),
+            size = bytes.len(),
+            hex = hex,
+        );
+        let path = std::env::temp_dir().join("gcsp_proxy_graphics_test.dxf");
+        std::fs::write(&path, text).unwrap();
+        let doc = load_cad_file(&path).expect("load proxy graphics dxf");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(doc.diagnostics.proxy_entity_count, 1);
+        assert_eq!(
+            doc.diagnostics.proxy_extracted_count, 2,
+            "{:?}",
+            doc.diagnostics
+        );
+        assert!(
+            doc.diagnostics.proxy_lost_types.is_empty(),
+            "{:?}",
+            doc.diagnostics.proxy_lost_types
+        );
+        let warning = doc.diagnostics.proxy_warning.clone().expect("warning");
+        assert!(warning.contains("已提取 2 个代理图形"), "{warning}");
+        // 提取多段线在 WALL-代理提取 层、闭合、面积 12m²（4m×3m，mm 图纸）
+        let stat = &doc.layers["WALL-代理提取"];
+        assert_eq!(stat.closed_regions.len(), 1);
+        assert!((stat.closed_regions[0].area_raw - 12_000_000.0).abs() < 1e-6);
+        assert!(doc.primitives.iter().any(|p| matches!(
+            p,
+            CadPrimitive::Polyline { layer, closed: true, .. } if layer == "WALL-代理提取"
+        )));
+        assert!(
+            doc.text_items
+                .iter()
+                .any(|t| t.text == "墙体" && t.layer == "WALL-代理提取")
+        );
+        let det = doc.proxy_detection();
+        assert_eq!(det.proxy_extracted_count, 2);
+        assert!(det.proxy_lost_types.is_empty());
+    }
+
+    #[test]
+    fn dwg_proxy_graphics_injected_as_standard_entities() {
+        // acadrust 文档：一个带 graphic_data 的天正墙（应注入 LWPOLYLINE）
+        // + 一个无 graphic_data 的天正门（记丢失类型）
+        use acadrust::entities::{
+            EntityCommon, EntityType as AcadEntityType, ExtendedEntity, ExtendedEntityData,
+            ProxyGraphicRecord, ProxyGraphics, RegisteredClassEntityData,
+        };
+        let mut payload = (5u32).to_le_bytes().to_vec();
+        for (x, y) in [
+            (0.0f64, 0.0f64),
+            (3600.0, 0.0),
+            (3600.0, 240.0),
+            (0.0, 240.0),
+            (0.0, 0.0),
+        ] {
+            payload.extend_from_slice(&x.to_le_bytes());
+            payload.extend_from_slice(&y.to_le_bytes());
+            payload.extend_from_slice(&0.0f64.to_le_bytes());
+        }
+        let graphics = ProxyGraphics {
+            records: vec![ProxyGraphicRecord::Unknown {
+                record_type: 6,
+                data: payload,
+            }],
+        };
+        let make_custom = |name: &str, layer: &str, graphic: Option<Vec<u8>>| {
+            let mut common = EntityCommon::new();
+            common.layer = layer.to_string();
+            common.graphic_data = graphic;
+            AcadEntityType::Extended(Box::new(ExtendedEntity {
+                common,
+                data: ExtendedEntityData::RegisteredClass(RegisteredClassEntityData {
+                    dxf_name: name.to_string(),
+                    cpp_class_name: String::new(),
+                    properties: Vec::new(),
+                    payload: acadrust::objects::ProxyPayload::from_bytes(&[]),
+                    object_ids: Vec::new(),
+                }),
+            }))
+        };
+        let mut doc = acadrust::CadDocument::new();
+        doc.add_entity(make_custom("TCH_WALL", "WALL", graphics.encode()))
+            .unwrap();
+        doc.add_entity(make_custom("TCH_DOOR", "DOOR", None))
+            .unwrap();
+        let sidecar = extract_and_inject_proxy_graphics(&mut doc);
+        assert_eq!(sidecar.extracted_count, 1);
+        assert_eq!(sidecar.extracted_entities, 1);
+        assert_eq!(sidecar.lost_entities, 1);
+        assert_eq!(sidecar.lost_types, vec!["门(TCH_DOOR)".to_string()]);
+        let injected: Vec<_> = doc
+            .entities()
+            .filter_map(|e| match e {
+                AcadEntityType::LwPolyline(pl) => Some(pl),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].common.layer, "WALL-代理提取");
+        assert!(injected[0].is_closed);
+        assert_eq!(injected[0].vertices.len(), 4);
+    }
+
+    #[test]
+    fn old_json_proxy_extraction_defaults() {
+        // 旧 .gcsp 诊断无提取字段 -> 默认 0/空
+        let doc = build_demo_drawing();
+        let mut v: serde_json::Value = serde_json::from_str(&doc.to_json().unwrap()).unwrap();
+        let diag = v["diagnostics"].as_object_mut().unwrap();
+        diag.remove("proxy_extracted_count");
+        diag.remove("proxy_lost_types");
+        let restored = CadDocument::from_json(&v.to_string()).unwrap();
+        assert_eq!(restored.diagnostics.proxy_extracted_count, 0);
+        assert!(restored.diagnostics.proxy_lost_types.is_empty());
     }
 
     #[test]

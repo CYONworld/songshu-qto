@@ -9,7 +9,7 @@ use gcsp_cad::{
     count_blocks, detect_geometry_candidates, layer_bounds, load_cad_file, measure_closed_area_at,
     measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
     rebar_unit_weight_kg_per_m, region_global_number, render_cad_preview_png_with_blocks,
-    screen_to_world, snap_point, uncertain_items, view_transform,
+    scale_sanity_warnings, screen_to_world, snap_point, uncertain_items, view_transform,
 };
 use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::templates::{
@@ -65,6 +65,17 @@ const PARAM_PRESETS: [(&str, &str, &str, &str); 6] = [
 /// 导入诊断警告：天正/代理等不支持实体、或无几何时给出醒目提示与处理办法。
 /// 数据来自 gcsp-cad 的 ImportDiagnostics/uncertain_items，app 只负责展示。
 fn cad_import_warning(cad: &CadDocument) -> Option<String> {
+    let scale_warns = scale_sanity_warnings(cad);
+    let base = cad_import_warning_inner(cad);
+    match (base, scale_warns.is_empty()) {
+        (Some(b), false) => Some(format!("{b} ⚠ 尺度合理性：{}", scale_warns.join("；"))),
+        (Some(b), true) => Some(b),
+        (None, false) => Some(format!("⚠ 尺度合理性警告：{}", scale_warns.join("；"))),
+        (None, true) => None,
+    }
+}
+
+fn cad_import_warning_inner(cad: &CadDocument) -> Option<String> {
     let dg = &cad.diagnostics;
     let unsupported = dg.unsupported_count;
     let proxy_total = dg.proxy_entity_count + dg.proxy_object_count;
@@ -290,6 +301,9 @@ enum AppMsg {
     ApplyWizardToTree,
 
     PickImportCad,
+    /// beta.10 多图纸批量导入（文件对话框多选）
+    PickImportCadBatch,
+    CadBatchLoaded(Vec<Result<CadDocument, String>>),
     LoadDemoCad,
     CadLoaded(Result<CadDocument, String>),
     SelectSavedDrawing(usize),
@@ -357,6 +371,8 @@ enum AppMsg {
     CadReimportLoaded(Result<CadDocument, String>),
     ApplyHeldDiff,
     DismissDiffReport,
+    /// beta.10 导出图纸版本差异报告（Excel 概要+明细）
+    ExportDiffReport,
     ClearBlockExclusions,
     // beta.4 映射/自定义模板字段编辑 + 表头拖宽
     EditMappingField(usize, u8, String),
@@ -2071,7 +2087,13 @@ impl GcspApp {
             self.status_text = "请先导入图纸，再进行几何识别".into();
             return;
         };
-        let cands: Vec<GeoCandidate> = detect_geometry_candidates(cad);
+        let mut cands: Vec<GeoCandidate> = detect_geometry_candidates(cad);
+        // beta.10 按置信度降序，列表按高/中/低分组展示，真实图先核对高置信
+        cands.sort_by(|a: &GeoCandidate, b: &GeoCandidate| {
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         self.geo_checked = cands
             .iter()
             .map(|c: &GeoCandidate| c.confidence >= 0.60)
@@ -3775,6 +3797,47 @@ impl Component for GcspApp {
                     }
                 });
             }
+            AppMsg::PickImportCadBatch => {
+                context.spawn_background(|_| {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("批量导入图纸（可多选 .dwg / .dxf / .pdf）")
+                        .add_filter("CAD 图纸", &["dwg", "dxf", "pdf"])
+                        .pick_files();
+                    match picked {
+                        Some(paths) if !paths.is_empty() => {
+                            AppMsg::CadBatchLoaded(paths.iter().map(|p| load_cad_file(p)).collect())
+                        }
+                        _ => AppMsg::CadBatchLoaded(vec![Err("已取消批量导入".into())]),
+                    }
+                });
+            }
+            AppMsg::CadBatchLoaded(results) => {
+                let total = results.len();
+                let mut ok_names: Vec<String> = Vec::new();
+                let mut errs: Vec<String> = Vec::new();
+                for r in results {
+                    match r {
+                        Ok(cad) => {
+                            ok_names.push(cad.display_name.clone());
+                            // 逐张走单张导入流程（自动主体缩放/诊断横幅同单张），
+                            // 最后一张成为当前图纸；撤销栈每张一条可逐步回退
+                            self.update(AppMsg::CadLoaded(Ok(cad)), context);
+                        }
+                        Err(e) => errs.push(e),
+                    }
+                }
+                self.status_text = format!(
+                    "批量导入完成：共 {total} 个文件，成功 {} 张（{}），失败 {} 个{}。当前显示最后一张成功图纸，可在图纸集列表切换",
+                    ok_names.len(),
+                    ok_names.join("、"),
+                    errs.len(),
+                    if errs.is_empty() {
+                        String::new()
+                    } else {
+                        format!("：{}", errs.join("；"))
+                    }
+                );
+            }
             AppMsg::LoadDemoCad => {
                 self.update(AppMsg::CadLoaded(Ok(build_demo_drawing())), context);
             }
@@ -3818,7 +3881,7 @@ impl Component for GcspApp {
                 self.status_text = match &import_warn {
                     Some(w) => format!("已导入 [{d_id}] {d_name}，单位 {unit_txt}。{w}"),
                     None => format!(
-                        "已导入 [{d_id}] {d_name}，单位 {unit_txt}（已嵌入工程，保存 .gcsp 不丢失；右侧可填楼层/专业/图号/版本）"
+                        "已导入 [{d_id}] {d_name}，单位 {unit_txt}（已自动缩放至主体范围；已嵌入工程，保存 .gcsp 不丢失；右侧可填楼层/专业/图号/版本）"
                     ),
                 };
                 self.cad_doc = Some(cad);
@@ -4969,6 +5032,31 @@ impl Component for GcspApp {
                 );
             }
             AppMsg::CadReimportLoaded(Err(e)) => self.status_text = e,
+            AppMsg::ExportDiffReport => {
+                if self.diff_report.is_empty() {
+                    self.status_text =
+                        "当前无重导差异报告：先「重新导入(差异对比)」生成差异后再导出".into();
+                } else {
+                    let diffs = self.diff_report.clone();
+                    context.spawn_background(move |_| {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("导出图纸版本差异报告")
+                            .add_filter("Excel", &["xlsx"])
+                            .set_file_name("图纸版本差异报告.xlsx")
+                            .save_file();
+                        match picked {
+                            Some(path) => match gcsp_export::export_diff_report_xlsx(&diffs, &path)
+                            {
+                                Ok(()) => AppMsg::XlsxExported(Ok(path)),
+                                Err(e) => {
+                                    AppMsg::XlsxExported(Err(format!("差异报告导出失败: {e}")))
+                                }
+                            },
+                            None => AppMsg::XlsxExported(Err("已取消导出差异报告".into())),
+                        }
+                    });
+                }
+            }
             AppMsg::ApplyHeldDiff => {
                 if self.diff_held.is_empty() {
                     self.status_text = "无待确认的重导量测".into();
@@ -6547,6 +6635,7 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("⚙ 按构件生成计算式", pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("批量导入", pal.text_pri)).on_click(context.message(AppMsg::PickImportCadBatch)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("重新导入(差异对比)", pal.text_pri)).on_click(context.message(AppMsg::PickReimportCad)),
                             )),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
@@ -6665,7 +6754,18 @@ impl Component for GcspApp {
                                 .text("未识别到墙/柱/门/窗几何候选，详见状态栏提示")
                                 .foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
                         }
+                        let mut last_band: Option<&str> = None;
                         for (ai, cand) in self.geo_candidates.iter().take(100).enumerate() {
+                            let band = gcsp_cad::confidence_band(cand.confidence);
+                            if last_band != Some(band) {
+                                last_band = Some(band);
+                                let band_cnt = self.geo_candidates.iter()
+                                    .filter(|c: &&GeoCandidate| gcsp_cad::confidence_band(c.confidence) == band)
+                                    .count();
+                                items.push(TextBlock::new()
+                                    .text(format!("【置信度{band}】{band_cnt} 条{}", if band == "低" { "（默认不勾选，逐条定位核对后再选）" } else { "" }))
+                                    .foreground(fg_acc.clone()).font_size(12.0).into());
+                            }
                             let checked = self.geo_checked.get(ai).copied().unwrap_or(false);
                             let size_txt: String = match cand.kind {
                                 GeoKind::Wall => format!("长 {:.2}m · 厚 {:.2}m", cand.length_m, cand.width_m),
@@ -6980,6 +7080,8 @@ impl Component for GcspApp {
                                 .on_click(context.message(AppMsg::ApplyHeldDiff)),
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("关闭报告(保留旧值)", pal.text_pri))
                                 .on_click(context.message(AppMsg::DismissDiffReport)),
+                            Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("导出差异报告 Excel", pal.text_pri))
+                                .on_click(context.message(AppMsg::ExportDiffReport)),
                         )).into());
                         extract_items.push(round_card(pal.grp1_bg, pal.warn, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
@@ -7060,6 +7162,7 @@ impl Component for GcspApp {
                             TextBlock::new().text("① 导入 DWG / DXF / 矢量 PDF 图纸（扫描 PDF 不支持；或点击下方加载内置示例）\n② 确认图纸单位/比例（PDF 需两点校准或手动比例）并查看导入诊断\n③ 只对可计量图层/闭合环/图块执行取量入表（文字与标注默认排除）\n④ 图纸与来源引用自动随 .gcsp 保存，在计算书点「在图纸中定位」可随时高亮复核").foreground(fg_mut.clone()).font_size(13.0),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("导入 DWG / DXF / PDF 图纸", pal.text_acc)).on_click(context.message(AppMsg::PickImportCad)),
+                                    Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("批量导入(多选)", pal.text_pri)).on_click(context.message(AppMsg::PickImportCadBatch)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("加载示例图纸体验", pal.text_pri)).on_click(context.message(AppMsg::LoadDemoCad)),
                             )),
                         )),

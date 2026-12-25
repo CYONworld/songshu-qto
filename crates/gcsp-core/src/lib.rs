@@ -9,8 +9,9 @@ pub mod templates;
 
 pub use check::{check_project, Issue, IssueKind, IssueSeverity};
 pub use diff::{
-    apply_measurement_diff, apply_measurement_diff_at, diff_measurements, AffectedRow, DiffKind,
-    DiffRecord, MeasurementDiff, MAX_DIFF_RECORDS,
+    apply_measurement_diff, apply_measurement_diff_at, diff_measurements, diff_report_markdown,
+    diff_report_summary, AffectedRow, DiffKind, DiffRecord, DiffReportSummary, DiffTopChange,
+    DrawingDiffSummary, MeasurementDiff, DIFF_REPORT_TOP_LIMIT, MAX_DIFF_RECORDS,
 };
 pub use openings::{
     build_wall_deduction_formula, build_wall_row, detect_opening_overlaps, detect_wall_crossings,

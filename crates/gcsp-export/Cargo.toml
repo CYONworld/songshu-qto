@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 gcsp-core = { path = "../gcsp-core" }
 rust_xlsxwriter = "0.105"
+
+[dev-dependencies]
+# 测试读回 xlsx（zip）校验 sheet 名与内容
+zip = { version = "9", default-features = false, features = ["deflate"] }

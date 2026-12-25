@@ -1,7 +1,7 @@
 use gcsp_core::formula::{parse_formula, to_excel_formula};
 use gcsp_core::{
-    builtin_constants, evaluate_tree, parameter_vars, summarize_by_list_item, DiffRecord,
-    MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
+    builtin_constants, diff_report_summary, evaluate_tree, parameter_vars, summarize_by_list_item,
+    DiffRecord, DiffReportSummary, MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
 };
 
 /// 计算书 sheet 名（与清单 sheet 并存）。
@@ -16,6 +16,10 @@ pub const PARAMETER_SHEET_NAME: &str = "工程参数表";
 pub const AUDIT_SHEET_NAME: &str = "审计表";
 /// 差异记录 sheet 名：图纸重导差异（旧值/新值/差额/处理状态/受影响行）。
 pub const DIFF_SHEET_NAME: &str = "差异记录";
+/// 独立差异报告工作簿的概要 sheet 名（计数/按图纸分组/变化幅度 Top）。
+pub const DIFF_REPORT_SUMMARY_SHEET_NAME: &str = "差异概要";
+/// 独立差异报告工作簿的明细 sheet 名（逐条旧值/新值/差额/待确认/受影响行）。
+pub const DIFF_REPORT_DETAIL_SHEET_NAME: &str = "差异明细";
 
 /// 清单 sheet 的一行（按清单项聚合后）。
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +163,212 @@ pub fn export_to_xlsx_with_diffs(
     let extra: Vec<DiffRecord> =
         diffs.iter().map(|d| d.to_record("", d.can_auto_apply())).collect();
     export_impl(doc, &extra, path)
+}
+
+/// 独立导出图纸版本对比数量差异报告工作簿（概要 + 明细两个 sheet），
+/// 不依赖完整工程文档：概要含总数/新增/删除/变化/待确认计数、按图纸
+/// 分组与变化幅度 Top；明细逐条列旧值/新值/差额/变化%/处理状态/
+/// 待确认标记/受影响行。处理状态按是否可自动应用判定
+/// （可自动应用 / 待人工确认）。空差异也生成带占位行的工作簿。
+pub fn export_diff_report_xlsx(diffs: &[MeasurementDiff], path: &Path) -> Result<(), String> {
+    let summary = diff_report_summary(diffs);
+    let rows: Vec<(DiffRecord, &'static str)> = diffs
+        .iter()
+        .map(|d| {
+            let status = if d.can_auto_apply() { "可自动应用" } else { "待人工确认" };
+            (d.to_record("", d.can_auto_apply()), status)
+        })
+        .collect();
+    export_diff_report_impl(&summary, &rows, path)
+}
+
+/// 同 [`export_diff_report_xlsx`]，但输入工程内持久化的差异记录
+/// （保留记录时间/已生效状态/备注，概要按记录内容重新汇总）。
+pub fn export_diff_records_report_xlsx(records: &[DiffRecord], path: &Path) -> Result<(), String> {
+    let diffs: Vec<MeasurementDiff> = records
+        .iter()
+        .map(|r| MeasurementDiff {
+            measurement_id: r.measurement_id.clone(),
+            drawing_id: r.drawing_id.clone(),
+            label: r.label.clone(),
+            kind: r.kind,
+            old_value: r.old_value,
+            new_value: r.new_value,
+            delta: r.delta,
+            delta_percent: r.delta_percent,
+            old_unit: r.old_unit.clone(),
+            new_unit: r.new_unit.clone(),
+            unit_changed: r.unit_changed,
+            affected_rows: r.affected_rows.clone(),
+        })
+        .collect();
+    // 待确认以记录的 applied 为准（与 affected_rows 推导可能不一致时以留痕为准），
+    // 故概要的待确认数按记录重算，其余计数与 diffs 汇总一致。
+    let mut summary = diff_report_summary(&diffs);
+    summary.pending_confirm_count = records.iter().filter(|r| !r.applied).count();
+    for group in &mut summary.by_drawing {
+        group.pending_confirm_count = records
+            .iter()
+            .filter(|r| r.drawing_id == group.drawing_id && !r.applied)
+            .count();
+    }
+    let rows: Vec<(DiffRecord, &'static str)> =
+        records.iter().map(|r| (r.clone(), r.status_label())).collect();
+    export_diff_report_impl(&summary, &rows, path)
+}
+
+fn export_diff_report_impl(
+    summary: &DiffReportSummary,
+    rows: &[(DiffRecord, &'static str)],
+    path: &Path,
+) -> Result<(), String> {
+    let mut workbook = Workbook::new();
+    // 与 export_impl 相同的配色（标题/表头/分组/数量/警告/来源/状态）
+    let title_fmt = Format::new().set_bold().set_font_size(14).set_align(FormatAlign::Center);
+    let header_fmt = Format::new()
+        .set_bold().set_background_color(Color::RGB(0xEFF3F8)).set_font_color(Color::RGB(0x1E293B))
+        .set_border(FormatBorder::Thin).set_align(FormatAlign::Center).set_align(FormatAlign::VerticalCenter);
+    let grp_fmt = Format::new().set_bold().set_background_color(Color::RGB(0xE8EEF5)).set_border(FormatBorder::Thin);
+    let left_fmt = Format::new().set_border(FormatBorder::Thin).set_align(FormatAlign::Left);
+    let center_fmt = Format::new().set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+    let qty_fmt = Format::new().set_bold().set_font_color(Color::RGB(0x1D4ED8)).set_border(FormatBorder::Thin).set_num_format("0.000").set_align(FormatAlign::Right);
+    let count_fmt = Format::new().set_border(FormatBorder::Thin).set_num_format("0").set_align(FormatAlign::Right);
+    let pct_fmt = Format::new().set_border(FormatBorder::Thin).set_num_format("0.00").set_align(FormatAlign::Right);
+    let warn_fmt = Format::new().set_bold().set_font_color(Color::RGB(0xB45309)).set_background_color(Color::RGB(0xFEF3C7)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+    let source_fmt = Format::new().set_font_color(Color::RGB(0x1E40AF)).set_border(FormatBorder::Thin).set_align(FormatAlign::Left).set_text_wrap();
+    let ok_fmt = Format::new().set_font_color(Color::RGB(0x15803D)).set_background_color(Color::RGB(0xDCFCE7)).set_border(FormatBorder::Thin).set_align(FormatAlign::Center);
+
+    // ---- 概要 sheet：指标计数 + 按图纸分组 + 变化幅度 Top ----
+    let mut ws = Worksheet::new();
+    ws.set_name(DIFF_REPORT_SUMMARY_SHEET_NAME).map_err(|e| e.to_string())?;
+    ws.merge_range(0, 0, 0, 5, "图纸版本对比数量差异报告", &title_fmt).map_err(|e| e.to_string())?;
+    ws.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    for (col, w) in [36.0, 16.0, 14.0, 14.0, 14.0, 16.0].iter().enumerate() {
+        ws.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+    }
+    let mut r: u32 = 1;
+    ws.write_with_format(r, 0, "指标", &header_fmt).map_err(|e| e.to_string())?;
+    ws.write_with_format(r, 1, "数量", &header_fmt).map_err(|e| e.to_string())?;
+    r += 1;
+    for (name, count) in [
+        ("差异总数", summary.total),
+        ("新增", summary.added),
+        ("删除", summary.removed),
+        ("变化", summary.changed),
+        ("待人工确认", summary.pending_confirm_count),
+        ("单位变化", summary.unit_changed_count),
+        ("受影响计算行", summary.affected_row_count),
+    ] {
+        let name_fmt = if name == "待人工确认" && count > 0 { &warn_fmt } else { &left_fmt };
+        ws.write_with_format(r, 0, name, name_fmt).map_err(|e| e.to_string())?;
+        ws.write_with_format(r, 1, count as i64, &count_fmt).map_err(|e| e.to_string())?;
+        r += 1;
+    }
+    r += 1;
+    ws.merge_range(r, 0, r, 5, "按图纸分组", &grp_fmt).map_err(|e| e.to_string())?;
+    r += 1;
+    for (col, h) in ["图纸ID", "总数", "新增", "删除", "变化", "待确认"].iter().enumerate() {
+        ws.write_with_format(r, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    r += 1;
+    if summary.by_drawing.is_empty() {
+        ws.write_with_format(r, 0, "（无差异）", &left_fmt).map_err(|e| e.to_string())?;
+        r += 1;
+    }
+    for g in &summary.by_drawing {
+        let drawing = if g.drawing_id.trim().is_empty() { "（未标注图纸）" } else { g.drawing_id.as_str() };
+        ws.write_with_format(r, 0, drawing, &left_fmt).map_err(|e| e.to_string())?;
+        for (col, count) in [g.total, g.added, g.removed, g.changed, g.pending_confirm_count].iter().enumerate() {
+            let fmt = if col == 4 && *count > 0 { &warn_fmt } else { &count_fmt };
+            ws.write_with_format(r, (col + 1) as u16, *count as i64, fmt).map_err(|e| e.to_string())?;
+        }
+        r += 1;
+    }
+    r += 1;
+    ws.merge_range(r, 0, r, 5, "变化幅度 Top（按 |变化%| 降序）", &grp_fmt).map_err(|e| e.to_string())?;
+    r += 1;
+    for (col, h) in ["量测", "图纸ID", "类型", "差额", "变化%"].iter().enumerate() {
+        ws.write_with_format(r, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    r += 1;
+    if summary.top_changes.is_empty() {
+        ws.write_with_format(r, 0, "（无可计算百分比的变化）", &left_fmt).map_err(|e| e.to_string())?;
+        r += 1;
+    }
+    for t in &summary.top_changes {
+        ws.write_with_format(r, 0, t.label.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws.write_with_format(r, 1, t.drawing_id.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws.write_with_format(r, 2, t.kind.label(), &center_fmt).map_err(|e| e.to_string())?;
+        match t.delta {
+            Some(v) => ws.write_with_format(r, 3, v, &qty_fmt).map_err(|e| e.to_string())?,
+            None => ws.write_with_format(r, 3, "", &center_fmt).map_err(|e| e.to_string())?,
+        };
+        ws.write_with_format(r, 4, t.delta_percent, &pct_fmt).map_err(|e| e.to_string())?;
+        r += 1;
+    }
+    let _ = r;
+
+    // ---- 明细 sheet：逐条差异（列与差异记录 sheet 对齐，另加待确认列） ----
+    let mut ws_detail = Worksheet::new();
+    ws_detail.set_name(DIFF_REPORT_DETAIL_SHEET_NAME).map_err(|e| e.to_string())?;
+    ws_detail.merge_range(0, 0, 0, 16, "图纸版本对比数量差异明细", &title_fmt).map_err(|e| e.to_string())?;
+    ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    let headers = [
+        "序号", "记录时间", "量测ID", "图纸ID", "来源标签", "差异类型", "旧值", "新值",
+        "差额", "变化%", "旧单位", "新单位", "单位变化", "处理状态", "待确认", "受影响行", "备注",
+    ];
+    let widths = [7.0, 17.0, 15.0, 10.0, 32.0, 10.0, 13.0, 13.0, 13.0, 10.0, 9.0, 9.0, 10.0, 14.0, 11.0, 40.0, 26.0];
+    for (col, (h, w)) in headers.iter().zip(widths.iter()).enumerate() {
+        ws_detail.set_column_width(col as u16, *w).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(1, col as u16, *h, &header_fmt).map_err(|e| e.to_string())?;
+    }
+    ws_detail.set_row_height(1, 24).map_err(|e| e.to_string())?;
+    ws_detail.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
+    let mut d_row: u32 = 2;
+    if rows.is_empty() {
+        ws_detail.write_with_format(d_row, 0, "（无差异）", &left_fmt).map_err(|e| e.to_string())?;
+    }
+    for (i, (rec, status)) in rows.iter().enumerate() {
+        let pending = !rec.applied;
+        ws_detail.write_with_format(d_row, 0, (i + 1) as i64, &center_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 1, rec.recorded_at.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 2, rec.measurement_id.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 3, rec.drawing_id.as_str(), &center_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 4, rec.label.as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 5, rec.kind.label(), &center_fmt).map_err(|e| e.to_string())?;
+        for (col, value) in [(6u16, rec.old_value), (7, rec.new_value), (8, rec.delta)] {
+            match value {
+                Some(v) => ws_detail.write_with_format(d_row, col, v, &qty_fmt).map_err(|e| e.to_string())?,
+                None => ws_detail.write_with_format(d_row, col, "", &center_fmt).map_err(|e| e.to_string())?,
+            };
+        }
+        match rec.delta_percent {
+            Some(v) => ws_detail.write_with_format(d_row, 9, v, &pct_fmt).map_err(|e| e.to_string())?,
+            None => ws_detail.write_with_format(d_row, 9, "", &center_fmt).map_err(|e| e.to_string())?,
+        };
+        ws_detail.write_with_format(d_row, 10, rec.old_unit.as_deref().unwrap_or(""), &center_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 11, rec.new_unit.as_deref().unwrap_or(""), &center_fmt).map_err(|e| e.to_string())?;
+        if rec.unit_changed {
+            ws_detail.write_with_format(d_row, 12, "⚠ 是", &warn_fmt).map_err(|e| e.to_string())?;
+        } else {
+            ws_detail.write_with_format(d_row, 12, "否", &center_fmt).map_err(|e| e.to_string())?;
+        }
+        let state_fmt = if pending { &warn_fmt } else { &ok_fmt };
+        ws_detail.write_with_format(d_row, 13, *status, state_fmt).map_err(|e| e.to_string())?;
+        if pending {
+            ws_detail.write_with_format(d_row, 14, "⚠ 待确认", &warn_fmt).map_err(|e| e.to_string())?;
+        } else {
+            ws_detail.write_with_format(d_row, 14, "—", &center_fmt).map_err(|e| e.to_string())?;
+        }
+        ws_detail.write_with_format(d_row, 15, diff_affected_rows_text(rec).as_str(), &source_fmt).map_err(|e| e.to_string())?;
+        ws_detail.write_with_format(d_row, 16, rec.note.as_str(), &left_fmt).map_err(|e| e.to_string())?;
+        d_row += 1;
+    }
+
+    workbook.push_worksheet(ws);
+    workbook.push_worksheet(ws_detail);
+    workbook.save(path).map_err(|e| format!("保存差异报告 Excel 失败: {e}"))?;
+    Ok(())
 }
 
 fn export_impl(doc: &ProjectDoc, extra_diff_records: &[DiffRecord], path: &Path) -> Result<(), String> {
@@ -635,5 +845,92 @@ mod tests {
         let path3 = std::env::temp_dir().join("gcsp_export_empty_audit_test.xlsx");
         export_to_xlsx(&empty, &path3).expect("export empty doc");
         assert!(std::fs::metadata(&path3).unwrap().len() > 1000);
+    }
+
+    /// 读回 xlsx（zip）中某个条目的文本内容。
+    fn xlsx_entry_text(path: &Path, entry: &str) -> String {
+        use std::io::Read;
+        let file = std::fs::File::open(path).expect("xlsx exists");
+        let mut zip = zip::ZipArchive::new(file).expect("xlsx is a zip");
+        let mut text = String::new();
+        zip.by_name(entry)
+            .unwrap_or_else(|_| panic!("missing zip entry {entry}"))
+            .read_to_string(&mut text)
+            .expect("entry is utf8 xml");
+        text
+    }
+
+    #[test]
+    fn export_diff_report_xlsx_summary_and_detail_sheets() {
+        use gcsp_core::{AffectedRow, DiffKind};
+        let manual_row = AffectedRow {
+            row_index: 1,
+            var_name: "M2".into(),
+            name: "手改行".into(),
+            manual_override: true,
+            locked: false,
+            review_status: ReviewStatus::ManualOverride,
+            requires_manual_confirm: true,
+        };
+        let diffs = vec![
+            MeasurementDiff {
+                measurement_id: "D01_M001".into(), drawing_id: "D01".into(),
+                label: "D01 客厅地面面积".into(), kind: DiffKind::Changed,
+                old_value: Some(20.0), new_value: Some(22.0),
+                delta: Some(2.0), delta_percent: Some(10.0),
+                old_unit: Some("m²".into()), new_unit: Some("m²".into()),
+                unit_changed: false, affected_rows: Vec::new(),
+            },
+            MeasurementDiff {
+                measurement_id: "D01_M002".into(), drawing_id: "D01".into(),
+                label: "D01 卧室地面面积".into(), kind: DiffKind::Changed,
+                old_value: Some(10.0), new_value: Some(11.0),
+                delta: Some(1.0), delta_percent: Some(10.0),
+                old_unit: Some("m²".into()), new_unit: Some("m²".into()),
+                unit_changed: false, affected_rows: vec![manual_row],
+            },
+            MeasurementDiff {
+                measurement_id: "D02_M001".into(), drawing_id: "D02".into(),
+                label: "D02 新增墙长".into(), kind: DiffKind::Added,
+                old_value: None, new_value: Some(5.0),
+                delta: None, delta_percent: None,
+                old_unit: None, new_unit: Some("m".into()),
+                unit_changed: false, affected_rows: Vec::new(),
+            },
+        ];
+        let path = std::env::temp_dir().join("gcsp_export_diff_report_test.xlsx");
+        export_diff_report_xlsx(&diffs, &path).expect("export diff report");
+        assert!(std::fs::metadata(&path).unwrap().len() > 1000);
+
+        // 读回 zip：workbook.xml 含概要+明细两个 sheet 名，且只有两个 sheet
+        let workbook_xml = xlsx_entry_text(&path, "xl/workbook.xml");
+        assert!(workbook_xml.contains(DIFF_REPORT_SUMMARY_SHEET_NAME), "{workbook_xml}");
+        assert!(workbook_xml.contains(DIFF_REPORT_DETAIL_SHEET_NAME), "{workbook_xml}");
+        assert_eq!(workbook_xml.matches("<sheet ").count(), 2, "{workbook_xml}");
+        // 共享字符串含概要指标、明细标签与待确认标记
+        let strings = xlsx_entry_text(&path, "xl/sharedStrings.xml");
+        for expected in ["差异总数", "待人工确认", "按图纸分组", "变化幅度 Top", "D01 客厅地面面积", "⚠ 待确认", "手改行"] {
+            assert!(strings.contains(expected), "sharedStrings 缺 {expected}");
+        }
+
+        // 持久化记录入口：保留记录时间/状态/备注，待确认按 applied 判定
+        let mut record = diffs[1].to_record("2026-12-25 10:30", false);
+        record.note = "等设计确认".into();
+        let path2 = std::env::temp_dir().join("gcsp_export_diff_records_report_test.xlsx");
+        export_diff_records_report_xlsx(&[record], &path2).expect("export diff records report");
+        let workbook_xml = xlsx_entry_text(&path2, "xl/workbook.xml");
+        assert!(workbook_xml.contains(DIFF_REPORT_SUMMARY_SHEET_NAME));
+        assert!(workbook_xml.contains(DIFF_REPORT_DETAIL_SHEET_NAME));
+        let strings = xlsx_entry_text(&path2, "xl/sharedStrings.xml");
+        for expected in ["2026-12-25 10:30", "待人工确认", "等设计确认"] {
+            assert!(strings.contains(expected), "sharedStrings 缺 {expected}");
+        }
+
+        // 空差异：仍生成概要+明细两 sheet（占位行），不报错
+        let path3 = std::env::temp_dir().join("gcsp_export_diff_report_empty_test.xlsx");
+        export_diff_report_xlsx(&[], &path3).expect("export empty diff report");
+        let workbook_xml = xlsx_entry_text(&path3, "xl/workbook.xml");
+        assert_eq!(workbook_xml.matches("<sheet ").count(), 2);
+        assert!(xlsx_entry_text(&path3, "xl/sharedStrings.xml").contains("（无差异）"));
     }
 }

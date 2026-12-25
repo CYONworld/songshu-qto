@@ -5,7 +5,7 @@
 use crate::formula::{collect_vars, parse_formula};
 use crate::{MeasurementRecord, ProjectDoc, ReviewStatus, RowKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 工程内持久化的重导差异记录上限（超出丢弃最旧，防止 .gcsp 无限膨胀）。
 pub const MAX_DIFF_RECORDS: usize = 500;
@@ -148,6 +148,259 @@ impl DiffRecord {
     pub fn status_label(&self) -> &'static str {
         if self.applied { "已自动应用" } else { "待人工确认" }
     }
+}
+
+/// 差异报告「变化幅度 Top」最多列出的项数（按 |变化%| 降序）。
+pub const DIFF_REPORT_TOP_LIMIT: usize = 10;
+
+/// 单张图纸的差异计数（[`DiffReportSummary::by_drawing`] 的一项）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DrawingDiffSummary {
+    pub drawing_id: String,
+    pub total: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    /// 该图纸下待人工确认（人工覆盖/锁定行受影响）的差异数
+    pub pending_confirm_count: usize,
+}
+
+/// 变化幅度 Top 项（仅含可计算百分比的变化项）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffTopChange {
+    pub measurement_id: String,
+    pub drawing_id: String,
+    pub label: String,
+    pub kind: DiffKind,
+    pub delta: Option<f64>,
+    pub delta_percent: f64,
+}
+
+/// 图纸版本对比数量差异报告概要：总数/分类计数、待确认数、
+/// 按图纸分组计数与变化幅度 Top 项（供 Markdown/Excel 报告共用）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DiffReportSummary {
+    pub total: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    /// 待人工确认数（受人工覆盖/锁定行影响、不可自动应用）
+    pub pending_confirm_count: usize,
+    /// 单位发生变化的项数
+    pub unit_changed_count: usize,
+    /// 全部差异受影响的计算行总数（同一行被多条量测影响时重复计）
+    pub affected_row_count: usize,
+    /// 按 drawing_id 分组计数（按 drawing_id 升序，确定性输出）
+    pub by_drawing: Vec<DrawingDiffSummary>,
+    /// 变化幅度 Top（|delta_percent| 降序，最多 [`DIFF_REPORT_TOP_LIMIT`] 项；
+    /// 新增/删除/旧值为 0 无百分比者不入选）
+    pub top_changes: Vec<DiffTopChange>,
+}
+
+/// 汇总一批量测差异，生成报告概要（计数/按图纸分组/变化幅度 Top）。
+pub fn diff_report_summary(diffs: &[MeasurementDiff]) -> DiffReportSummary {
+    let mut summary = DiffReportSummary { total: diffs.len(), ..Default::default() };
+    let mut by_drawing: BTreeMap<&str, DrawingDiffSummary> = BTreeMap::new();
+    for d in diffs {
+        let pending = !d.can_auto_apply();
+        match d.kind {
+            DiffKind::Added => summary.added += 1,
+            DiffKind::Removed => summary.removed += 1,
+            DiffKind::Changed => summary.changed += 1,
+        }
+        if pending {
+            summary.pending_confirm_count += 1;
+        }
+        if d.unit_changed {
+            summary.unit_changed_count += 1;
+        }
+        summary.affected_row_count += d.affected_rows.len();
+        let entry = by_drawing.entry(d.drawing_id.as_str()).or_insert_with(|| DrawingDiffSummary {
+            drawing_id: d.drawing_id.clone(),
+            ..Default::default()
+        });
+        entry.total += 1;
+        match d.kind {
+            DiffKind::Added => entry.added += 1,
+            DiffKind::Removed => entry.removed += 1,
+            DiffKind::Changed => entry.changed += 1,
+        }
+        if pending {
+            entry.pending_confirm_count += 1;
+        }
+    }
+    summary.by_drawing = by_drawing.into_values().collect();
+
+    let mut top: Vec<DiffTopChange> = diffs
+        .iter()
+        .filter_map(|d| {
+            d.delta_percent.map(|p| DiffTopChange {
+                measurement_id: d.measurement_id.clone(),
+                drawing_id: d.drawing_id.clone(),
+                label: d.label.clone(),
+                kind: d.kind,
+                delta: d.delta,
+                delta_percent: p,
+            })
+        })
+        .collect();
+    top.sort_by(|a, b| {
+        b.delta_percent
+            .abs()
+            .partial_cmp(&a.delta_percent.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.measurement_id.cmp(&b.measurement_id))
+    });
+    top.truncate(DIFF_REPORT_TOP_LIMIT);
+    summary.top_changes = top;
+    summary
+}
+
+/// Markdown 表格单元格转义：竖线与换行不得破坏表格结构。
+fn md_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// 数值格式化：最多 4 位小数并去掉尾零（20 → "20"，22.6800 → "22.68"）。
+fn fmt_num(v: f64) -> String {
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".to_string() } else { s.to_string() }
+}
+
+fn fmt_value_unit(value: Option<f64>, unit: Option<&str>) -> String {
+    match value {
+        None => "—".to_string(),
+        Some(v) => match unit.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(u) => format!("{} {}", fmt_num(v), md_cell(u)),
+            None => fmt_num(v),
+        },
+    }
+}
+
+fn fmt_signed(value: Option<f64>) -> String {
+    match value {
+        None => "—".to_string(),
+        Some(v) if v > 0.0 => format!("+{}", fmt_num(v)),
+        Some(v) => fmt_num(v),
+    }
+}
+
+fn fmt_percent(value: Option<f64>) -> String {
+    match value {
+        None => "—".to_string(),
+        Some(v) => format!("{v:+.2}%"),
+    }
+}
+
+/// 受影响行文本：`行{下标+1} {名称}（人工覆盖/锁定）`，多行以「；」连接。
+fn affected_rows_text(rows: &[AffectedRow]) -> String {
+    if rows.is_empty() {
+        return "—".to_string();
+    }
+    rows.iter()
+        .map(|r| {
+            let mut flags = Vec::new();
+            if r.manual_override {
+                flags.push("人工覆盖");
+            }
+            if r.locked {
+                flags.push("锁定");
+            }
+            if flags.is_empty() {
+                format!("行{} {}", r.row_index + 1, md_cell(&r.name))
+            } else {
+                format!("行{} {}（{}）", r.row_index + 1, md_cell(&r.name), flags.join("/"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；")
+}
+
+/// 生成完整的图纸版本对比数量差异 Markdown 报告：
+/// 概要表 + 按图纸分组表 + 变化幅度 Top 表 + 明细表
+/// （量测/图纸/类型/旧值/新值/差值/百分比/受影响行/待确认标记）。
+/// `title` 为空时使用默认标题；无差异时明细表给出「无差异」说明行。
+pub fn diff_report_markdown(diffs: &[MeasurementDiff], title: &str) -> String {
+    let summary = diff_report_summary(diffs);
+    let title = if title.trim().is_empty() { "图纸版本对比数量差异报告" } else { title.trim() };
+    let mut out = String::new();
+    out.push_str(&format!("# {}\n\n", md_cell(title)));
+
+    out.push_str("## 概要\n\n");
+    out.push_str("| 指标 | 数量 |\n| --- | ---: |\n");
+    for (name, count) in [
+        ("差异总数", summary.total),
+        ("新增", summary.added),
+        ("删除", summary.removed),
+        ("变化", summary.changed),
+        ("待人工确认", summary.pending_confirm_count),
+        ("单位变化", summary.unit_changed_count),
+        ("受影响计算行", summary.affected_row_count),
+    ] {
+        out.push_str(&format!("| {name} | {count} |\n"));
+    }
+
+    out.push_str("\n## 按图纸分组\n\n");
+    out.push_str("| 图纸 | 总数 | 新增 | 删除 | 变化 | 待确认 |\n| --- | ---: | ---: | ---: | ---: | ---: |\n");
+    if summary.by_drawing.is_empty() {
+        out.push_str("| （无） | 0 | 0 | 0 | 0 | 0 |\n");
+    }
+    for g in &summary.by_drawing {
+        let drawing = if g.drawing_id.trim().is_empty() {
+            "（未标注图纸）".to_string()
+        } else {
+            md_cell(&g.drawing_id)
+        };
+        out.push_str(&format!(
+            "| {drawing} | {} | {} | {} | {} | {} |\n",
+            g.total, g.added, g.removed, g.changed, g.pending_confirm_count
+        ));
+    }
+
+    if !summary.top_changes.is_empty() {
+        out.push_str("\n## 变化幅度 Top\n\n");
+        out.push_str("| 量测 | 图纸 | 类型 | 差值 | 百分比 |\n| --- | --- | --- | ---: | ---: |\n");
+        for t in &summary.top_changes {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                md_cell(&t.label),
+                md_cell(&t.drawing_id),
+                t.kind.label(),
+                fmt_signed(t.delta),
+                fmt_percent(Some(t.delta_percent)),
+            ));
+        }
+    }
+
+    out.push_str("\n## 明细\n\n");
+    out.push_str(
+        "| 量测 | 图纸 | 类型 | 旧值 | 新值 | 差值 | 百分比 | 受影响行 | 待确认 |\n\
+         | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n",
+    );
+    if diffs.is_empty() {
+        out.push_str("| （无差异） | — | — | — | — | — | — | — | — |\n");
+    }
+    for d in diffs {
+        let label = if d.label.trim().is_empty() {
+            md_cell(&d.measurement_id)
+        } else {
+            format!("{}（{}）", md_cell(&d.label), md_cell(&d.measurement_id))
+        };
+        out.push_str(&format!(
+            "| {label} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            md_cell(&d.drawing_id),
+            d.kind.label(),
+            fmt_value_unit(d.old_value, d.old_unit.as_deref()),
+            fmt_value_unit(d.new_value, d.new_unit.as_deref()),
+            fmt_signed(d.delta),
+            fmt_percent(d.delta_percent),
+            affected_rows_text(&d.affected_rows),
+            if d.can_auto_apply() { "—" } else { "⚠ 待确认" },
+        ));
+    }
+    out
 }
 
 fn affected_rows_for(doc: &ProjectDoc, measurement_id: &str) -> Vec<AffectedRow> {
@@ -439,5 +692,91 @@ mod tests {
         assert_eq!(doc.diff_records[0].measurement_id, "OLD1", "最旧一条被丢弃");
         assert_eq!(doc.diff_records.last().unwrap().measurement_id, "D01_M001");
         assert_eq!(doc.diff_records.last().unwrap().recorded_at, "");
+    }
+
+    /// 构造跨两张图纸的新旧量测，产出 新增/删除/变化/待确认 混合差异。
+    fn report_diffs() -> Vec<MeasurementDiff> {
+        let doc = doc();
+        let mut other = meas("D02_M001", 100.0);
+        other.drawing_id = "D02".into();
+        other.label = "D02 墙长".into();
+        let old = vec![doc.measurements[0].clone(), doc.measurements[1].clone(), other];
+        let mut changed_other = meas("D02_M001", 50.0);
+        changed_other.drawing_id = "D02".into();
+        changed_other.label = "D02 墙长".into();
+        changed_other.unit = "m".into();
+        // D01_M001 20→22 (+10%)，D01_M002 10→11 (+10%，人工覆盖待确认)，
+        // D02_M001 100→50 (-50%)，D01_M003 新增；无删除
+        let new = vec![meas("D01_M001", 22.0), meas("D01_M002", 11.0), changed_other, meas("D01_M003", 5.0)];
+        diff_measurements(&doc, &old, &new)
+    }
+
+    #[test]
+    fn diff_report_summary_counts_groups_and_top() {
+        let diffs = report_diffs();
+        let s = diff_report_summary(&diffs);
+        assert_eq!((s.total, s.added, s.removed, s.changed), (4, 1, 0, 3));
+        assert_eq!(s.pending_confirm_count, 1, "人工覆盖行差异待确认");
+        assert_eq!(s.unit_changed_count, 1, "D02_M001 单位 m²→m");
+        assert_eq!(s.affected_row_count, 2);
+        // 按图纸分组（drawing_id 升序）
+        assert_eq!(s.by_drawing.len(), 2);
+        assert_eq!(s.by_drawing[0].drawing_id, "D01");
+        assert_eq!(
+            (s.by_drawing[0].total, s.by_drawing[0].added, s.by_drawing[0].changed, s.by_drawing[0].pending_confirm_count),
+            (3, 1, 2, 1)
+        );
+        assert_eq!(s.by_drawing[1].drawing_id, "D02");
+        assert_eq!((s.by_drawing[1].total, s.by_drawing[1].changed), (1, 1));
+        // Top 按 |%| 降序：-50% 第一，新增（无百分比）不入选
+        assert_eq!(s.top_changes.len(), 3);
+        assert_eq!(s.top_changes[0].label, "D02 墙长");
+        assert_eq!(s.top_changes[0].delta_percent, -50.0);
+        assert_eq!(s.top_changes[0].delta, Some(-50.0));
+        assert!(s.top_changes.iter().all(|t| t.measurement_id != "D01_M003"));
+
+        // 空差异与删除计数
+        let empty = diff_report_summary(&[]);
+        assert_eq!(empty, DiffReportSummary::default());
+        let doc = doc();
+        let removed = diff_measurements(&doc, &doc.measurements, &[]);
+        let s = diff_report_summary(&removed);
+        assert_eq!((s.total, s.removed), (2, 2));
+        assert!(s.top_changes.is_empty(), "删除无百分比不入 Top");
+    }
+
+    #[test]
+    fn diff_report_markdown_full_report() {
+        let diffs = report_diffs();
+        let md = diff_report_markdown(&diffs, "一层图纸 v1→v2 差异报告");
+        assert!(md.starts_with("# 一层图纸 v1→v2 差异报告\n"), "{md}");
+        for section in ["## 概要", "## 按图纸分组", "## 变化幅度 Top", "## 明细"] {
+            assert!(md.contains(section), "缺 {section}:\n{md}");
+        }
+        assert!(md.contains("| 差异总数 | 4 |"));
+        assert!(md.contains("| 待人工确认 | 1 |"));
+        assert!(md.contains("| D01 | 3 | 1 | 0 | 2 | 1 |"), "{md}");
+        // 明细：量测/类型/旧值/新值/差值/百分比/受影响行/待确认标记
+        assert!(md.contains("| 量测 | 图纸 | 类型 | 旧值 | 新值 | 差值 | 百分比 | 受影响行 | 待确认 |"));
+        assert!(md.contains("D01_M001 面积（D01_M001） | D01 | 变化 | 20 m² | 22 m² | +2 | +10.00% | 行1 自动行 | — |"), "{md}");
+        assert!(md.contains("行2 手改行（人工覆盖）"), "{md}");
+        assert!(md.contains("⚠ 待确认"), "{md}");
+        assert!(md.contains("| D02 墙长（D02_M001） | D02 | 变化 | 100 m² | 50 m | -50 | -50.00% |"), "{md}");
+        assert!(md.contains("新增 | — | 5 m² | — | — |"), "新增旧值/差值为空占位:\n{md}");
+
+        // 空标题回退默认标题；空差异仍有概要与无差异说明
+        let md = diff_report_markdown(&[], "  ");
+        assert!(md.starts_with("# 图纸版本对比数量差异报告\n"));
+        assert!(md.contains("| 差异总数 | 0 |"));
+        assert!(md.contains("（无差异）"));
+        assert!(!md.contains("## 变化幅度 Top"), "无 Top 项不输出该节");
+    }
+
+    #[test]
+    fn diff_report_markdown_escapes_pipes_in_labels() {
+        let mut diffs = report_diffs();
+        diffs[0].label = "客厅|地面\n面积".into();
+        let md = diff_report_markdown(&diffs[..1], "t");
+        assert!(md.contains("客厅\\|地面 面积"), "{md}");
     }
 }

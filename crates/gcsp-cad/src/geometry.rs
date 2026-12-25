@@ -77,6 +77,38 @@ pub struct GeoCandidate {
     pub layer: String,
 }
 
+/// 置信度分组（界面分组展示/默认勾选策略用）：
+/// 高 ≥0.8（可默认勾选）、中 ≥0.6（建议核对）、低 <0.6（逐条定位核对）。
+pub fn confidence_band(conf: f64) -> &'static str {
+    if conf >= 0.8 {
+        "高"
+    } else if conf >= 0.6 {
+        "中"
+    } else {
+        "低"
+    }
+}
+
+/// 候选合理性过滤（真实图纸常见误报抑制）：
+/// - 置信度 <0.35 的噪声候选直接剔除（图层冲突压到下限的误判）；
+/// - 柱/门/窗面积（area_m2 与 bounds 面积取大者）>1000m² 剔除
+///   （多半是图框/场地边界被误判，或比例错误时的巨型环）；
+/// - 墙长 >200m 剔除（单段墙不可能，多半是轴线/图框双线误判）。
+fn candidate_is_plausible(c: &GeoCandidate, scale: f64) -> bool {
+    if !c.confidence.is_finite() || c.confidence < 0.35 {
+        return false;
+    }
+    match c.kind {
+        GeoKind::Wall => c.length_m.is_finite() && c.length_m <= 200.0,
+        GeoKind::Column | GeoKind::Door | GeoKind::Window => {
+            let bounds_area_m2 = ((c.bounds.2 - c.bounds.0).abs() * scale)
+                * ((c.bounds.3 - c.bounds.1).abs() * scale);
+            let area = c.area_m2.max(bounds_area_m2);
+            area.is_finite() && area <= 1000.0
+        }
+    }
+}
+
 // ---------- 基础几何（内部一律米制） ----------
 
 type Pt = (f64, f64);
@@ -1327,6 +1359,10 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
     cands.extend(detect_from_closed_regions(doc, scale));
     cands.extend(detect_from_blocks(doc, scale));
 
+    let cands: Vec<GeoCandidate> = cands
+        .into_iter()
+        .filter(|c| candidate_is_plausible(c, scale))
+        .collect();
     let mut out = dedupe_candidates(suppress_cross_kind(cands, scale), scale);
     out.sort_by(|a, b| {
         a.kind
@@ -1742,6 +1778,66 @@ mod tests {
             0.001,
         );
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn confidence_band_boundaries() {
+        assert_eq!(confidence_band(0.98), "高");
+        assert_eq!(confidence_band(0.8), "高");
+        assert_eq!(confidence_band(0.799), "中");
+        assert_eq!(confidence_band(0.6), "中");
+        assert_eq!(confidence_band(0.599), "低");
+        assert_eq!(confidence_band(0.0), "低");
+    }
+
+    #[test]
+    fn plausible_filter_noise_and_oversize() {
+        // 置信度 <0.35 噪声剔除，=0.35 保留
+        assert!(!candidate_is_plausible(
+            &cand(GeoKind::Wall, 0.34, (0.0, 0.0), (0.0, 0.0, 100.0, 100.0)),
+            0.001
+        ));
+        assert!(candidate_is_plausible(
+            &cand(GeoKind::Wall, 0.35, (0.0, 0.0), (0.0, 0.0, 100.0, 100.0)),
+            0.001
+        ));
+        // 墙长 >200m 剔除
+        let mut w = cand(GeoKind::Wall, 0.9, (0.0, 0.0), (0.0, 0.0, 100.0, 100.0));
+        w.length_m = 250.0;
+        assert!(!candidate_is_plausible(&w, 0.001));
+        w.length_m = 200.0;
+        assert!(candidate_is_plausible(&w, 0.001));
+        // 柱面积 >1000m² 剔除（area_m2 与 bounds 面积任一超限）
+        let mut col = cand(GeoKind::Column, 0.9, (0.0, 0.0), (0.0, 0.0, 400.0, 400.0));
+        col.area_m2 = 1600.0;
+        assert!(!candidate_is_plausible(&col, 0.001));
+        col.area_m2 = 0.16;
+        col.bounds = (0.0, 0.0, 40000.0, 40000.0); // bounds 40m×40m=1600m²
+        assert!(!candidate_is_plausible(&col, 0.001));
+        // 门窗同理；正常尺寸保留
+        let mut win = cand(GeoKind::Window, 0.9, (0.0, 0.0), (0.0, 0.0, 1500.0, 240.0));
+        win.area_m2 = 0.36;
+        assert!(candidate_is_plausible(&win, 0.001));
+        win.area_m2 = 1000.1;
+        assert!(!candidate_is_plausible(&win, 0.001));
+    }
+
+    #[test]
+    fn detect_filters_overlong_wall() {
+        // 300m 长双线（间距 240mm）：几何上像墙，但单段墙长超限应被抑制
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("0", 0.0, 0.0, 300_000.0, 0.0),
+                line("0", 0.0, 240.0, 300_000.0, 240.0),
+            ],
+            vec![],
+            vec![],
+        );
+        assert!(
+            of_kind(&detect_geometry_candidates(&doc), GeoKind::Wall).is_empty(),
+            "超长墙候选应被过滤"
+        );
     }
 
     #[test]
