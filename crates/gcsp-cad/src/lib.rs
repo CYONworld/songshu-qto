@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod block_expand;
 pub mod geometry;
 mod pdf;
 mod proxy;
@@ -26,6 +27,14 @@ pub use pdf::{
 pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
 
+/// 一条可计量/可绘制图元（图纸原始坐标）。
+///
+/// `block_instance` 为来源图块实例索引（`CadDocument.block_instances` 的
+/// 下标）：图块展开（beta.15）把块内线/弧/闭合环变换到模型空间后，
+/// 每条展开图元都带上所属实例 ID，几何识别与计量据此去重——同一实例
+/// 既按 `block_counts` 计数、又由展开几何识别出构件时只计一次（见
+/// `geometry::detect_geometry_candidates` 的同实例抑制）。顶层实体为
+/// `None`；旧工程文件无此字段时 serde 默认 `None`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CadPrimitive {
     Line {
@@ -35,12 +44,16 @@ pub enum CadPrimitive {
         x2: f64,
         y2: f64,
         color_idx: i16,
+        #[serde(default)]
+        block_instance: Option<usize>,
     },
     Polyline {
         layer: String,
         pts: Vec<(f64, f64)>,
         closed: bool,
         color_idx: i16,
+        #[serde(default)]
+        block_instance: Option<usize>,
     },
     Circle {
         layer: String,
@@ -48,6 +61,8 @@ pub enum CadPrimitive {
         cy: f64,
         r: f64,
         color_idx: i16,
+        #[serde(default)]
+        block_instance: Option<usize>,
     },
     Arc {
         layer: String,
@@ -57,7 +72,37 @@ pub enum CadPrimitive {
         start_deg: f64,
         end_deg: f64,
         color_idx: i16,
+        #[serde(default)]
+        block_instance: Option<usize>,
     },
+}
+
+impl CadPrimitive {
+    pub fn layer(&self) -> &str {
+        match self {
+            Self::Line { layer, .. }
+            | Self::Polyline { layer, .. }
+            | Self::Circle { layer, .. }
+            | Self::Arc { layer, .. } => layer,
+        }
+    }
+    /// 来源图块实例索引（见枚举文档）；顶层实体/旧工程为 `None`。
+    pub fn block_instance(&self) -> Option<usize> {
+        match self {
+            Self::Line { block_instance, .. }
+            | Self::Polyline { block_instance, .. }
+            | Self::Circle { block_instance, .. }
+            | Self::Arc { block_instance, .. } => *block_instance,
+        }
+    }
+    pub fn set_block_instance(&mut self, instance: Option<usize>) {
+        match self {
+            Self::Line { block_instance, .. }
+            | Self::Polyline { block_instance, .. }
+            | Self::Circle { block_instance, .. }
+            | Self::Arc { block_instance, .. } => *block_instance = instance,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +116,11 @@ pub struct ClosedRegionItem {
     /// 闭合环范围 (min_x, min_y, max_x, max_y)，定位缩放用
     #[serde(default)]
     pub bounds: (f64, f64, f64, f64),
+    /// 来源图块实例索引（块内闭合环展开而来时为 Some，见
+    /// `CadPrimitive::block_instance`）；与图块计数计量时据此防重复。
+    /// 旧工程文件无此字段时为 None。
+    #[serde(default)]
+    pub block_instance: Option<usize>,
 }
 
 impl ClosedRegionItem {
@@ -87,7 +137,12 @@ impl ClosedRegionItem {
             perimeter_raw,
             center,
             bounds,
+            block_instance: None,
         }
+    }
+    pub fn with_block_instance(mut self, block_instance: Option<usize>) -> Self {
+        self.block_instance = block_instance;
+        self
     }
     pub fn has_geometry(&self) -> bool {
         (self.bounds.2 - self.bounds.0).abs() > 1e-9 || (self.bounds.3 - self.bounds.1).abs() > 1e-9
@@ -166,13 +221,30 @@ impl DrawingUnit {
 
 /// 一个图块插入实例。索引即其在 CadDocument.block_instances 中的位置，
 /// 图块计数排除（count_blocks）按此索引或按位置 (x, y) 进行。
+///
+/// beta.15 图块展开后，实例包含：顶层 INSERT、阵列插入（MINSERT）的
+/// 每个阵列元素、以及嵌套块内的 INSERT（`x, y` 为变换到模型空间的
+/// 插入点）。`parent_instance` 为包含它的外层实例索引（顶层为 None），
+/// `depth` 为嵌套深度（顶层 1，上限 `MAX_BLOCK_EXPAND_DEPTH`）。
+/// 展开图元/闭合环/文字以实例索引标记来源（`block_instance` 字段），
+/// 计量时同一实例只计一次。旧工程文件无新字段时 parent=None、depth=0
+/// （未知）。注意：嵌套实例与外层实例都会出现在计数中，界面若按块名
+/// 映射计量，应优先用叶子/目标块名，避免外层+内层双计。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BlockInstance {
     pub layer: String,
     pub name: String,
     pub x: f64,
     pub y: f64,
+    #[serde(default)]
+    pub parent_instance: Option<usize>,
+    #[serde(default)]
+    pub depth: usize,
 }
+
+/// 图块展开嵌套深度上限（顶层 INSERT 为第 1 层）：超过的 INSERT 只计数
+/// 不再展开，防自引用/循环块无限递归（诊断 `skipped_block_depth_count`）。
+pub const MAX_BLOCK_EXPAND_DEPTH: usize = 8;
 
 /// 构件类别：按图层名关键词识别墙/柱/梁/门窗/轴线/标注，
 /// 画布按类别着色、筛选，右侧列表按类别分组，闭合环标注类别。
@@ -306,6 +378,7 @@ pub struct LayerStat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ImportDiagnostics {
     pub geometry_count: usize,
     pub closed_count: usize,
@@ -334,6 +407,36 @@ pub struct ImportDiagnostics {
     /// 这些类型未能从代理图形提取、可能漏量，需 LCZH 转 T3。旧文件默认空
     #[serde(default)]
     pub proxy_lost_types: Vec<String>,
+    /// 图块展开产生的图元数（beta.15：块内线/多段线/圆/弧变换到模型
+    /// 空间后的条数，已含在 geometry_count/primitives 中）。旧文件默认 0
+    #[serde(default)]
+    pub expanded_block_primitive_count: usize,
+    /// 图块展开产生的文字数（块内 TEXT/MTEXT/属性，已含在 text_count 中）
+    #[serde(default)]
+    pub expanded_block_text_count: usize,
+    /// 跳过的图纸空间（paper space）实体数：不参与模型空间计量
+    #[serde(default)]
+    pub skipped_paper_space_count: usize,
+    /// 跳过的冻结图层实体数（LAYER flags bit1）
+    #[serde(default)]
+    pub skipped_frozen_layer_count: usize,
+    /// 跳过的关闭（off）图层实体数（LAYER 颜色组码 62 为负）
+    #[serde(default)]
+    pub skipped_off_layer_count: usize,
+    /// 超过展开深度上限（`MAX_BLOCK_EXPAND_DEPTH`，含循环引用）而
+    /// 只计数未展开的 INSERT 实例数
+    #[serde(default)]
+    pub skipped_block_depth_count: usize,
+    /// 找不到块定义（外部参照未绑定/定义缺失）而只计数未展开的
+    /// INSERT 实例数
+    #[serde(default)]
+    pub unresolved_block_count: usize,
+    /// 跳过的不可见实体数（组码 60=1）
+    #[serde(default)]
+    pub skipped_invisible_entity_count: usize,
+    /// 因展开总量预算（防阵列/嵌套爆炸）而只计数未展开的 INSERT 实例数
+    #[serde(default)]
+    pub skipped_block_expansion_limit_count: usize,
 }
 
 /// DXF CLASSES 段一条自定义类登记。
@@ -583,6 +686,9 @@ pub struct CadTextItem {
     pub text: String,
     pub x: f64,
     pub y: f64,
+    /// 来源图块实例索引（块内文字/属性展开而来时为 Some）；旧文件为 None
+    #[serde(default)]
+    pub block_instance: Option<usize>,
 }
 
 /// 文字条数上限，防异常图纸文字爆炸拖垮工程文件（超限后只计数不存内容）
@@ -1321,7 +1427,10 @@ fn extract_and_inject_proxy_graphics(
     use acadrust::types::{Vector2, Vector3};
     use proxy::ExtractedProxyGraphic;
 
-    let mut extracted: Vec<ExtractedProxyGraphic> = Vec::new();
+    // (提取图形, 源实体 owner)：注入时保持同一 owner，块内代理实体提取的
+    // 图形回到同一块定义，DXF 展开时按每个实例变换（beta.15）；若一律
+    // 注入模型空间，块内坐标会错位且多实例只计一份。
+    let mut extracted: Vec<(ExtractedProxyGraphic, acadrust::Handle)> = Vec::new();
     let mut lost_names: Vec<String> = Vec::new();
     let mut extracted_entities = 0usize;
     let mut lost_entities = 0usize;
@@ -1386,18 +1495,20 @@ fn extract_and_inject_proxy_graphics(
             lost_names.push(class_name);
         } else {
             extracted_entities += 1;
-            extracted.extend(items);
+            let owner = entity.common().owner_handle;
+            extracted.extend(items.into_iter().map(|item| (item, owner)));
         }
     }
 
     let mut injected = 0usize;
-    for item in extracted {
+    for (item, owner) in extracted {
         let ok = match item {
             ExtractedProxyGraphic::Polyline { layer, pts, closed } => {
                 let mut pl =
                     LwPolyline::from_points(pts.iter().map(|&(x, y)| Vector2::new(x, y)).collect());
                 pl.is_closed = closed;
                 pl.common.layer = layer;
+                pl.common.owner_handle = owner;
                 doc.add_entity(AcadEntityType::LwPolyline(pl)).is_ok()
             }
             ExtractedProxyGraphic::Text {
@@ -1409,6 +1520,7 @@ fn extract_and_inject_proxy_graphics(
             } => {
                 let mut t = AcadText::with_value(text, Vector3::new(x, y, 0.0)).with_height(height);
                 t.common.layer = layer;
+                t.common.owner_handle = owner;
                 doc.add_entity(AcadEntityType::Text(t)).is_ok()
             }
         };
@@ -1739,300 +1851,29 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     } else {
         None
     };
-    let mut proxy_extracted_items: Vec<proxy::ExtractedProxyGraphic> = Vec::new();
-    let mut proxy_extracted_entities = 0usize;
-    let mut proxy_lost_entities = 0usize;
+    // DXF 文本只读一次：图层冻结 flags 扫描（dxf crate 丢弃 70 组码）
+    // 与代理标记兜底计数共用。二进制 DXF 读不到文本时冻结过滤降级
+    // （关闭图层仍由 drawing.layers() 的 is_layer_on 判断）。
+    let dxf_text = std::fs::read_to_string(&dxf_path).ok();
 
-    let mut primitives = Vec::new();
-    let mut block_instances: Vec<BlockInstance> = Vec::new();
-    let mut text_items: Vec<CadTextItem> = Vec::new();
-    let mut layers: BTreeMap<String, LayerStat> = BTreeMap::new();
-    let mut diag = ImportDiagnostics::default();
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    );
-
-    let mut expand_pt = |x: f64, y: f64| {
-        if x.is_finite() && y.is_finite() {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        }
-    };
-
-    let mut raw_count = 0usize;
-    for entity in drawing.entities() {
-        raw_count += 1;
-        let layer_name = if entity.common.layer.trim().is_empty() {
-            "0".to_string()
-        } else {
-            entity.common.layer.clone()
-        };
-        let color_idx = entity.common.color.index().unwrap_or(7) as i16;
-        let stat = layers
-            .entry(layer_name.clone())
-            .or_insert_with(|| LayerStat {
-                layer_name: layer_name.clone(),
-                visible: true,
-                ..Default::default()
-            });
-        stat.entity_count += 1;
-
-        match &entity.specific {
-            EntityType::Line(line) => {
-                diag.geometry_count += 1;
-                stat.total_length_raw +=
-                    ((line.p2.x - line.p1.x).powi(2) + (line.p2.y - line.p1.y).powi(2)).sqrt();
-                expand_pt(line.p1.x, line.p1.y);
-                expand_pt(line.p2.x, line.p2.y);
-                primitives.push(CadPrimitive::Line {
-                    layer: layer_name,
-                    x1: line.p1.x,
-                    y1: line.p1.y,
-                    x2: line.p2.x,
-                    y2: line.p2.y,
-                    color_idx,
-                });
-            }
-            EntityType::LwPolyline(poly) => {
-                diag.geometry_count += 1;
-                let pts: Vec<(f64, f64)> = poly.vertices.iter().map(|v| (v.x, v.y)).collect();
-                if pts.len() >= 2 {
-                    for &(x, y) in &pts {
-                        expand_pt(x, y);
-                    }
-                    let closed = poly.is_closed();
-                    let (peri, area) = calc_poly_metrics(&pts, closed);
-                    stat.total_length_raw += peri;
-                    if closed && area > 1e-6 {
-                        diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(
-                            layer_name.clone(),
-                            area,
-                            peri,
-                            polygon_centroid(&pts),
-                            points_bounds(&pts),
-                        ));
-                    }
-                    primitives.push(CadPrimitive::Polyline {
-                        layer: layer_name,
-                        pts,
-                        closed,
-                        color_idx,
-                    });
-                }
-            }
-            EntityType::Polyline(poly) => {
-                diag.geometry_count += 1;
-                let pts: Vec<(f64, f64)> = poly
-                    .vertices()
-                    .map(|v| (v.location.x, v.location.y))
-                    .collect();
-                if pts.len() >= 2 {
-                    for &(x, y) in &pts {
-                        expand_pt(x, y);
-                    }
-                    let closed = poly.is_closed();
-                    let (peri, area) = calc_poly_metrics(&pts, closed);
-                    stat.total_length_raw += peri;
-                    if closed && area > 1e-6 {
-                        diag.closed_count += 1;
-                        stat.closed_regions.push(ClosedRegionItem::new(
-                            layer_name.clone(),
-                            area,
-                            peri,
-                            polygon_centroid(&pts),
-                            points_bounds(&pts),
-                        ));
-                    }
-                    primitives.push(CadPrimitive::Polyline {
-                        layer: layer_name,
-                        pts,
-                        closed,
-                        color_idx,
-                    });
-                }
-            }
-            EntityType::Circle(c) => {
-                diag.geometry_count += 1;
-                diag.closed_count += 1;
-                expand_pt(c.center.x - c.radius, c.center.y - c.radius);
-                expand_pt(c.center.x + c.radius, c.center.y + c.radius);
-                let peri = 2.0 * std::f64::consts::PI * c.radius;
-                let area = std::f64::consts::PI * c.radius * c.radius;
-                stat.total_length_raw += peri;
-                stat.closed_regions.push(ClosedRegionItem::new(
-                    layer_name.clone(),
-                    area,
-                    peri,
-                    (c.center.x, c.center.y),
-                    (
-                        c.center.x - c.radius,
-                        c.center.y - c.radius,
-                        c.center.x + c.radius,
-                        c.center.y + c.radius,
-                    ),
-                ));
-                primitives.push(CadPrimitive::Circle {
-                    layer: layer_name,
-                    cx: c.center.x,
-                    cy: c.center.y,
-                    r: c.radius,
-                    color_idx,
-                });
-            }
-            EntityType::Arc(a) => {
-                diag.geometry_count += 1;
-                expand_pt(a.center.x - a.radius, a.center.y - a.radius);
-                expand_pt(a.center.x + a.radius, a.center.y + a.radius);
-                let mut sweep = (a.end_angle - a.start_angle).rem_euclid(360.0);
-                if sweep <= 0.0 {
-                    sweep = 360.0;
-                }
-                stat.total_length_raw += a.radius * sweep.to_radians();
-                primitives.push(CadPrimitive::Arc {
-                    layer: layer_name,
-                    cx: a.center.x,
-                    cy: a.center.y,
-                    r: a.radius,
-                    start_deg: a.start_angle,
-                    end_deg: a.end_angle,
-                    color_idx,
-                });
-            }
-            EntityType::Insert(ins) => {
-                diag.block_count += 1;
-                expand_pt(ins.location.x, ins.location.y);
-                *stat.block_counts.entry(ins.name.clone()).or_insert(0) += 1;
-                block_instances.push(BlockInstance {
-                    layer: layer_name.clone(),
-                    name: ins.name.clone(),
-                    x: ins.location.x,
-                    y: ins.location.y,
-                });
-            }
-            EntityType::Text(t) => {
-                diag.text_count += 1;
-                stat.text_count += 1;
-                let text = clean_cad_text(&t.value);
-                if !text.is_empty() && text_items.len() < MAX_CAD_TEXT_ITEMS {
-                    text_items.push(CadTextItem {
-                        layer: layer_name.clone(),
-                        text,
-                        x: t.location.x,
-                        y: t.location.y,
-                    });
-                }
-            }
-            EntityType::MText(m) => {
-                diag.text_count += 1;
-                stat.text_count += 1;
-                // MTEXT 长文本拆在 extended_text（组码 3）+ text（组码 1）
-                let mut raw = m.extended_text.concat();
-                raw.push_str(&m.text);
-                let text = clean_cad_text(&raw);
-                if !text.is_empty() && text_items.len() < MAX_CAD_TEXT_ITEMS {
-                    text_items.push(CadTextItem {
-                        layer: layer_name.clone(),
-                        text,
-                        x: m.insertion_point.x,
-                        y: m.insertion_point.y,
-                    });
-                }
-            }
-            // 天正等自定义实体的代理图形：单独计数；dxf crate 的
-            // ProxyEntity 带 graphics_data_string（组码 310 拼接的代理
-            // 图形字节），可解码出多段线/文字转为可计量几何（循环后合并）。
-            // DWG 内置转换已注入提取结果（旁路文件）时跳过，防双份。
-            EntityType::ProxyEntity(proxy_entity) => {
-                diag.proxy_entity_count += 1;
-                if proxy_sidecar.is_none() {
-                    // graphics_data_string 为多个 310 分块，拼接后才是完整字节
-                    let graphics_bytes: Vec<u8> = proxy_entity
-                        .graphics_data_string
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .collect();
-                    let items = if graphics_bytes.is_empty() {
-                        Vec::new()
-                    } else {
-                        proxy::decode_proxy_graphics(&graphics_bytes, &layer_name)
-                    };
-                    if items.is_empty() {
-                        proxy_lost_entities += 1;
-                    } else {
-                        proxy_extracted_entities += 1;
-                        proxy_extracted_items.extend(items);
-                    }
-                }
-            }
-            _ => {
-                diag.unsupported_count += 1;
-            }
-        }
-    }
-
-    // 合并 DXF 代理图形提取结果进 primitives/layers/诊断（与标准
-    // LWPOLYLINE/TEXT 同等计量，图层带「-代理提取」后缀标明来源）
-    let dxf_proxy_extracted_count = proxy_extracted_items.len();
-    for item in proxy_extracted_items {
-        match item {
-            proxy::ExtractedProxyGraphic::Polyline { layer, pts, closed } => {
-                if pts.len() < 2 {
-                    continue;
-                }
-                for &(x, y) in &pts {
-                    expand_pt(x, y);
-                }
-                let (peri, area) = calc_poly_metrics(&pts, closed);
-                let stat = layers.entry(layer.clone()).or_insert_with(|| LayerStat {
-                    layer_name: layer.clone(),
-                    visible: true,
-                    ..Default::default()
-                });
-                stat.entity_count += 1;
-                stat.total_length_raw += peri;
-                diag.geometry_count += 1;
-                if closed && area > 1e-6 {
-                    diag.closed_count += 1;
-                    stat.closed_regions.push(ClosedRegionItem::new(
-                        layer.clone(),
-                        area,
-                        peri,
-                        polygon_centroid(&pts),
-                        points_bounds(&pts),
-                    ));
-                }
-                primitives.push(CadPrimitive::Polyline {
-                    layer,
-                    pts,
-                    closed,
-                    color_idx: 7,
-                });
-            }
-            proxy::ExtractedProxyGraphic::Text {
-                layer, text, x, y, ..
-            } => {
-                let stat = layers.entry(layer.clone()).or_insert_with(|| LayerStat {
-                    layer_name: layer.clone(),
-                    visible: true,
-                    ..Default::default()
-                });
-                stat.entity_count += 1;
-                stat.text_count += 1;
-                diag.text_count += 1;
-                let text = clean_cad_text(&text);
-                if !text.is_empty() && text_items.len() < MAX_CAD_TEXT_ITEMS {
-                    text_items.push(CadTextItem { layer, text, x, y });
-                }
-            }
-        }
-    }
+    // 统一实体发射：顶层实体 + INSERT 递归展开（beta.15），含图纸
+    // 空间/冻结/关闭图层过滤、bulge 弧段、0 层与 ByBlock 继承。
+    // DWG 经 acadrust 转 DXF 后走同一路径（转换不炸开图块，无双重展开）。
+    let mut builder =
+        block_expand::DxfImportBuilder::new(&drawing, dxf_text.as_deref(), proxy_sidecar.is_some());
+    let raw_count = builder.emit_top_level(&drawing);
+    let block_expand::DxfImportBuilder {
+        primitives,
+        block_instances,
+        text_items,
+        mut layers,
+        mut diag,
+        bounds: (mut min_x, mut min_y, mut max_x, mut max_y),
+        proxy_extracted_entities,
+        proxy_lost_entities,
+        proxy_extracted_item_count: dxf_proxy_extracted_count,
+        ..
+    } = builder;
 
     for stat in layers.values_mut() {
         let blk_sum: usize = stat.block_counts.values().sum();
@@ -2067,8 +1908,8 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     // 天正/代理对象检测：解析计数 + CLASSES 自定义类；解析器若丢弃代理实体，
     // 用 DXF 文本扫描兜底（取较大值，避免漏报）。
     let mut proxy = detect_proxy_objects(&drawing);
-    if let Ok(text) = std::fs::read_to_string(&dxf_path) {
-        let (text_entity, text_object) = scan_dxf_text_for_proxy(&text);
+    if let Some(text) = &dxf_text {
+        let (text_entity, text_object) = scan_dxf_text_for_proxy(text);
         proxy.proxy_entity_count = proxy.proxy_entity_count.max(text_entity);
         proxy.proxy_object_count = proxy.proxy_object_count.max(text_object);
         proxy.tangent_like = proxy.tangent_like || proxy.has_proxy();
@@ -2123,14 +1964,49 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     diag.proxy_extracted_count = proxy.proxy_extracted_count;
     diag.proxy_lost_types = proxy.proxy_lost_types.clone();
 
+    // 图块展开/过滤摘要（beta.15）：有展开或跳过时附在备注里，
+    // 详细计数见 diagnostics 的 expanded_*/skipped_* 字段。
+    let mut expand_note = String::new();
+    if diag.expanded_block_primitive_count > 0 || diag.expanded_block_text_count > 0 {
+        expand_note.push_str(&format!(
+            "；已展开图块 {} 个实例（图元 {} 条、文字 {} 条）",
+            block_instances.len(),
+            diag.expanded_block_primitive_count,
+            diag.expanded_block_text_count
+        ));
+    }
+    let skipped_total = diag.skipped_paper_space_count
+        + diag.skipped_frozen_layer_count
+        + diag.skipped_off_layer_count
+        + diag.skipped_invisible_entity_count;
+    if skipped_total > 0 {
+        expand_note.push_str(&format!(
+            "；已跳过图纸空间 {}、冻结图层 {}、关闭图层 {}、不可见 {} 个实体",
+            diag.skipped_paper_space_count,
+            diag.skipped_frozen_layer_count,
+            diag.skipped_off_layer_count,
+            diag.skipped_invisible_entity_count
+        ));
+    }
+    if diag.unresolved_block_count > 0
+        || diag.skipped_block_depth_count > 0
+        || diag.skipped_block_expansion_limit_count > 0
+    {
+        expand_note.push_str(&format!(
+            "；未展开图块实例：无定义 {}、超深度 {}、超预算 {}",
+            diag.unresolved_block_count,
+            diag.skipped_block_depth_count,
+            diag.skipped_block_expansion_limit_count
+        ));
+    }
     let final_note = if let Some(warning) = &proxy.warning {
-        format!("{note}；{unit_note}（警告：{warning}）")
+        format!("{note}；{unit_note}{expand_note}（警告：{warning}）")
     } else if primitives.is_empty() && raw_count > 0 {
         format!(
-            "{note}；{unit_note}（提示：未识别出标准几何线，若含天正代理实体，请在天正执行 LCZH 转 T3 后导入）"
+            "{note}；{unit_note}{expand_note}（提示：未识别出标准几何线，若含天正代理实体，请在天正执行 LCZH 转 T3 后导入）"
         )
     } else {
-        format!("{note}；{unit_note}")
+        format!("{note}；{unit_note}{expand_note}")
     };
 
     Ok(CadDocument {
@@ -2162,6 +2038,7 @@ pub fn build_demo_drawing() -> CadDocument {
             pts: vec![(0.0, 0.0), (5400.0, 0.0), (5400.0, 4200.0), (0.0, 4200.0)],
             closed: true,
             color_idx: 4,
+            block_instance: None,
         },
         CadPrimitive::Polyline {
             layer: "ROOM".into(),
@@ -2173,6 +2050,7 @@ pub fn build_demo_drawing() -> CadDocument {
             ],
             closed: true,
             color_idx: 4,
+            block_instance: None,
         },
         CadPrimitive::Line {
             layer: "WALL".into(),
@@ -2181,6 +2059,7 @@ pub fn build_demo_drawing() -> CadDocument {
             x2: 9000.0,
             y2: 0.0,
             color_idx: 7,
+            block_instance: None,
         },
         CadPrimitive::Line {
             layer: "WALL".into(),
@@ -2189,6 +2068,7 @@ pub fn build_demo_drawing() -> CadDocument {
             x2: 9000.0,
             y2: 4200.0,
             color_idx: 7,
+            block_instance: None,
         },
         CadPrimitive::Line {
             layer: "WALL".into(),
@@ -2197,6 +2077,7 @@ pub fn build_demo_drawing() -> CadDocument {
             x2: 0.0,
             y2: 4200.0,
             color_idx: 7,
+            block_instance: None,
         },
         CadPrimitive::Line {
             layer: "WALL".into(),
@@ -2205,6 +2086,7 @@ pub fn build_demo_drawing() -> CadDocument {
             x2: 5400.0,
             y2: 4200.0,
             color_idx: 7,
+            block_instance: None,
         },
         CadPrimitive::Line {
             layer: "WALL".into(),
@@ -2213,6 +2095,7 @@ pub fn build_demo_drawing() -> CadDocument {
             x2: 9000.0,
             y2: 4200.0,
             color_idx: 7,
+            block_instance: None,
         },
         CadPrimitive::Circle {
             layer: "COLUMN".into(),
@@ -2220,6 +2103,7 @@ pub fn build_demo_drawing() -> CadDocument {
             cy: 1200.0,
             r: 250.0,
             color_idx: 1,
+            block_instance: None,
         },
         CadPrimitive::Circle {
             layer: "COLUMN".into(),
@@ -2227,6 +2111,7 @@ pub fn build_demo_drawing() -> CadDocument {
             cy: 3000.0,
             r: 250.0,
             color_idx: 1,
+            block_instance: None,
         },
     ];
     layers.insert(
@@ -2354,12 +2239,16 @@ pub fn build_demo_drawing() -> CadDocument {
                 name: "DOOR_900".into(),
                 x: 4500.0,
                 y: 0.0,
+                parent_instance: None,
+                depth: 1,
             },
             BlockInstance {
                 layer: "DOOR".into(),
                 name: "DOOR_900".into(),
                 x: 7200.0,
                 y: 4200.0,
+                parent_instance: None,
+                depth: 1,
             },
         ],
         // 平法标注示例（rebar 解析演示）：梁集中标注 + 柱截面 + 构造筋
@@ -2369,30 +2258,35 @@ pub fn build_demo_drawing() -> CadDocument {
                 text: "KL1(2) 300×600".into(),
                 x: 2700.0,
                 y: 3900.0,
+                block_instance: None,
             },
             CadTextItem {
                 layer: "NOTE_文字说明".into(),
                 text: "Φ8@100/200(2)".into(),
                 x: 2700.0,
                 y: 3600.0,
+                block_instance: None,
             },
             CadTextItem {
                 layer: "NOTE_文字说明".into(),
                 text: "2Φ25".into(),
                 x: 2700.0,
                 y: 3300.0,
+                block_instance: None,
             },
             CadTextItem {
                 layer: "NOTE_文字说明".into(),
                 text: "KZ1 600x600".into(),
                 x: 1200.0,
                 y: 1600.0,
+                block_instance: None,
             },
             CadTextItem {
                 layer: "NOTE_文字说明".into(),
                 text: "G4Φ12".into(),
                 x: 7200.0,
                 y: 3600.0,
+                block_instance: None,
             },
         ],
         underlay: None,
@@ -4741,6 +4635,7 @@ mod tests {
                 x2: x + 500.0,
                 y2: y + 500.0,
                 color_idx: 7,
+                block_instance: None,
             });
         }
         prims.push(CadPrimitive::Line {
@@ -4750,6 +4645,7 @@ mod tests {
             x2: 1e6 + 10.0,
             y2: 1e6,
             color_idx: 7,
+            block_instance: None,
         });
         let full = (0.0, 0.0, 1e6 + 10.0, 1e6);
         let view = robust_view_bounds(&prims, full);
@@ -5086,6 +4982,721 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// 测试用 DXF 构造：每行 "组码 值" 转成标准两行一组码对。
+    fn dxf_from_pairs(spec: &str) -> String {
+        spec.lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (code, value) = l.split_once(' ').expect("pair line");
+                format!("{code}\n{value}\n")
+            })
+            .collect()
+    }
+
+    fn write_dxf_spec(name: &str, spec: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, dxf_from_pairs(spec)).unwrap();
+        path
+    }
+
+    #[test]
+    fn block_expansion_wall_door_column_bulge_and_filters() {
+        // 墙图块（0层双线）、门图块 M0921（弧+门扇+文字）、柱图块 KZ1×4
+        // （镜像1 + 嵌套1 + 阵列2）、bulge 闭合环、冻结/关闭/图纸空间/
+        // 不可见实体、冻结层上的 INSERT、无定义 INSERT。
+        let spec = r#"
+0 SECTION
+2 HEADER
+9 $ACADVER
+1 AC1015
+9 $INSUNITS
+70 4
+0 ENDSEC
+0 SECTION
+2 TABLES
+0 TABLE
+2 LAYER
+70 7
+0 LAYER
+2 0
+70 0
+62 7
+6 CONTINUOUS
+0 LAYER
+2 WALL
+70 0
+62 1
+6 CONTINUOUS
+0 LAYER
+2 DOOR
+70 0
+62 3
+6 CONTINUOUS
+0 LAYER
+2 COLUMN
+70 0
+62 5
+6 CONTINUOUS
+0 LAYER
+2 BULGE
+70 0
+62 2
+6 CONTINUOUS
+0 LAYER
+2 FROZEN
+70 1
+62 2
+6 CONTINUOUS
+0 LAYER
+2 OFFLAYER
+70 0
+62 -4
+6 CONTINUOUS
+0 ENDTAB
+0 ENDSEC
+0 SECTION
+2 BLOCKS
+0 BLOCK
+8 0
+2 WALLBLK
+70 0
+10 0
+20 0
+30 0
+3 WALLBLK
+0 LINE
+8 0
+10 0
+20 0
+30 0
+11 3600
+21 0
+31 0
+0 LINE
+8 0
+10 0
+20 240
+30 0
+11 3600
+21 240
+31 0
+0 ENDBLK
+8 0
+0 BLOCK
+8 0
+2 M0921
+70 0
+10 0
+20 0
+30 0
+3 M0921
+0 ARC
+8 0
+62 0
+10 0
+20 0
+30 0
+40 900
+50 0
+51 90
+0 LINE
+8 0
+62 0
+10 0
+20 0
+30 0
+11 900
+21 0
+31 0
+0 TEXT
+8 0
+10 100
+20 100
+30 0
+40 200
+1 M0921
+0 ENDBLK
+8 0
+0 BLOCK
+8 0
+2 KZ1
+70 0
+10 0
+20 0
+30 0
+3 KZ1
+0 LWPOLYLINE
+8 0
+62 0
+90 4
+70 1
+10 -300
+20 -300
+10 300
+20 -300
+10 300
+20 300
+10 -300
+20 300
+0 CIRCLE
+8 0
+62 0
+10 150
+20 150
+30 0
+40 50
+0 TEXT
+8 0
+10 -250
+20 -250
+30 0
+40 150
+1 KZ1
+0 ENDBLK
+8 0
+0 BLOCK
+8 0
+2 WRAP
+70 0
+10 0
+20 0
+30 0
+3 WRAP
+0 INSERT
+8 0
+62 5
+2 KZ1
+10 0
+20 0
+30 0
+0 ENDBLK
+8 0
+0 ENDSEC
+0 SECTION
+2 ENTITIES
+0 INSERT
+8 WALL
+2 WALLBLK
+10 0
+20 0
+30 0
+0 INSERT
+8 DOOR
+2 M0921
+10 5000
+20 0
+30 0
+0 INSERT
+8 COLUMN
+62 5
+2 KZ1
+10 14000
+20 0
+30 0
+41 -1
+42 1
+0 INSERT
+8 COLUMN
+62 5
+2 WRAP
+10 18000
+20 0
+30 0
+0 INSERT
+8 COLUMN
+62 5
+2 KZ1
+10 22000
+20 0
+30 0
+70 2
+71 1
+44 4000
+45 0
+0 INSERT
+8 FROZEN
+2 KZ1
+10 30000
+20 0
+30 0
+0 INSERT
+8 0
+2 NOPE
+10 34000
+20 0
+30 0
+0 LINE
+8 WALL
+10 0
+20 5000
+30 0
+11 1000
+21 5000
+31 0
+0 LWPOLYLINE
+8 BULGE
+90 4
+70 1
+10 0
+20 10000
+42 1
+10 2000
+20 10000
+10 2000
+20 11000
+10 0
+20 11000
+0 LINE
+8 FROZEN
+10 0
+20 20000
+30 0
+11 1000
+21 20000
+31 0
+0 LINE
+8 OFFLAYER
+10 0
+20 21000
+30 0
+11 1000
+21 21000
+31 0
+0 LINE
+67 1
+8 WALL
+10 0
+20 22000
+30 0
+11 1000
+21 22000
+31 0
+0 LINE
+60 1
+8 WALL
+10 0
+20 23000
+30 0
+11 1000
+21 23000
+31 0
+0 ENDSEC
+0 EOF
+"#;
+        let path = write_dxf_spec("gcsp_block_expand_test.dxf", spec);
+        let doc = load_cad_file(&path).expect("load block dxf");
+        let _ = std::fs::remove_file(&path);
+
+        // 实例登记：墙1+门1+柱(镜像1+嵌套1+阵列2)+WRAP1+无定义1 = 8；
+        // 冻结层上的 KZ1 INSERT 整块跳过、不登记
+        assert_eq!(doc.block_instances.len(), 8, "{:?}", doc.block_instances);
+        assert_eq!(doc.diagnostics.block_count, 8);
+        let counts = count_blocks(&doc, &HashSet::new());
+        let count_of = |name: &str| {
+            counts
+                .iter()
+                .filter(|c| c.name == name)
+                .map(|c| c.count)
+                .sum::<usize>()
+        };
+        assert_eq!(count_of("KZ1"), 4);
+        assert_eq!(count_of("M0921"), 1);
+        assert_eq!(count_of("WALLBLK"), 1);
+        assert_eq!(count_of("WRAP"), 1);
+        // 嵌套 KZ1：parent 指向 WRAP 实例，depth=2，图层继承 COLUMN
+        let nested = doc
+            .block_instances
+            .iter()
+            .find(|b| b.name == "KZ1" && b.depth == 2)
+            .expect("nested KZ1");
+        assert_eq!(nested.layer, "COLUMN");
+        assert_eq!(
+            doc.block_instances[nested.parent_instance.unwrap()].name,
+            "WRAP"
+        );
+        // 阵列两元素位置
+        let array_xs: Vec<f64> = doc
+            .block_instances
+            .iter()
+            .filter(|b| b.name == "KZ1" && b.x >= 22000.0)
+            .map(|b| b.x)
+            .collect();
+        assert_eq!(array_xs, vec![22000.0, 26000.0]);
+
+        // 展开图元：墙2+门2+柱(矩形+圆)×4=12；另 bulge 环+顶层线
+        assert_eq!(doc.diagnostics.expanded_block_primitive_count, 12);
+        assert_eq!(doc.primitives.len(), 14, "{:?}", doc.primitives);
+        assert_eq!(doc.diagnostics.expanded_block_text_count, 5);
+        assert_eq!(doc.text_items.len(), 5);
+        assert!(doc.text_items.iter().all(|t| t.block_instance.is_some()));
+        // 0 层继承 + ByBlock/ByLayer 颜色继承
+        let wall_lines: Vec<&CadPrimitive> = doc
+            .primitives
+            .iter()
+            .filter(|p| p.layer() == "WALL" && p.block_instance().is_some())
+            .collect();
+        assert_eq!(wall_lines.len(), 2);
+        assert!(matches!(
+            wall_lines[0],
+            CadPrimitive::Line { color_idx: 1, .. }
+        ));
+        let door_arc = doc
+            .primitives
+            .iter()
+            .find(|p| matches!(p, CadPrimitive::Arc { .. }))
+            .expect("door arc");
+        assert_eq!(door_arc.layer(), "DOOR");
+        assert!(matches!(
+            door_arc,
+            CadPrimitive::Arc {
+                color_idx: 3,
+                cx,
+                cy,
+                r,
+                ..
+            } if (*cx - 5000.0).abs() < 1e-9 && *cy == 0.0 && (*r - 900.0).abs() < 1e-9
+        ));
+        let column_rects: Vec<&CadPrimitive> = doc
+            .primitives
+            .iter()
+            .filter(|p| {
+                p.layer() == "COLUMN" && matches!(p, CadPrimitive::Polyline { closed: true, .. })
+            })
+            .collect();
+        assert_eq!(column_rects.len(), 4);
+        assert!(
+            column_rects
+                .iter()
+                .all(|p| matches!(p, CadPrimitive::Polyline { color_idx: 5, .. }))
+        );
+        // 镜像实例内偏心圆圆心 x 翻转：14000-150；嵌套/阵列为 +150
+        let circle_cxs: Vec<f64> = doc
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                CadPrimitive::Circle { cx, .. } => Some(*cx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(circle_cxs, vec![13850.0, 18150.0, 22150.0, 26150.0]);
+
+        // 过滤诊断
+        assert_eq!(doc.diagnostics.skipped_frozen_layer_count, 2);
+        assert_eq!(doc.diagnostics.skipped_off_layer_count, 1);
+        assert_eq!(doc.diagnostics.skipped_paper_space_count, 1);
+        assert_eq!(doc.diagnostics.skipped_invisible_entity_count, 1);
+        assert_eq!(doc.diagnostics.unresolved_block_count, 1);
+        assert!(!doc.layers.contains_key("FROZEN"));
+        assert!(!doc.layers.contains_key("OFFLAYER"));
+
+        // bulge 闭合环：矩形 2000×1000 + 半圆（r=1000）面积/周长精确修正
+        let bulge_region = &doc.layers["BULGE"].closed_regions[0];
+        let expect_area = 2_000_000.0 + std::f64::consts::PI * 1_000_000.0 / 2.0;
+        assert!(
+            (bulge_region.area_raw - expect_area).abs() < 1.0,
+            "{} vs {expect_area}",
+            bulge_region.area_raw
+        );
+        let expect_peri = std::f64::consts::PI * 1000.0 + 4000.0;
+        assert!((bulge_region.perimeter_raw - expect_peri).abs() < 1.0);
+        assert!(
+            (bulge_region.bounds.1 - 9000.0).abs() < 1.0,
+            "{:?}",
+            bulge_region.bounds
+        );
+
+        // 几何候选：门1（弧几何，非图块名候选）、柱4（各属不同实例）、墙1
+        let cands = detect_geometry_candidates(&doc);
+        let doors: Vec<&GeoCandidate> = cands.iter().filter(|c| c.kind == GeoKind::Door).collect();
+        assert_eq!(doors.len(), 1, "{cands:?}");
+        assert!(!doors[0].is_block_name_candidate);
+        assert!(doors[0].block_instance.is_some());
+        let columns: Vec<&GeoCandidate> =
+            cands.iter().filter(|c| c.kind == GeoKind::Column).collect();
+        assert_eq!(columns.len(), 4, "{cands:?}");
+        let mut col_instances: Vec<usize> =
+            columns.iter().filter_map(|c| c.block_instance).collect();
+        col_instances.sort_unstable();
+        col_instances.dedup();
+        assert_eq!(col_instances.len(), 4);
+        let walls: Vec<&GeoCandidate> = cands.iter().filter(|c| c.kind == GeoKind::Wall).collect();
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(walls[0].block_instance.is_some());
+    }
+
+    #[test]
+    fn block_expansion_rotation_mirror_ellipse_and_old_polyline_bulge() {
+        // ROT 块基点 (100,100)：插入 (5000,5000)、旋转90°、缩放(2,-2)
+        // 镜像+旋转下弧起止角交换；CIRC 非均匀缩放变椭圆折线；
+        // 旧式 POLYLINE/VERTEX bulge=-1 弧段面积修正（矩形−半圆）。
+        let spec = r#"
+0 SECTION
+2 HEADER
+9 $INSUNITS
+70 4
+0 ENDSEC
+0 SECTION
+2 BLOCKS
+0 BLOCK
+8 0
+2 ROT
+70 0
+10 100
+20 100
+30 0
+3 ROT
+0 LINE
+8 0
+10 100
+20 100
+30 0
+11 1100
+21 100
+31 0
+0 ARC
+8 0
+10 100
+20 100
+30 0
+40 500
+50 0
+51 90
+0 ENDBLK
+8 0
+0 BLOCK
+8 0
+2 CIRC
+70 0
+10 0
+20 0
+30 0
+3 CIRC
+0 CIRCLE
+8 0
+10 0
+20 0
+30 0
+40 500
+0 ENDBLK
+8 0
+0 ENDSEC
+0 SECTION
+2 ENTITIES
+0 INSERT
+8 0
+2 ROT
+10 5000
+20 5000
+30 0
+41 2
+42 -2
+50 90
+0 INSERT
+8 0
+2 CIRC
+10 0
+20 0
+30 0
+41 2
+42 1
+0 POLYLINE
+8 0
+66 1
+70 1
+0 VERTEX
+8 0
+10 10000
+20 0
+30 0
+42 -1
+0 VERTEX
+8 0
+10 12000
+20 0
+30 0
+0 VERTEX
+8 0
+10 12000
+20 2000
+30 0
+0 VERTEX
+8 0
+10 10000
+20 2000
+30 0
+0 SEQEND
+8 0
+0 ENDSEC
+0 EOF
+"#;
+        let path = write_dxf_spec("gcsp_block_transform_test.dxf", spec);
+        let doc = load_cad_file(&path).expect("load transform dxf");
+        let _ = std::fs::remove_file(&path);
+
+        let line = doc
+            .primitives
+            .iter()
+            .find(|p| matches!(p, CadPrimitive::Line { .. }))
+            .expect("rotated line");
+        assert!(
+            matches!(line, CadPrimitive::Line { x1, y1, x2, y2, .. }
+                if (*x1 - 5000.0).abs() < 1e-6 && (*y1 - 5000.0).abs() < 1e-6
+                    && (*x2 - 5000.0).abs() < 1e-6 && (*y2 - 7000.0).abs() < 1e-6),
+            "{line:?}"
+        );
+        let arc = doc
+            .primitives
+            .iter()
+            .find(|p| matches!(p, CadPrimitive::Arc { .. }))
+            .expect("mirrored arc");
+        assert!(
+            matches!(arc, CadPrimitive::Arc { cx, cy, r, start_deg, end_deg, .. }
+                if (*cx - 5000.0).abs() < 1e-6 && (*cy - 5000.0).abs() < 1e-6
+                    && (*r - 1000.0).abs() < 1e-6
+                    && start_deg.abs() < 1e-6 && (*end_deg - 90.0).abs() < 1e-6),
+            "{arc:?}"
+        );
+        // 椭圆折线：闭合、范围 2000×1000、面积 π·1000·500
+        let ellipse = doc
+            .primitives
+            .iter()
+            .find(|p| {
+                matches!(p, CadPrimitive::Polyline { closed: true, pts, .. } if pts.len() > 8)
+                    && p.block_instance() == Some(1)
+            })
+            .expect("ellipse polyline");
+        if let CadPrimitive::Polyline { pts, .. } = ellipse {
+            let b = points_bounds(pts);
+            assert!(
+                (b.0 + 1000.0).abs() < 1.0 && (b.2 - 1000.0).abs() < 1.0,
+                "{b:?}"
+            );
+            assert!(
+                (b.1 + 500.0).abs() < 1.0 && (b.3 - 500.0).abs() < 1.0,
+                "{b:?}"
+            );
+        }
+        let ellipse_region = doc.layers["0"]
+            .closed_regions
+            .iter()
+            .find(|r| r.block_instance == Some(1))
+            .expect("ellipse region");
+        let expect = std::f64::consts::PI * 1000.0 * 500.0;
+        assert!((ellipse_region.area_raw - expect).abs() < 1.0);
+        // 旧式多段线 bulge 面积：2000×2000 矩形 − 半圆 r=1000
+        let bulge_region = doc.layers["0"]
+            .closed_regions
+            .iter()
+            .find(|r| r.block_instance.is_none())
+            .expect("old polyline region");
+        let expect = 4_000_000.0 - std::f64::consts::PI * 1_000_000.0 / 2.0;
+        assert!(
+            (bulge_region.area_raw - expect).abs() < 1.0,
+            "{} vs {expect}",
+            bulge_region.area_raw
+        );
+    }
+
+    #[test]
+    fn block_expansion_depth_limit_breaks_cycle() {
+        // LOOP 块自引用：展开到深度上限 8 为止，第 9 层实例只计数
+        let spec = r#"
+0 SECTION
+2 BLOCKS
+0 BLOCK
+8 0
+2 LOOP
+70 0
+10 0
+20 0
+30 0
+3 LOOP
+0 LINE
+8 0
+10 0
+20 0
+30 0
+11 100
+21 0
+31 0
+0 INSERT
+8 0
+2 LOOP
+10 1000
+20 0
+30 0
+0 ENDBLK
+8 0
+0 ENDSEC
+0 SECTION
+2 ENTITIES
+0 INSERT
+8 0
+2 LOOP
+10 0
+20 0
+30 0
+0 ENDSEC
+0 EOF
+"#;
+        let path = write_dxf_spec("gcsp_block_cycle_test.dxf", spec);
+        let doc = load_cad_file(&path).expect("load cycle dxf");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(doc.primitives.len(), MAX_BLOCK_EXPAND_DEPTH);
+        assert_eq!(doc.block_instances.len(), MAX_BLOCK_EXPAND_DEPTH + 1);
+        assert_eq!(doc.diagnostics.skipped_block_depth_count, 1);
+        assert_eq!(
+            doc.block_instances.last().unwrap().depth,
+            MAX_BLOCK_EXPAND_DEPTH + 1
+        );
+    }
+
+    #[test]
+    fn old_json_without_block_instance_fields() {
+        // 旧工程文件：各结构无 block_instance 等新字段，serde 默认兼容
+        let prim: CadPrimitive = serde_json::from_str(
+            r#"{"Line":{"layer":"W","x1":0.0,"y1":0.0,"x2":1.0,"y2":0.0,"color_idx":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(prim.block_instance(), None);
+        let inst: BlockInstance =
+            serde_json::from_str(r#"{"layer":"DOOR","name":"M0921","x":1.0,"y":2.0}"#).unwrap();
+        assert_eq!(inst.parent_instance, None);
+        assert_eq!(inst.depth, 0);
+        let text: CadTextItem =
+            serde_json::from_str(r#"{"layer":"T","text":"KZ1","x":0.0,"y":0.0}"#).unwrap();
+        assert_eq!(text.block_instance, None);
+        let region: ClosedRegionItem =
+            serde_json::from_str(r#"{"layer":"C","area_raw":1.0,"perimeter_raw":4.0}"#).unwrap();
+        assert_eq!(region.block_instance, None);
+        let diag: ImportDiagnostics = serde_json::from_str("{}").unwrap();
+        assert_eq!(diag.expanded_block_primitive_count, 0);
+        assert_eq!(diag.skipped_paper_space_count, 0);
+        let cand: GeoCandidate = serde_json::from_str(
+            r#"{"kind":"Door","confidence":0.9,"center":[0.0,0.0],"bounds":[0.0,0.0,1.0,1.0],"length_m":0.9,"area_m2":0.0,"width_m":0.9,"label":"门","layer":"DOOR"}"#,
+        )
+        .unwrap();
+        assert_eq!(cand.block_instance, None);
+        assert!(!cand.is_block_name_candidate);
+        // 新字段往返保留
+        let mut doc = build_demo_drawing();
+        doc.primitives[0].set_block_instance(Some(0));
+        let restored = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
+        assert_eq!(restored.primitives[0].block_instance(), Some(0));
+    }
+
+    #[test]
+    fn scan_layer_flags_only_from_layer_table() {
+        let text = dxf_from_pairs(
+            "0 SECTION\n2 TABLES\n0 TABLE\n2 LAYER\n0 LAYER\n2 FROZEN\n70 1\n62 2\n0 LAYER\n2 WALL\n70 4\n62 1\n0 ENDTAB\n0 ENDSEC\n0 SECTION\n2 ENTITIES\n0 INSERT\n8 WALL\n2 X\n70 2\n0 ENDSEC\n0 EOF\n",
+        );
+        let flags = super::block_expand::scan_dxf_layer_flags(&text);
+        assert_eq!(flags.get("FROZEN"), Some(&1));
+        assert_eq!(flags.get("WALL"), Some(&4)); // 锁定 bit4，非冻结
+        assert_eq!(flags.len(), 2);
+    }
+
     #[test]
     fn manual_scale_setting() {
         let mut doc = build_demo_drawing();
@@ -5243,6 +5854,7 @@ mod tests {
             start_deg: 0.0,
             end_deg: 90.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc2, 1005.0, -5.0, 50.0).expect("arc endpoint");
         assert_eq!(s.kind, SnapKind::Endpoint);
@@ -5260,6 +5872,7 @@ mod tests {
             x2: 22000.0,
             y2: 22000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Line {
             layer: "DOOR".into(),
@@ -5268,6 +5881,7 @@ mod tests {
             x2: 22000.0,
             y2: 20000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 21030.0, 20970.0, 200.0).expect("crossing");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5285,6 +5899,7 @@ mod tests {
             x2: 21800.0,
             y2: 20975.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 21030.0, 20970.0, 200.0).expect("nearer endpoint");
         assert_eq!(s.kind, SnapKind::Endpoint);
@@ -5296,6 +5911,7 @@ mod tests {
             pts: vec![(30000.0, 20000.0), (32000.0, 20000.0), (32000.0, 22000.0)],
             closed: false,
             color_idx: 7,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5304,6 +5920,7 @@ mod tests {
             x2: 31000.0,
             y2: 21000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 31020.0, 20030.0, 200.0).expect("polyline crossing");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5318,6 +5935,7 @@ mod tests {
             pts: vec![(40000.0, 20000.0), (42000.0, 20000.0), (41000.0, 22000.0)],
             closed: true,
             color_idx: 7,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5326,6 +5944,7 @@ mod tests {
             x2: 40800.0,
             y2: 21000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 40520.0, 20980.0, 200.0).expect("closing seg crossing");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5342,6 +5961,7 @@ mod tests {
             x2: 52000.0,
             y2: 20000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5350,6 +5970,7 @@ mod tests {
             x2: 51000.0,
             y2: 22000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 51000.0, 20000.0, 100.0).expect("t junction");
         assert_eq!(s.kind, SnapKind::Endpoint);
@@ -5364,6 +5985,7 @@ mod tests {
             x2: 22000.0,
             y2: 20000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc2.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5372,6 +5994,7 @@ mod tests {
             x2: 23000.0,
             y2: 20000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc2.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5380,6 +6003,7 @@ mod tests {
             x2: 22000.0,
             y2: 20100.0,
             color_idx: 7,
+            block_instance: None,
         });
         assert!(snap_point(&doc2, 21500.0, 20010.0, 50.0).is_none());
         assert!(snap_point(&doc2, 21500.0, 20050.0, 100.0).is_none());
@@ -5393,6 +6017,7 @@ mod tests {
             x2: 22000.0,
             y2: 22000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc3.primitives.push(CadPrimitive::Line {
             layer: "DOOR".into(),
@@ -5401,6 +6026,7 @@ mod tests {
             x2: 22000.0,
             y2: 20000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc3.layers.get_mut("DOOR").unwrap().visible = false;
         assert!(snap_point(&doc3, 21000.0, 21000.0, 200.0).is_none());
@@ -5415,6 +6041,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5423,6 +6050,7 @@ mod tests {
             x2: 22500.0,
             y2: 21000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 22030.0, 21020.0, 200.0).expect("line-circle");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5439,6 +6067,7 @@ mod tests {
             x2: 22500.0,
             y2: 22000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc, 21010.0, 21990.0, 100.0).expect("tangent");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5457,6 +6086,7 @@ mod tests {
             start_deg: 0.0,
             end_deg: 90.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc2.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5465,6 +6095,7 @@ mod tests {
             x2: 22500.0,
             y2: 21000.0,
             color_idx: 7,
+            block_instance: None,
         });
         assert!(snap_point(&doc2, 20020.0, 21010.0, 200.0).is_none());
         doc2.primitives.push(CadPrimitive::Line {
@@ -5474,6 +6105,7 @@ mod tests {
             x2: 22000.0,
             y2: 22000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc2, 21720.0, 21690.0, 200.0).expect("line-arc");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5491,6 +6123,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Circle {
             layer: "WALL".into(),
@@ -5498,6 +6131,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let h = (1000.0f64.powi(2) - 750.0f64.powi(2)).sqrt();
         let s = snap_point(&doc, 21780.0, 21000.0 + h - 20.0, 200.0).expect("circle-circle upper");
@@ -5518,6 +6152,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Circle {
             layer: "COLUMN".into(),
@@ -5525,6 +6160,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         let s = snap_point(&doc, 32010.0, 20990.0, 100.0).expect("circle tangent");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5541,6 +6177,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc2.primitives.push(CadPrimitive::Circle {
             layer: "COLUMN".into(),
@@ -5548,6 +6185,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc2.primitives.push(CadPrimitive::Circle {
             layer: "COLUMN".into(),
@@ -5555,6 +6193,7 @@ mod tests {
             cy: 21000.0,
             r: 400.0,
             color_idx: 1,
+            block_instance: None,
         });
         assert!(snap_point(&doc2, 22500.0, 21000.0, 100.0).is_none());
 
@@ -5568,6 +6207,7 @@ mod tests {
             start_deg: 0.0,
             end_deg: 90.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc3.primitives.push(CadPrimitive::Arc {
             layer: "WALL".into(),
@@ -5577,6 +6217,7 @@ mod tests {
             start_deg: 90.0,
             end_deg: 180.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc3, 21780.0, 21000.0 + h - 20.0, 200.0).expect("arc-arc");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5597,6 +6238,7 @@ mod tests {
             cy: 21000.0,
             r: 1000.0,
             color_idx: 1,
+            block_instance: None,
         });
         doc4.primitives.push(CadPrimitive::Arc {
             layer: "WALL".into(),
@@ -5606,6 +6248,7 @@ mod tests {
             start_deg: 90.0,
             end_deg: 180.0,
             color_idx: 7,
+            block_instance: None,
         });
         let s = snap_point(&doc4, 21780.0, 21000.0 + h - 20.0, 200.0).expect("circle-arc");
         assert_eq!(s.kind, SnapKind::Intersection);
@@ -5630,6 +6273,7 @@ mod tests {
                 x2: x + 50.0,
                 y2: y + 50.0,
                 color_idx: 7,
+                block_instance: None,
             });
         }
         doc.primitives.push(CadPrimitive::Line {
@@ -5639,6 +6283,7 @@ mod tests {
             x2: 22000.0,
             y2: 22000.0,
             color_idx: 7,
+            block_instance: None,
         });
         doc.primitives.push(CadPrimitive::Line {
             layer: "WALL".into(),
@@ -5647,6 +6292,7 @@ mod tests {
             x2: 22000.0,
             y2: 20000.0,
             color_idx: 7,
+            block_instance: None,
         });
         let t0 = std::time::Instant::now();
         let s = snap_point(&doc, 21010.0, 20990.0, 200.0).expect("large crossing");
@@ -5673,6 +6319,7 @@ mod tests {
                 x2: 30000.0 + dx,
                 y2: 30000.0 + dy,
                 color_idx: 7,
+                block_instance: None,
             });
         }
         let s = snap_point(&doc2, 30010.0, 29995.0, 100.0).expect("dense crossing");
@@ -6162,6 +6809,7 @@ mod tests {
             ],
             closed: false,
             color_idx: 7,
+            block_instance: None,
         });
         doc.layers
             .get_mut("NOTE_文字说明")

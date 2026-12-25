@@ -19,9 +19,11 @@ use gcsp_core::templates::{
     DIVISION_OPTIONS, WizardKind, build_custom_project, parse_params_from_formula,
 };
 use gcsp_core::{
-    CalcRow, CustomTemplate, EvalRowOutput, Issue, MappingRule, MeasureKind, MeasurementDiff,
-    MeasurementRecord, ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind,
-    SavedCadDrawing, Specialty, SummaryDimension, SummaryEntry, WallDeductionOptions,
+    AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput, AutoTakeoffInput,
+    AutoTakeoffParams, AutoWallInput, CalcRow, CustomTemplate, DoorWindowKind, EvalRowOutput,
+    Issue, MappingRule, MeasureKind, MeasurementDiff, MeasurementRecord, ProjectDoc,
+    ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing, Specialty,
+    SummaryDimension, SummaryEntry, WallDeductionOptions, apply_auto_takeoff,
     apply_measurement_diff, build_room_rows, build_wall_deduction_formula, builtin_constants,
     check_project, evaluate_tree, summarize, validate_mapping,
 };
@@ -554,6 +556,7 @@ fn manual_sheet_document(source_name: &str) -> CadDocument {
         pts: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
         closed: true,
         color_idx: 8,
+        block_instance: None,
     }];
     let mut x = 1000.0;
     while x < w {
@@ -564,6 +567,7 @@ fn manual_sheet_document(source_name: &str) -> CadDocument {
             x2: x,
             y2: h,
             color_idx: 8,
+            block_instance: None,
         });
         x += 1000.0;
     }
@@ -576,6 +580,7 @@ fn manual_sheet_document(source_name: &str) -> CadDocument {
             x2: w,
             y2: y,
             color_idx: 8,
+            block_instance: None,
         });
         y += 1000.0;
     }
@@ -2654,7 +2659,7 @@ impl GcspApp {
         self.geo_scanned_for = Some(d_id);
         self.geo_selected = None;
         self.status_text = if n == 0 {
-            "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或改用「按构件生成计算式」/手动量测".into()
+            "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或手动量测".into()
         } else {
             format!(
                 "几何识别：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}），请在右侧列表核对勾选、点「定位」查看后确认生成；勾选/取消会记入反馈并微调下次阈值",
@@ -2670,15 +2675,182 @@ impl GcspApp {
         };
     }
 
-    /// beta.9 按勾选的几何候选按类型汇总生成计算行（结算口径）：
-    /// 墙砌筑/柱混凝土按 m³：墙 (墙长×层高-门窗洞口)×墙厚、柱 截面×柱高；
-    /// 门/窗按规格尺寸以樘计量：按规格宽（50mm 归整）×高分组计数，
-    /// 高取工程参数门高/窗高、未定义用占位（门2100/窗1500）请按实际改；
-    /// 洞口面积量测（总宽×高占位）仅供墙体扣减，不作结算行。
-    /// 防重复：先清本图纸旧 [几何识别] 行（人工覆盖/锁定行保留），
-    /// 量测按稳定标签 upsert 更新不堆叠；来源标签含图纸/类型/个数/图层可追溯。
+    /// beta.15 单一「自动算量」入口（评审步骤1/3）：生成算法已挪到
+    /// gcsp-core::auto_takeoff（可测、金样 23.31m³），app 只做映射：
+    /// 勾选的几何候选（墙中心线长+实测墙厚/柱截面/门窗规格）+
+    /// 梁（图层汇总长，宽高参数占位）+ 房间（仅房间类图层闭合环，
+    /// 不再把「其他」闭合环一律当房间）→ core 统一生成。
+    /// 停用图层总长算墙：双线墙图层线长是中心线两倍（评审实测 +95%），
+    /// 墙长只来自几何识别的中心线。旧 [几何识别]/[自动生成:构件汇总]
+    /// 两套标记行由 core 一并清理，两个入口合并防重复计量。
+    fn generate_auto_rows(&mut self, selected: &[GeoCandidate]) {
+        let d_id: String = self.active_drawing_id();
+        let Some(cad) = self.cad_doc.clone() else {
+            self.status_text = "请先导入图纸，再自动算量".into();
+            return;
+        };
+        let scale: f64 = self.cad_scale_len();
+        let pv = |name: &str, default: f64| -> f64 {
+            self.doc
+                .parameter_value(name)
+                .filter(|v: &f64| v.is_finite() && *v > 0.0)
+                .unwrap_or(default)
+        };
+        let pexpr = |name: &str| -> Option<String> {
+            self.doc
+                .parameter_value(name)
+                .filter(|v: &f64| v.is_finite() && *v > 0.0)
+                .map(|_| name.to_string())
+        };
+        let mut input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                drawing_id: d_id.clone(),
+                floor: self
+                    .active_drawing_idx
+                    .and_then(|i: usize| self.doc.drawings.get(i))
+                    .map(|d: &SavedCadDrawing| d.floor.trim().to_string())
+                    .unwrap_or_default(),
+                storey_height_m: pv("层高", 3.0),
+                storey_height_expr: pexpr("层高"),
+                default_wall_thickness_m: pv("墙厚", 0.24),
+                default_wall_thickness_expr: pexpr("墙厚"),
+                column_height_m: self
+                    .doc
+                    .parameter_value("柱高")
+                    .filter(|v: &f64| v.is_finite() && *v > 0.0),
+                column_height_expr: pexpr("柱高"),
+                skirting_height_m: pv("踢脚高", 0.15),
+                skirting_height_expr: pexpr("踢脚高"),
+                include_wall_plaster: true,
+                plaster_sides: 2.0,
+            },
+            ..Default::default()
+        };
+        for c in selected {
+            match c.kind {
+                GeoKind::Wall => {
+                    let mut w = AutoWallInput::new(c.length_m, c.width_m);
+                    w.layer = c.layer.clone();
+                    w.source_label = c.label.clone();
+                    input.walls.push(w);
+                }
+                GeoKind::Column => {
+                    let mut col = AutoColumnInput::new(c.area_m2, 1);
+                    col.layer = c.layer.clone();
+                    col.source_label = c.label.clone();
+                    input.columns.push(col);
+                }
+                GeoKind::Door | GeoKind::Window => {
+                    let (kind, hname, hdef) = if c.kind == GeoKind::Door {
+                        (DoorWindowKind::Door, "门高", 2.1)
+                    } else {
+                        (DoorWindowKind::Window, "窗高", 1.5)
+                    };
+                    let mut dw = AutoDoorWindowInput::new(kind, c.length_m, pv(hname, hdef), 1);
+                    dw.layer = c.layer.clone();
+                    dw.source_label = c.label.clone();
+                    input.door_windows.push(dw);
+                }
+            }
+        }
+        // 梁：几何识别暂不判梁，取梁图层汇总长（梁线多为双线，
+        // 总长/2 近似中心线，宽高参数占位请按实际改，状态栏明示）
+        for sum in category_summaries(&cad, scale) {
+            if sum.category == ComponentCategory::Beam && sum.total_length_m > 0.0 {
+                let mut b =
+                    AutoBeamInput::new(sum.total_length_m / 2.0, pv("梁宽", 0.25), pv("梁高", 0.5));
+                b.layer = sum.layers.join("/");
+                b.source_label = "梁图层汇总长/2 近似中心线，宽高占位请按实际改".into();
+                input.beams.push(b);
+            }
+        }
+        // 房间：只认房间类图层（ROOM/房间/地面）的闭合环，
+        // 家具/图例的「其他」闭合环不再凭空生成地面踢脚墙面行
+        let door_w_total: f64 = input
+            .door_windows
+            .iter()
+            .filter(|d: &&AutoDoorWindowInput| d.kind == DoorWindowKind::Door)
+            .map(|d: &AutoDoorWindowInput| d.width_m * d.count as f64)
+            .sum();
+        let opening_total: f64 = input
+            .door_windows
+            .iter()
+            .map(|d: &AutoDoorWindowInput| d.width_m * d.height_m * d.count as f64)
+            .sum();
+        let mut room_n = 0usize;
+        for (lname, stat) in &cad.layers {
+            let up = lname.to_uppercase();
+            if !(up.contains("ROOM") || lname.contains("房间") || lname.contains("地面")) {
+                continue;
+            }
+            for reg in &stat.closed_regions {
+                room_n += 1;
+                let mut r = AutoRoomInput::new(
+                    format!("房间{room_n}"),
+                    reg.area * scale * scale,
+                    reg.perimeter * scale,
+                );
+                r.door_width_total_m = door_w_total;
+                r.opening_area_m2 = opening_total;
+                r.layer = lname.clone();
+                input.rooms.push(r);
+            }
+        }
+        if input.walls.is_empty()
+            && input.columns.is_empty()
+            && input.beams.is_empty()
+            && input.door_windows.is_empty()
+            && input.rooms.is_empty()
+        {
+            self.status_text =
+                "自动算量：未勾选候选且无梁/房间图层，未生成计算行（先点「几何识别」核对勾选）"
+                    .into();
+            return;
+        }
+        self.push_undo();
+        match apply_auto_takeoff(&mut self.doc, &input) {
+            Ok(out) => {
+                let start: usize = self
+                    .doc
+                    .rows
+                    .iter()
+                    .rposition(|r: &CalcRow| r.level == 0)
+                    .unwrap_or(0);
+                self.selected_row_idx = Some(start);
+                self.tab = WorkspaceTab::TreeTable;
+                self.recalc_cache();
+                self.load_row_into_draft(start);
+                self.is_dirty = true;
+                self.status_text = format!(
+                    "自动算量已生成 {} 项（墙体积 {:.2}m³ 按墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}",
+                    out.item_count,
+                    out.wall_volume_m3,
+                    out.door_window_count,
+                    out.removed_old_rows,
+                    if out.retained_manual_rows > 0 {
+                        format!(
+                            "，保留人工覆盖/锁定 {} 行待人工处理",
+                            out.retained_manual_rows
+                        )
+                    } else {
+                        String::new()
+                    },
+                    if out.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；警告：{}", out.warnings.join("；"))
+                    }
+                );
+            }
+            Err(e) => {
+                self.status_text = format!("自动算量失败，未改动计算书：{e}");
+            }
+        }
+    }
+
+    /// 几何识别确认生成：走单一自动算量入口（与「自动算量」按钮同路，
+    /// 同一标记清理，不会重复计量）。
     fn generate_geo_rows(&mut self) {
-        const MARK: &str = "[几何识别]";
         let d_id: String = self.active_drawing_id();
         if self.cad_doc.is_none() || self.geo_scanned_for.as_deref() != Some(d_id.as_str()) {
             self.status_text = "几何识别：请先点「几何识别」扫描当前图纸，再确认生成".into();
@@ -2696,823 +2868,25 @@ impl GcspApp {
                 "几何识别：未勾选任何候选，未生成计算行（可在列表中勾选或点全选）".into();
             return;
         }
-        self.push_undo();
-        let mark_prefix: String = format!("{MARK} 来源图纸 {d_id}");
-        let retained_manual: usize = self
-            .doc
-            .rows
-            .iter()
-            .filter(|r: &&CalcRow| r.note.contains(&mark_prefix) && r.requires_manual_confirm())
-            .count();
-        self.doc
-            .rows
-            .retain(|r: &CalcRow| !r.note.contains(&mark_prefix) || r.requires_manual_confirm());
-        let active_floor: String = self
-            .active_drawing_idx
-            .and_then(|i| self.doc.drawings.get(i))
-            .map(|d| d.floor.trim().to_string())
-            .unwrap_or_default();
-        // 工程参数引用：已在参数表定义则引用参数名联动，未定义用默认字面量
-        let p_floor_h: String = self.param_ref("层高", "3.0");
-        let p_wall_t: String = self.param_ref("墙厚", "0.24");
-        // 门窗洞口面积量测先行建立（总宽×高，平面识别无高度，高为参数/占位）：
-        // 仅供下方墙体砌筑公式扣减，不生成门窗面积结算行（门窗按樘结算）。
-        let mut geo_openings: Vec<MeasurementRecord> = Vec::new();
-        for (kind, height_param, height_default_m) in
-            [(GeoKind::Door, "门高", 2.1), (GeoKind::Window, "窗高", 1.5)]
-        {
-            let items: Vec<&GeoCandidate> = selected
-                .iter()
-                .filter(|c: &&GeoCandidate| c.kind == kind)
-                .collect();
-            let total_w: f64 = items.iter().map(|c| c.length_m.max(0.0)).sum();
-            if total_w > 1e-6 {
-                let height_m = self
-                    .doc
-                    .parameter_value(height_param)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(height_default_m);
-                let first_layer = items
-                    .iter()
-                    .map(|c| c.layer.trim())
-                    .find(|l| !l.is_empty())
-                    .unwrap_or_default()
-                    .to_string();
-                let (meas, _existed) = self.upsert_measurement(
-                    &d_id,
-                    &first_layer,
-                    MeasureKind::Area,
-                    total_w * height_m,
-                    "m²",
-                    format!(
-                        "{d_id} / 几何识别 / {}洞口面积（仅供墙体扣减，不作结算）",
-                        kind.label()
-                    ),
-                );
-                geo_openings.push(meas);
-            }
-        }
-        let mut rows: Vec<CalcRow> = Vec::new();
-        let mut grp: CalcRow = CalcRow::group(0, Specialty::Civil, "几何识别算量（自动生成）");
-        grp.note = format!(
-            "{mark_prefix} 几何候选（墙/柱/门/窗）按类型汇总；候选为几何推定必须人工核对，重复生成自动替换本图纸旧 [几何识别] 行"
-        );
-        rows.push(grp);
-        let mut item_cnt: usize = 0;
-        for kind in [
-            GeoKind::Wall,
-            GeoKind::Column,
-            GeoKind::Door,
-            GeoKind::Window,
-        ] {
-            let items: Vec<&GeoCandidate> = selected
-                .iter()
-                .filter(|c: &&GeoCandidate| c.kind == kind)
-                .collect();
-            if items.is_empty() {
-                continue;
-            }
-            let n: usize = items.len();
-            let mut layers: Vec<String> = Vec::new();
-            for c in &items {
-                let l: &str = c.layer.trim();
-                if !l.is_empty() && !layers.iter().any(|x: &String| x == l) {
-                    layers.push(l.to_string());
-                }
-            }
-            let layer_list: String = if layers.is_empty() {
-                "未标注图层".to_string()
-            } else {
-                layers.join("/")
-            };
-            let first_layer: String = layers.first().cloned().unwrap_or_default();
-            let conf_min: f64 = items
-                .iter()
-                .map(|c: &&GeoCandidate| c.confidence)
-                .fold(1.0f64, f64::min)
-                * 100.0;
-            let conf_max: f64 = items
-                .iter()
-                .map(|c: &&GeoCandidate| c.confidence)
-                .fold(0.0f64, f64::max)
-                * 100.0;
-            let total_len: f64 = items
-                .iter()
-                .map(|c: &&GeoCandidate| c.length_m.max(0.0))
-                .sum();
-            let total_area: f64 = items
-                .iter()
-                .map(|c: &&GeoCandidate| c.area_m2.max(0.0))
-                .sum();
-            let base_note: String = format!(
-                "{mark_prefix} 几何识别{} {n} 个，置信度 {conf_min:.0}%–{conf_max:.0}%，图层[{layer_list}]",
-                kind.label()
-            );
-            let source: String = format!(
-                "{d_id} / 几何识别{} {n} 个 图层[{layer_list}]",
-                kind.label()
-            );
-            match kind {
-                GeoKind::Wall => {
-                    if total_len > 1e-6 {
-                        let (meas, _existed): (MeasurementRecord, bool) = self.upsert_measurement(
-                            &d_id,
-                            &first_layer,
-                            MeasureKind::Length,
-                            total_len,
-                            "m",
-                            format!("{d_id} / 几何识别 / 墙体总长"),
-                        );
-                        let width_min: f64 = items
-                            .iter()
-                            .map(|c: &&GeoCandidate| c.width_m)
-                            .filter(|w: &f64| *w > 0.0)
-                            .fold(f64::INFINITY, f64::min);
-                        let width_max: f64 = items
-                            .iter()
-                            .map(|c: &&GeoCandidate| c.width_m)
-                            .fold(0.0f64, f64::max);
-                        let width_txt: String = if width_min.is_finite() {
-                            format!("{width_min:.2}–{width_max:.2}m")
-                        } else {
-                            "未识别".to_string()
-                        };
-                        // 墙砌筑按 m³：(墙长×层高-门窗洞口)×墙厚，洞口量测仅扣减不结算
-                        let wall_opts = WallDeductionOptions {
-                            height_expr: p_floor_h.clone(),
-                            thickness_expr: p_wall_t.clone(),
-                            min_deduct_area_m2: 0.0,
-                        };
-                        let (vol_formula, deduct_txt) = match build_wall_deduction_formula(
-                            &meas,
-                            &geo_openings,
-                            &wall_opts,
-                            self.doc.parameter_value("层高"),
-                        ) {
-                            Ok(r) if !r.deducted_opening_ids.is_empty() => (
-                                r.formula,
-                                format!(
-                                    "已扣门窗洞口 {} 处（洞口面积量测仅供扣减，门窗按樘结算）",
-                                    r.deducted_opening_ids.len()
-                                ),
-                            ),
-                            _ => (
-                                format!("{}[墙长合计]*{p_floor_h}[层高]*{p_wall_t}[墙厚]", meas.id),
-                                "无门窗洞口可扣（未勾选门/窗或总宽为零，请核对）".to_string(),
-                            ),
-                        };
-                        rows.push(geo_row(
-                            format!("墙体砌筑体积（几何识别{n}段）"),
-                            vol_formula,
-                            "m³",
-                            format!(
-                                "{base_note}；墙长合计 {total_len:.3}m，检测墙厚 {width_txt}，公式（墙长×层高-洞口）×墙厚按 m³ 结算（层高/墙厚引用工程参数表，未定义时为字面量占位）；{deduct_txt}；候选为几何推定请人工核对"
-                            ),
-                            &meas,
-                            &active_floor,
-                            source,
-                        ));
-                        item_cnt += 1;
-                    }
-                }
-                GeoKind::Column => {
-                    if total_area > 1e-6 {
-                        let (meas, _existed): (MeasurementRecord, bool) = self.upsert_measurement(
-                            &d_id,
-                            &first_layer,
-                            MeasureKind::Area,
-                            total_area,
-                            "m²",
-                            format!("{d_id} / 几何识别 / 柱截面合计"),
-                        );
-                        rows.push(geo_row(
-                            format!("柱混凝土体积（几何识别{n}根）"),
-                            format!("{}[柱截面合计]*{p_floor_h}[柱高按层高]", meas.id),
-                            "m³",
-                            format!(
-                                "{base_note}；截面合计 {total_area:.3}m²，公式截面积×柱高（柱高按层高参数，未定义时为字面量占位）；候选为几何推定请人工核对"
-                            ),
-                            &meas,
-                            &active_floor,
-                            source,
-                        ));
-                        item_cnt += 1;
-                    }
-                }
-                GeoKind::Door | GeoKind::Window => {
-                    // 门窗按规格尺寸以樘计量：按规格宽（50mm 归整）分组，
-                    // 每规格一行樘数；高取工程参数门高/窗高，未定义用占位
-                    // （门2100/窗1500mm）并注明请按实际改。不生成面积结算行；
-                    // 洞口面积量测已在上方建立，仅供墙体扣减。
-                    let is_door: bool = kind == GeoKind::Door;
-                    let (height_param, height_default_mm): (&str, i64) = if is_door {
-                        ("门高", 2100)
-                    } else {
-                        ("窗高", 1500)
-                    };
-                    let (height_mm, height_is_placeholder) =
-                        spec_height_mm(self.doc.parameter_value(height_param), height_default_mm);
-                    let height_txt: String = if height_is_placeholder {
-                        format!("高 {height_mm}mm 为占位（平面识别无高度），请按实际改")
-                    } else {
-                        format!("高 {height_mm}mm 取工程参数「{height_param}」，请按实际核对")
-                    };
-                    let widths: Vec<f64> = items.iter().map(|c| c.length_m.max(0.0)).collect();
-                    for (spec_w, cnt, w_min, w_max) in group_spec_widths(&widths) {
-                        let (spec_txt, width_txt) = if spec_w > 0 {
-                            (
-                                format!("{spec_w}×{height_mm}"),
-                                format!(
-                                    "规格宽 {spec_w}mm（实测宽 {w_min:.3}–{w_max:.3}m 按 50mm 归整）"
-                                ),
-                            )
-                        } else {
-                            (
-                                format!("规格待定（宽未知×{height_mm}）"),
-                                "实测宽未知，规格宽请按实际改".to_string(),
-                            )
-                        };
-                        let (meas_cnt, _existed): (MeasurementRecord, bool) = self
-                            .upsert_measurement(
-                                &d_id,
-                                &first_layer,
-                                MeasureKind::Count,
-                                cnt as f64,
-                                "樘",
-                                format!("{d_id} / 几何识别 / {}{spec_txt}个数", kind.label()),
-                            );
-                        rows.push(geo_row(
-                            format!("{} {spec_txt}（几何识别）", kind.label()),
-                            format!("{}[{}{spec_txt}个数]", meas_cnt.id, kind.label()),
-                            "樘",
-                            format!(
-                                "{base_note}；{width_txt}，{height_txt}；按规格以樘计量（不按面积结算，洞口面积量测仅供墙体扣减）；候选为几何推定请人工核对（漏检/误检请改公式或取消勾选后重新生成）"
-                            ),
-                            &meas_cnt,
-                            &active_floor,
-                            source.clone(),
-                        ));
-                        item_cnt += 1;
-                    }
-                }
-            }
-        }
-        let start: usize = self.doc.rows.len();
-        self.doc.rows.extend(rows);
-        self.selected_row_idx = Some(start);
-        self.tab = WorkspaceTab::TreeTable;
-        self.recalc_cache();
-        self.load_row_into_draft(start);
-        self.status_text = format!(
-            "已按几何识别生成计算行 {item_cnt} 项（旧 [几何识别] 行已替换{}）；墙砌筑/柱混凝土按 m³（墙已扣门窗洞口），门窗按规格以樘计量、高为参数/占位请逐行按实际改；洞口面积量测仅供墙体扣减，不作结算",
-            if retained_manual > 0 {
-                format!("，{retained_manual} 条人工覆盖/锁定旧行保留待处理")
-            } else {
-                String::new()
-            }
-        );
+        self.generate_auto_rows(&selected);
     }
 
-    /// 按构件生成计算式：墙/柱/梁/门窗/其他分类汇总量测 -> 分组行。
-    /// 结算口径：墙砌筑/柱混凝土/梁混凝土按 m³，抹灰/模板按 m²（名称区分），
-    /// 门窗按规格尺寸以樘计量（规格宽分组计数，高为参数/占位请按实际改）；
-    /// 洞口面积量测仅供墙体扣减，不作结算。公式引用量测变量 + 参数占位。
-    /// 重复生成先清除旧的自动生成行（备注标记），量测记录复用更新不堆叠。
+    /// 「自动算量」一键入口（原「按构件生成计算式」）：先几何扫描，
+    /// 按默认勾选阈值取候选，再走单一自动算量生成。停用图层总长算墙。
     fn generate_component_rows(&mut self) {
-        const MARK: &str = "[自动生成:构件汇总]";
-        let Some(cad) = self.cad_doc.clone() else {
-            self.status_text = "请先导入图纸，再按构件生成计算式".into();
-            return;
-        };
-        let scale = self.cad_scale_len();
-        let d_id = self.active_drawing_id();
-        let sums = category_summaries(&cad, scale);
-        if sums.is_empty() {
-            self.status_text = "未识别到可计量构件（墙/柱/梁/门窗图层为空或被忽略）".into();
+        if self.cad_doc.is_none() {
+            self.status_text = "请先导入图纸，再自动算量".into();
             return;
         }
-        self.push_undo();
-        // 人工覆盖/锁定的自动行不静默删除，保留待人工处理
-        self.doc
-            .rows
-            .retain(|r| !r.note.contains(MARK) || r.requires_manual_confirm());
-        // 复用或新建汇总量测：同标签更新数值，避免重复堆叠
-        let mut mk_meas = |doc: &mut ProjectDoc,
-                           layer: &str,
-                           kind: MeasureKind,
-                           val: f64,
-                           unit: &str,
-                           label: String|
-         -> MeasurementRecord {
-            if let Some(m) = doc.measurements.iter_mut().find(|m| m.label == label) {
-                m.raw_value = val;
-                return m.clone();
-            }
-            let mut max_n = 0usize;
-            let prefix = format!("{d_id}_M");
-            for m in &doc.measurements {
-                if let Some(rest) = m.id.strip_prefix(&prefix) {
-                    if let Ok(n) = rest.parse::<usize>() {
-                        max_n = max_n.max(n);
-                    }
-                }
-            }
-            let meas = MeasurementRecord {
-                id: format!("{prefix}{:03}", max_n + 1),
-                drawing_id: d_id.clone(),
-                layer: layer.to_string(),
-                kind,
-                raw_value: val,
-                unit: unit.into(),
-                label,
-            };
-            doc.measurements.push(meas.clone());
-            meas
-        };
-        // 工程参数引用：已在参数表定义则引用参数名联动，未定义用默认字面量
-        let p_floor_h = self.param_ref("层高", "3.0");
-        let p_wall_t = self.param_ref("墙厚", "0.24");
-        let p_skirting_h = self.param_ref("踢脚高", "0.15");
-        // 门窗洞口面积先行建量测：仅供墙体砌筑/抹灰公式扣减（可追溯、重导
-        // 可更新），不作结算——门窗按规格以樘计量（见下方门窗分支）。
-        // 旧标签「面积合计」量测改名迁移，避免堆叠孤儿量测。
-        let opening_meas: Option<MeasurementRecord> = sums
+        self.scan_geometry();
+        let selected: Vec<GeoCandidate> = self
+            .geo_candidates
             .iter()
-            .find(|c| c.category == ComponentCategory::DoorWindow && c.closed_area_m2 > 1e-6)
-            .map(|dw| {
-                let dw_layers = dw.layers.join("/");
-                let old_label = format!("{d_id} / 门窗汇总[{dw_layers}] / 面积合计");
-                let new_label = format!(
-                    "{d_id} / 门窗汇总[{dw_layers}] / 洞口面积合计（仅供墙体扣减，不作结算）"
-                );
-                if !self.doc.measurements.iter().any(|m| m.label == new_label) {
-                    if let Some(m) = self
-                        .doc
-                        .measurements
-                        .iter_mut()
-                        .find(|m| m.label == old_label)
-                    {
-                        m.label = new_label.clone();
-                    }
-                }
-                mk_meas(
-                    &mut self.doc,
-                    dw.layers.first().map(|x| x.as_str()).unwrap_or_default(),
-                    MeasureKind::Area,
-                    dw.closed_area_m2,
-                    "m²",
-                    new_label,
-                )
-            });
-        let active_floor = self
-            .active_drawing_idx
-            .and_then(|i| self.doc.drawings.get(i))
-            .map(|d| d.floor.trim().to_string())
-            .unwrap_or_default();
-        let mut rows: Vec<CalcRow> = Vec::new();
-        let mut grp = CalcRow::group(0, Specialty::Civil, "图纸构件算量（自动生成）");
-        grp.note = format!("{MARK} 来源图纸 {d_id}；参数占位请按实际修改，改公式后标人工覆盖");
-        rows.push(grp);
-        let mut item_cnt = 0usize;
-        for sum in &sums {
-            let cat = sum.category;
-            let first_layer = sum.layers.first().cloned().unwrap_or_default();
-            let layer_list = sum.layers.join("/");
-            let mut g = CalcRow::group(
-                1,
-                Specialty::Civil,
-                format!("{}工程（图层 {}）", cat.label(), layer_list),
-            );
-            g.note = MARK.into();
-            rows.push(g);
-            let mut add = |rows: &mut Vec<CalcRow>,
-                           name: String,
-                           formula: String,
-                           unit: &str,
-                           note: &str,
-                           meas: &MeasurementRecord| {
-                let mut r = CalcRow::item_from_measurement(
-                    2,
-                    Specialty::Civil,
-                    name,
-                    formula,
-                    unit,
-                    format!("{MARK} {note}"),
-                    meas,
-                );
-                r.source_label = Some(meas.label.clone());
-                rows.push(r);
-            };
-            match cat {
-                ComponentCategory::Wall => {
-                    if sum.total_length_m > 1e-6 {
-                        let m = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Length,
-                            sum.total_length_m,
-                            "m",
-                            format!("{d_id} / 墙体汇总[{layer_list}] / 总长"),
-                        );
-                        // core 扣洞口公式：(墙长×层高-门窗洞口)×墙厚 / 双面抹灰
-                        let openings: Vec<MeasurementRecord> =
-                            opening_meas.iter().cloned().collect();
-                        let wall_opts = WallDeductionOptions {
-                            height_expr: p_floor_h.clone(),
-                            thickness_expr: p_wall_t.clone(),
-                            min_deduct_area_m2: 0.0,
-                        };
-                        let height_val = self.doc.parameter_value("层高");
-                        let vol =
-                            build_wall_deduction_formula(&m, &openings, &wall_opts, height_val);
-                        let (vol_formula, vol_note) = match &vol {
-                            Ok(r) => {
-                                let mut note = if r.deducted_opening_ids.is_empty() {
-                                    "墙砌筑按 m³：墙长×层高×墙厚；无门窗洞口面积可扣（洞口面积请核对）"
-                                        .to_string()
-                                } else {
-                                    format!(
-                                        "墙砌筑按 m³：（墙长×层高-门窗洞口 {} 处）×墙厚；洞口面积量测仅供扣减不作结算（门窗按樘计量），且请核对洞口面积为立面洞口而非平面投影；层高/墙厚在工程参数表维护",
-                                        r.deducted_opening_ids.len()
-                                    )
-                                };
-                                for issue in &r.issues {
-                                    note.push_str(&format!("；⚠{}", issue.message));
-                                }
-                                (r.formula.clone(), note)
-                            }
-                            Err(e) => (
-                                format!("{}[墙体总长]*{p_floor_h}[层高]*{p_wall_t}[墙厚]", m.id),
-                                format!("扣洞口公式生成失败（{e}），已生成毛墙公式请人工扣洞"),
-                            ),
-                        };
-                        add(
-                            &mut rows,
-                            "墙体砌筑体积".into(),
-                            vol_formula,
-                            "m³",
-                            &vol_note,
-                            &m,
-                        );
-                        item_cnt += 1;
-                        let plaster_opts = WallDeductionOptions {
-                            height_expr: p_floor_h.clone(),
-                            thickness_expr: String::new(),
-                            min_deduct_area_m2: 0.0,
-                        };
-                        let plaster_formula =
-                            build_wall_deduction_formula(&m, &openings, &plaster_opts, height_val)
-                                .map(|r| format!("{}*2[双面]", r.formula))
-                                .unwrap_or_else(|_| {
-                                    format!("{}[墙体总长]*{p_floor_h}[层高]*2[双面]", m.id)
-                                });
-                        add(
-                            &mut rows,
-                            "墙体抹灰面积（双面）".into(),
-                            plaster_formula,
-                            "m²",
-                            "抹灰按 m²（与墙砌筑 m³ 区分）：双面抹灰，已扣门窗洞口",
-                            &m,
-                        );
-                        item_cnt += 1;
-                    }
-                    if sum.closed_area_m2 > 1e-6 {
-                        let m = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Area,
-                            sum.closed_area_m2,
-                            "m²",
-                            format!(
-                                "{d_id} / 墙体汇总[{layer_list}] / 闭合面积({}环)",
-                                sum.region_count
-                            ),
-                        );
-                        add(
-                            &mut rows,
-                            format!("墙体平面闭合面积（{}环，仅核对不作结算）", sum.region_count),
-                            format!("{}[闭合面积合计]", m.id),
-                            "m²",
-                            "墙体轮廓闭合环平面面积合计，仅供核对；墙砌筑按 m³ 结算（见上方墙体砌筑体积行）",
-                            &m,
-                        );
-                        item_cnt += 1;
-                    }
-                }
-                ComponentCategory::Column => {
-                    if sum.closed_area_m2 > 1e-6 {
-                        let m = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Area,
-                            sum.closed_area_m2,
-                            "m²",
-                            format!(
-                                "{d_id} / 柱子汇总[{layer_list}] / 截面合计({}根)",
-                                sum.region_count
-                            ),
-                        );
-                        add(
-                            &mut rows,
-                            format!("柱混凝土体积（{}根）", sum.region_count),
-                            format!("{}[柱截面合计]*{p_floor_h}[柱高按层高]", m.id),
-                            "m³",
-                            "柱混凝土按 m³：截面合计×柱高（柱高按层高参数）",
-                            &m,
-                        );
-                        item_cnt += 1;
-                        if sum.closed_perimeter_m > 1e-6 {
-                            let mp = mk_meas(
-                                &mut self.doc,
-                                &first_layer,
-                                MeasureKind::Length,
-                                sum.closed_perimeter_m,
-                                "m",
-                                format!("{d_id} / 柱子汇总[{layer_list}] / 周长合计"),
-                            );
-                            add(
-                                &mut rows,
-                                "柱模板面积".into(),
-                                format!("{}[柱周长合计]*{p_floor_h}[柱高按层高]", mp.id),
-                                "m²",
-                                "柱模板按 m²（与柱混凝土 m³ 区分）：周长合计×柱高",
-                                &mp,
-                            );
-                            item_cnt += 1;
-                        }
-                    }
-                    let cnt = sum.region_count + sum.block_count;
-                    if cnt > 0 {
-                        let m = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Count,
-                            cnt as f64,
-                            "根",
-                            format!("{d_id} / 柱子汇总[{layer_list}] / 个数"),
-                        );
-                        add(
-                            &mut rows,
-                            "柱子个数".into(),
-                            format!("{}[柱个数]", m.id),
-                            "根",
-                            "闭合环+图块计数",
-                            &m,
-                        );
-                        item_cnt += 1;
-                    }
-                }
-                ComponentCategory::Beam => {
-                    if sum.total_length_m > 1e-6 {
-                        let m = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Length,
-                            sum.total_length_m,
-                            "m",
-                            format!("{d_id} / 梁汇总[{layer_list}] / 总长"),
-                        );
-                        add(
-                            &mut rows,
-                            "梁混凝土体积".into(),
-                            format!(
-                                "{}[梁总长]*0.25[梁宽,请按实际改]*0.5[梁高,请按实际改]",
-                                m.id
-                            ),
-                            "m³",
-                            "梁混凝土按 m³：梁长×梁宽×梁高（宽/高为占位请按实际改）",
-                            &m,
-                        );
-                        item_cnt += 1;
-                    }
-                }
-                ComponentCategory::DoorWindow => {
-                    // 门窗按规格尺寸以樘计量，不按面积结算：闭合环按长边为
-                    // 规格宽（50mm 归整）分组计数，图块无尺寸入规格待定组；
-                    // 门/窗由图层/图块名判读，高取工程参数门高/窗高，
-                    // 未定义用占位（门2100/窗1500mm）请按实际改。
-                    // 洞口面积量测已在上方建立，仅供墙体扣减。
-                    let mut widths_by_kind: Vec<(&'static str, Vec<f64>)> = Vec::new();
-                    fn push_width(
-                        widths_by_kind: &mut Vec<(&'static str, Vec<f64>)>,
-                        kind: &'static str,
-                        w: f64,
-                    ) {
-                        if let Some(e) = widths_by_kind.iter_mut().find(|e| e.0 == kind) {
-                            e.1.push(w);
-                        } else {
-                            widths_by_kind.push((kind, vec![w]));
-                        }
-                    }
-                    for lname in &sum.layers {
-                        if let Some(stat) = cad.layers.get(lname) {
-                            let kind = door_window_kind_label(lname, None);
-                            for reg in &stat.closed_regions {
-                                let w = (reg.bounds.2 - reg.bounds.0)
-                                    .abs()
-                                    .max((reg.bounds.3 - reg.bounds.1).abs())
-                                    * scale;
-                                push_width(&mut widths_by_kind, kind, w);
-                            }
-                            for (bname, &bcnt) in &stat.block_counts {
-                                let bkind = door_window_kind_label(lname, Some(bname));
-                                for _ in 0..bcnt {
-                                    push_width(&mut widths_by_kind, bkind, 0.0);
-                                }
-                            }
-                        }
-                    }
-                    // 汇总计数与逐环/图块明细对不齐时（如旧图纸无环几何），
-                    // 差额入规格待定组，保证樘数总数与汇总一致不丢数。
-                    let total_cnt = sum.block_count + sum.region_count;
-                    let detailed_cnt: usize = widths_by_kind.iter().map(|e| e.1.len()).sum();
-                    if total_cnt > detailed_cnt {
-                        for _ in 0..(total_cnt - detailed_cnt) {
-                            push_width(&mut widths_by_kind, "门窗", 0.0);
-                        }
-                    }
-                    for (kind, widths) in &widths_by_kind {
-                        let (height_param, height_default_mm): (&str, i64) = match *kind {
-                            "窗" => ("窗高", 1500),
-                            _ => ("门高", 2100),
-                        };
-                        let (height_mm, height_is_placeholder) = spec_height_mm(
-                            self.doc.parameter_value(height_param),
-                            height_default_mm,
-                        );
-                        let height_txt = if height_is_placeholder {
-                            format!("高 {height_mm}mm 为占位（平面图无高度），请按实际改")
-                        } else {
-                            format!("高 {height_mm}mm 取工程参数「{height_param}」，请按实际核对")
-                        };
-                        for (spec_w, cnt, w_min, w_max) in group_spec_widths(widths) {
-                            let (spec_txt, width_txt) = if spec_w > 0 {
-                                (
-                                    format!("{spec_w}×{height_mm}"),
-                                    format!(
-                                        "规格宽 {spec_w}mm（闭合环长边 {w_min:.3}–{w_max:.3}m 按 50mm 归整）"
-                                    ),
-                                )
-                            } else {
-                                (
-                                    format!("规格待定（宽未知×{height_mm}）"),
-                                    "图块/无几何计数，规格宽请按实际改".to_string(),
-                                )
-                            };
-                            let m = mk_meas(
-                                &mut self.doc,
-                                &first_layer,
-                                MeasureKind::Count,
-                                cnt as f64,
-                                "樘",
-                                format!("{d_id} / 门窗汇总[{layer_list}] / {kind}{spec_txt}个数"),
-                            );
-                            add(
-                                &mut rows,
-                                format!("{kind} {spec_txt}"),
-                                format!("{}[{kind}{spec_txt}个数]", m.id),
-                                "樘",
-                                &format!(
-                                    "{width_txt}，{height_txt}；按规格以樘计量（不按面积结算，洞口面积量测仅供墙体扣减）"
-                                ),
-                                &m,
-                            );
-                            item_cnt += 1;
-                        }
-                    }
-                }
-                _ => {
-                    if sum.closed_area_m2 > 1e-6 && sum.closed_perimeter_m > 1e-6 {
-                        // 房间联动行（core build_room_rows）：其他类闭合环按房间推定
-                        // （请确认），地面/踢脚/墙面共用面积+周长量测、引用工程参数；
-                        // 找平层在 app 层追加并引用地面行变量联动。
-                        let m_area = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Area,
-                            sum.closed_area_m2,
-                            "m²",
-                            format!(
-                                "{d_id} / {}汇总[{layer_list}] / 闭合面积({}环)",
-                                cat.label(),
-                                sum.region_count
-                            ),
-                        );
-                        let m_peri = mk_meas(
-                            &mut self.doc,
-                            &first_layer,
-                            MeasureKind::Length,
-                            sum.closed_perimeter_m,
-                            "m",
-                            format!("{d_id} / {}汇总[{layer_list}] / 周长合计", cat.label()),
-                        );
-                        let floor_var = self.unique_var_name(&format!("S房间{d_id}"), &rows);
-                        let mut room_input = RoomLinkInput::new(
-                            format!("房间（{}环）", sum.region_count),
-                            m_area.clone(),
-                            m_peri.clone(),
-                        );
-                        room_input.floor = active_floor.clone();
-                        room_input.storey_height_expr = self.param_ref("净高", &p_floor_h.clone());
-                        room_input.skirting_height_expr = p_skirting_h.clone();
-                        room_input.door_width_m = self.doc.parameter_value("门宽").unwrap_or(0.9);
-                        room_input.wall_opening_measurement = opening_meas.clone();
-                        room_input.storey_height_m = self
-                            .doc
-                            .parameter_value("净高")
-                            .or_else(|| self.doc.parameter_value("层高"));
-                        room_input.skirting_height_m = self.doc.parameter_value("踢脚高");
-                        match build_room_rows(2, &room_input) {
-                            Ok(result) => {
-                                for (ri, mut r) in result.rows.into_iter().enumerate() {
-                                    r.note = format!("{MARK} {}", r.note);
-                                    if ri == 0 {
-                                        r.var_name = floor_var.clone();
-                                    }
-                                    rows.push(r);
-                                }
-                                add(
-                                    &mut rows,
-                                    "房间地面找平层".into(),
-                                    format!("{floor_var}[地面联动]*0.03[找平厚,请按实际改]"),
-                                    "m³",
-                                    "引用上方房间地面行，地面面积变化自动联动",
-                                    &m_area,
-                                );
-                                if let Some(r) = rows.last_mut() {
-                                    r.specialty = Specialty::Decoration;
-                                    r.floor = active_floor.clone();
-                                }
-                                item_cnt += 4;
-                            }
-                            Err(e) => {
-                                add(
-                                    &mut rows,
-                                    format!("{}闭合面积（{}环）", cat.label(), sum.region_count),
-                                    format!("{}[闭合面积合计]", m_area.id),
-                                    "m²",
-                                    &format!("房间联动生成失败（{e}），已生成闭合面积行"),
-                                    &m_area,
-                                );
-                                item_cnt += 1;
-                            }
-                        }
-                    } else {
-                        if sum.total_length_m > 1e-6 {
-                            let m = mk_meas(
-                                &mut self.doc,
-                                &first_layer,
-                                MeasureKind::Length,
-                                sum.total_length_m,
-                                "m",
-                                format!("{d_id} / {}汇总[{layer_list}] / 总长", cat.label()),
-                            );
-                            add(
-                                &mut rows,
-                                format!("{}总长", cat.label()),
-                                format!("{}[总长]", m.id),
-                                "m",
-                                "图层线长合计",
-                                &m,
-                            );
-                            item_cnt += 1;
-                        }
-                        if sum.closed_area_m2 > 1e-6 {
-                            let m = mk_meas(
-                                &mut self.doc,
-                                &first_layer,
-                                MeasureKind::Area,
-                                sum.closed_area_m2,
-                                "m²",
-                                format!(
-                                    "{d_id} / {}汇总[{layer_list}] / 闭合面积({}环)",
-                                    cat.label(),
-                                    sum.region_count
-                                ),
-                            );
-                            add(
-                                &mut rows,
-                                format!("{}闭合面积（{}环）", cat.label(), sum.region_count),
-                                format!("{}[闭合面积合计]", m.id),
-                                "m²",
-                                "闭合环面积合计",
-                                &m,
-                            );
-                            item_cnt += 1;
-                        }
-                    }
-                }
-            }
-        }
-        let start = self.doc.rows.len();
-        self.doc.rows.extend(rows);
-        self.selected_row_idx = Some(start);
-        self.tab = WorkspaceTab::TreeTable;
-        self.recalc_cache();
-        self.load_row_into_draft(start);
-        self.status_text = format!(
-            "已按构件生成计算式 {item_cnt} 项（墙砌筑/柱/梁混凝土按 m³、抹灰/模板按 m²、门窗按规格以樘计量且高为参数/占位请按实际改；洞口面积量测仅供墙体扣减不作结算；房间地面/踢脚/墙面联动，重复生成自动替换旧行）"
-        );
+            .zip(self.geo_checked.iter())
+            .filter(|&(_, &c)| c)
+            .map(|(c, _)| c.clone())
+            .collect();
+        self.generate_auto_rows(&selected);
     }
     fn cad_scale_len(&self) -> f64 {
         // beta.3: 以图纸 scale（$INSUNITS/推断/手动）为准，旧 mm/m 开关仅作无图纸时回退
@@ -5110,6 +4484,7 @@ impl Component for GcspApp {
                                 text: l.text.clone(),
                                 x: bx0 + cx / wp * (bx1 - bx0),
                                 y: by1 - cy / hp * (by1 - by0),
+                                block_instance: None,
                             });
                             added += 1;
                         }
@@ -7909,7 +7284,7 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↑", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, 0.18))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("↓", pal.text_pri)).on_click(context.message(AppMsg::CadPan(0.0, -0.18))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "清高亮" } else { "清除高亮" }, pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
-                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "按构件生成" } else { "⚙ 按构件生成计算式" }, pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "自动算量" } else { "⚙ 自动算量" }, pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "平法识别" } else { "钢筋平法识别" }, pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "OCR" } else { "OCR识别文字" }, pal.text_pri)).on_click(context.message(AppMsg::RunOcr)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),

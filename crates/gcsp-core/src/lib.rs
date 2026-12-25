@@ -1,3 +1,4 @@
+pub mod auto_takeoff;
 pub mod check;
 pub mod diff;
 pub mod door_window;
@@ -10,6 +11,12 @@ pub mod rooms;
 pub mod summary;
 pub mod templates;
 
+pub use auto_takeoff::{
+    AUTO_TAKEOFF_MARK, AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput,
+    AutoTakeoffInput, AutoTakeoffOutput, AutoTakeoffParams, AutoWallInput, ClearAutoRowsResult,
+    LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK, apply_auto_takeoff, build_auto_takeoff,
+    clear_all_auto_takeoff_rows, clear_auto_takeoff_rows, is_auto_takeoff_row,
+};
 pub use check::{Issue, IssueKind, IssueSeverity, check_project};
 pub use diff::{
     AffectedRow, DIFF_REPORT_TOP_LIMIT, DiffKind, DiffRecord, DiffReportSummary, DiffTopChange,

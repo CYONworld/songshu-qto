@@ -1725,6 +1725,7 @@ pub(crate) fn load_pdf_document(
                     text: text.clone(),
                     x,
                     y,
+                    block_instance: None,
                 });
             }
         }
@@ -1819,6 +1820,7 @@ pub(crate) fn load_pdf_document(
                             pts,
                             closed: true,
                             color_idx: cidx,
+                            block_instance: None,
                         });
                     } else if pts.len() == 2 {
                         let (x1, y1) = pts[0];
@@ -1831,6 +1833,7 @@ pub(crate) fn load_pdf_document(
                             x2,
                             y2,
                             color_idx: cidx,
+                            block_instance: None,
                         });
                     } else {
                         let (peri, _) = calc_poly_metrics(&pts, false);
@@ -1840,6 +1843,7 @@ pub(crate) fn load_pdf_document(
                             pts,
                             closed: false,
                             color_idx: cidx,
+                            block_instance: None,
                         });
                     }
                 }

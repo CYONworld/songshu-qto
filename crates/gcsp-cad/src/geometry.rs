@@ -19,8 +19,11 @@
 //!   且长度 ≈ 半径的门扇直线；`center` 取门铰（弧心）。
 //! - 窗：≥3 条平行短线（长 0.5–3.2m、相邻间距 0.025–0.25m、总跨度
 //!   0.06–0.45m、端部基本对齐）；或门窗图层上的平行双短线。
-//! - 补充：门窗图层上名称可辨门/窗的图块实例生成低置信候选，
-//!   与几何候选同位置时按去重规则合并（几何候选置信度更高，优先保留）。
+//! - 补充：名称可辨门/窗/柱的图块实例（M0921、KZ1 等命名惯例）生成
+//!   低置信候选。beta.15 起图块已在导入时展开，块内闭合矩形/门弧等
+//!   几何直接参与识别，候选带来源实例 `block_instance`；同一实例的
+//!   图块名候选在已有同类几何候选时被抑制，与 `block_counts` 实例
+//!   计数只计一次（防重复计量）。
 //!
 //! 已知局限：门弧若被打散成多段线近似则识别不到；两条平行短线且不在
 //! 门窗图层时判墙不判窗（与短墙段几何上不可区分）；家具矩形可能误报柱，
@@ -31,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// 几何识别的构件类别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GeoKind {
     Wall,
     Column,
@@ -76,6 +79,39 @@ pub struct GeoCandidate {
     pub width_m: f64,
     pub label: String,
     pub layer: String,
+    /// 来源图块实例索引（beta.15 图块展开）：候选由某图块实例的展开
+    /// 几何识别出、或由该实例的块名生成时为 Some。计量防重复：同一
+    /// 实例既按 block_counts 计数又生成几何候选时只计一次——图块名
+    /// 候选（`is_block_name_candidate`）在同实例同类已有几何候选时
+    /// 被抑制；界面按块计数计量时应排除已有几何候选的实例（或反之）。
+    /// 旧数据/顶层几何为 None。
+    #[serde(default)]
+    pub block_instance: Option<usize>,
+    /// 是否仅由图块名/图层生成的低置信候选（无几何证据）；
+    /// 同实例同类几何候选存在时被去重抑制。
+    #[serde(default)]
+    pub is_block_name_candidate: bool,
+}
+
+impl GeoCandidate {
+    pub fn with_block_instance(mut self, block_instance: Option<usize>) -> Self {
+        self.block_instance = block_instance;
+        self
+    }
+    pub(crate) fn as_block_name_candidate(mut self) -> Self {
+        self.is_block_name_candidate = true;
+        self
+    }
+}
+
+/// 一组图元/线段同属一个图块实例时返回该实例，否则 None。
+fn same_block_instance(mut iter: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    let first = iter.next()??;
+    if iter.all(|i| i == Some(first)) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 /// 置信度分组（界面分组展示/默认勾选策略用）：
@@ -248,6 +284,8 @@ fn make_candidate(
         width_m,
         label,
         layer,
+        block_instance: None,
+        is_block_name_candidate: false,
     }
 }
 
@@ -258,13 +296,14 @@ struct Seg {
     a: Pt,
     b: Pt,
     layer: String,
+    block_instance: Option<usize>,
     len: f64,
     dir: Pt, // 单位向量（方向任意）
     mid: Pt,
 }
 
 fn extract_segments(doc: &CadDocument, scale: f64) -> Vec<Seg> {
-    let mut raw: Vec<(Pt, Pt, String)> = Vec::new();
+    let mut raw: Vec<(Pt, Pt, String, Option<usize>)> = Vec::new();
     for prim in &doc.primitives {
         match prim {
             CadPrimitive::Line {
@@ -280,6 +319,7 @@ fn extract_segments(doc: &CadDocument, scale: f64) -> Vec<Seg> {
                         (*x1 * scale, *y1 * scale),
                         (*x2 * scale, *y2 * scale),
                         layer.clone(),
+                        prim.block_instance(),
                     ));
                 }
             }
@@ -291,10 +331,15 @@ fn extract_segments(doc: &CadDocument, scale: f64) -> Vec<Seg> {
                 }
                 let m: Vec<Pt> = pts.iter().map(|&(x, y)| (x * scale, y * scale)).collect();
                 for w in m.windows(2) {
-                    raw.push((w[0], w[1], layer.clone()));
+                    raw.push((w[0], w[1], layer.clone(), prim.block_instance()));
                 }
                 if *closed {
-                    raw.push((*m.last().unwrap(), m[0], layer.clone()));
+                    raw.push((
+                        *m.last().unwrap(),
+                        m[0],
+                        layer.clone(),
+                        prim.block_instance(),
+                    ));
                 }
             }
             _ => {}
@@ -304,7 +349,7 @@ fn extract_segments(doc: &CadDocument, scale: f64) -> Vec<Seg> {
     // 重复时优先保留图层已明确分类的那条，便于置信度加成。
     let mut segs: Vec<Seg> = Vec::new();
     let mut index: HashMap<(i64, i64, i64, i64), usize> = HashMap::new();
-    for (a, b, layer) in raw {
+    for (a, b, layer, block_instance) in raw {
         if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
             continue;
         }
@@ -324,6 +369,7 @@ fn extract_segments(doc: &CadDocument, scale: f64) -> Vec<Seg> {
                 && classify_layer_category(&layer) != ComponentCategory::Other
             {
                 segs[i].layer = layer;
+                segs[i].block_instance = block_instance;
             }
             continue;
         }
@@ -333,6 +379,7 @@ fn extract_segments(doc: &CadDocument, scale: f64) -> Vec<Seg> {
             a,
             b,
             layer,
+            block_instance,
             len,
             dir: (d.0 / len, d.1 / len),
             mid: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
@@ -602,18 +649,23 @@ fn detect_windows(
         ];
         let layers: Vec<&str> = comp.iter().map(|&i| segs[i].layer.as_str()).collect();
         let conf = 0.72 + 0.04 * (distinct - 3).min(3) as f64;
-        out.push(make_candidate(
-            GeoKind::Window,
-            conf,
-            center,
-            bounds_of(&corners),
-            length,
-            span,
-            length * span,
-            format!("窗·平行短线×{distinct} 宽{length:.2}m"),
-            &layers,
-            scale,
-        ));
+        out.push(
+            make_candidate(
+                GeoKind::Window,
+                conf,
+                center,
+                bounds_of(&corners),
+                length,
+                span,
+                length * span,
+                format!("窗·平行短线×{distinct} 宽{length:.2}m"),
+                &layers,
+                scale,
+            )
+            .with_block_instance(same_block_instance(
+                comp.iter().map(|&i| segs[i].block_instance),
+            )),
+        );
         for a in 0..comp.len() {
             for b in (a + 1)..comp.len() {
                 let (i, j) = if comp[a] < comp[b] {
@@ -655,18 +707,23 @@ fn detect_walls_and_pair_windows(
             && p.alignment() <= 0.15
         {
             let (center, bounds) = p.center_and_bounds();
-            out.push(make_candidate(
-                GeoKind::Window,
-                0.68,
-                center,
-                bounds,
-                p.overlap,
-                p.spacing,
-                p.overlap * p.spacing,
-                format!("窗·平行双线 宽{:.2}m", p.overlap),
-                &layers,
-                scale,
-            ));
+            out.push(
+                make_candidate(
+                    GeoKind::Window,
+                    0.68,
+                    center,
+                    bounds,
+                    p.overlap,
+                    p.spacing,
+                    p.overlap * p.spacing,
+                    format!("窗·平行双线 宽{:.2}m", p.overlap),
+                    &layers,
+                    scale,
+                )
+                .with_block_instance(same_block_instance(
+                    [si.block_instance, sj.block_instance].into_iter(),
+                )),
+            );
             continue;
         }
         // 墙：间距 0.10–0.40m，重叠 ≥0.6m 且 ≥ 短线长 50%
@@ -680,22 +737,27 @@ fn detect_walls_and_pair_windows(
             + 0.18 * overlap_ratio
             + 0.10 * (p.overlap / 3.0).min(1.0)
             + 0.08 * spacing_typical;
-        out.push(make_candidate(
-            GeoKind::Wall,
-            conf,
-            center,
-            bounds,
-            p.overlap,
-            p.spacing,
-            p.overlap * p.spacing,
-            format!(
-                "墙体·平行双线 长{:.2}m 厚{:.0}mm",
+        out.push(
+            make_candidate(
+                GeoKind::Wall,
+                conf,
+                center,
+                bounds,
                 p.overlap,
-                p.spacing * 1000.0
-            ),
-            &layers,
-            scale,
-        ));
+                p.spacing,
+                p.overlap * p.spacing,
+                format!(
+                    "墙体·平行双线 长{:.2}m 厚{:.0}mm",
+                    p.overlap,
+                    p.spacing * 1000.0
+                ),
+                &layers,
+                scale,
+            )
+            .with_block_instance(same_block_instance(
+                [si.block_instance, sj.block_instance].into_iter(),
+            )),
+        );
     }
     out
 }
@@ -795,18 +857,23 @@ fn detect_columns_from_lines(
             corners.iter().map(|c| c.0).sum::<f64>() / 4.0,
             corners.iter().map(|c| c.1).sum::<f64>() / 4.0,
         );
-        out.push(make_candidate(
-            GeoKind::Column,
-            0.84,
-            center,
-            bounds_of(&corners),
-            long,
-            short,
-            avg_len * p.spacing,
-            format!("柱·矩形环 {:.2}×{:.2}m", long, short),
-            &[si.layer.as_str(), sj.layer.as_str()],
-            scale,
-        ));
+        out.push(
+            make_candidate(
+                GeoKind::Column,
+                0.84,
+                center,
+                bounds_of(&corners),
+                long,
+                short,
+                avg_len * p.spacing,
+                format!("柱·矩形环 {:.2}×{:.2}m", long, short),
+                &[si.layer.as_str(), sj.layer.as_str()],
+                scale,
+            )
+            .with_block_instance(same_block_instance(
+                [si.block_instance, sj.block_instance].into_iter(),
+            )),
+        );
     }
     out
 }
@@ -857,7 +924,12 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
     for prim in &doc.primitives {
         match prim {
             CadPrimitive::Circle {
-                layer, cx, cy, r, ..
+                layer,
+                cx,
+                cy,
+                r,
+                block_instance,
+                ..
             } => {
                 if layer_excluded(doc, layer) {
                     continue;
@@ -874,21 +946,28 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                 }
                 let c = (*cx * scale, *cy * scale);
                 let rm = r * scale;
-                out.push(make_candidate(
-                    GeoKind::Column,
-                    0.58,
-                    c,
-                    (c.0 - rm, c.1 - rm, c.0 + rm, c.1 + rm),
-                    d,
-                    d,
-                    std::f64::consts::PI * rm * rm,
-                    format!("柱·圆形 直径{d:.2}m"),
-                    &[layer.as_str()],
-                    scale,
-                ));
+                out.push(
+                    make_candidate(
+                        GeoKind::Column,
+                        0.58,
+                        c,
+                        (c.0 - rm, c.1 - rm, c.0 + rm, c.1 + rm),
+                        d,
+                        d,
+                        std::f64::consts::PI * rm * rm,
+                        format!("柱·圆形 直径{d:.2}m"),
+                        &[layer.as_str()],
+                        scale,
+                    )
+                    .with_block_instance(*block_instance),
+                );
             }
             CadPrimitive::Polyline {
-                layer, pts, closed, ..
+                layer,
+                pts,
+                closed,
+                block_instance,
+                ..
             } => {
                 if layer_excluded(doc, layer) || pts.len() < 3 {
                     continue;
@@ -931,44 +1010,53 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                         && long >= 0.6
                         && (long > 1.5 || (long >= 0.9 && long / short >= 3.0));
                     if on_column_layer && (0.15..=2.0).contains(&a) && (0.15..=2.0).contains(&b) {
-                        out.push(make_candidate(
-                            GeoKind::Column,
-                            if rightish { 0.88 } else { 0.78 },
-                            center,
-                            bounds,
-                            long,
-                            short,
-                            area,
-                            format!("柱·闭合四边形 {long:.2}×{short:.2}m"),
-                            &[layer.as_str()],
-                            scale,
-                        ));
+                        out.push(
+                            make_candidate(
+                                GeoKind::Column,
+                                if rightish { 0.88 } else { 0.78 },
+                                center,
+                                bounds,
+                                long,
+                                short,
+                                area,
+                                format!("柱·闭合四边形 {long:.2}×{short:.2}m"),
+                                &[layer.as_str()],
+                                scale,
+                            )
+                            .with_block_instance(*block_instance),
+                        );
                     } else if thin_wall && rightish {
-                        out.push(make_candidate(
-                            GeoKind::Wall,
-                            0.82,
-                            center,
-                            bounds,
-                            long,
-                            short,
-                            area,
-                            format!("墙体·矩形环 长{long:.2}m 厚{:.0}mm", short * 1000.0),
-                            &[layer.as_str()],
-                            scale,
-                        ));
+                        out.push(
+                            make_candidate(
+                                GeoKind::Wall,
+                                0.82,
+                                center,
+                                bounds,
+                                long,
+                                short,
+                                area,
+                                format!("墙体·矩形环 长{long:.2}m 厚{:.0}mm", short * 1000.0),
+                                &[layer.as_str()],
+                                scale,
+                            )
+                            .with_block_instance(*block_instance),
+                        );
                     } else if (0.2..=1.5).contains(&a) && (0.2..=1.5).contains(&b) {
-                        out.push(make_candidate(
-                            GeoKind::Column,
-                            if rightish { 0.88 } else { 0.76 },
-                            center,
-                            bounds,
-                            long,
-                            short,
-                            area,
-                            format!("柱·闭合四边形 {long:.2}×{short:.2}m"),
-                            &[layer.as_str()],
-                            scale,
-                        ));
+                        out.push(
+                            make_candidate(
+                                GeoKind::Column,
+                                if rightish { 0.88 } else { 0.76 },
+                                center,
+                                bounds,
+                                long,
+                                short,
+                                area,
+                                format!("柱·闭合四边形 {long:.2}×{short:.2}m"),
+                                &[layer.as_str()],
+                                scale,
+                            )
+                            .with_block_instance(*block_instance),
+                        );
                     }
                 } else {
                     // 多边形环：以 bounds 尺寸 + 面积填充率判读
@@ -980,31 +1068,37 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                         && (0.15..=2.0).contains(&h)
                         && fill >= 0.5
                     {
-                        out.push(make_candidate(
-                            GeoKind::Column,
-                            0.70,
-                            center,
-                            bounds,
-                            long,
-                            short,
-                            area,
-                            format!("柱·闭合环 {long:.2}×{short:.2}m"),
-                            &[layer.as_str()],
-                            scale,
-                        ));
+                        out.push(
+                            make_candidate(
+                                GeoKind::Column,
+                                0.70,
+                                center,
+                                bounds,
+                                long,
+                                short,
+                                area,
+                                format!("柱·闭合环 {long:.2}×{short:.2}m"),
+                                &[layer.as_str()],
+                                scale,
+                            )
+                            .with_block_instance(*block_instance),
+                        );
                     } else if (0.2..=1.5).contains(&w) && (0.2..=1.5).contains(&h) && fill >= 0.85 {
-                        out.push(make_candidate(
-                            GeoKind::Column,
-                            0.72,
-                            center,
-                            bounds,
-                            long,
-                            short,
-                            area,
-                            format!("柱·闭合环 {long:.2}×{short:.2}m"),
-                            &[layer.as_str()],
-                            scale,
-                        ));
+                        out.push(
+                            make_candidate(
+                                GeoKind::Column,
+                                0.72,
+                                center,
+                                bounds,
+                                long,
+                                short,
+                                area,
+                                format!("柱·闭合环 {long:.2}×{short:.2}m"),
+                                &[layer.as_str()],
+                                scale,
+                            )
+                            .with_block_instance(*block_instance),
+                        );
                     }
                 }
             }
@@ -1030,6 +1124,7 @@ fn detect_doors(
             r,
             start_deg,
             end_deg,
+            block_instance,
             ..
         } = prim
         else {
@@ -1071,18 +1166,21 @@ fn detect_doors(
         let sweep_quality = 1.0 - ((sweep - 90.0).abs() / 45.0).min(1.0);
         let leaf_quality = 1.0 - ((leaf.len - rm).abs() / rm).min(1.0);
         let conf = 0.68 + 0.12 * sweep_quality + 0.10 * leaf_quality;
-        out.push(make_candidate(
-            GeoKind::Door,
-            conf,
-            hinge,
-            bounds_of(&pts),
-            rm,
-            rm,
-            0.0,
-            format!("门·弧+门扇 扇宽{rm:.2}m"),
-            &[layer.as_str(), leaf.layer.as_str()],
-            scale,
-        ));
+        out.push(
+            make_candidate(
+                GeoKind::Door,
+                conf,
+                hinge,
+                bounds_of(&pts),
+                rm,
+                rm,
+                0.0,
+                format!("门·弧+门扇 扇宽{rm:.2}m"),
+                &[layer.as_str(), leaf.layer.as_str()],
+                scale,
+            )
+            .with_block_instance(*block_instance),
+        );
     }
     out
 }
@@ -1130,47 +1228,56 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                 && (0.15..=2.0).contains(&h)
                 && fill >= 0.45
             {
-                out.push(make_candidate(
-                    GeoKind::Column,
-                    0.66,
-                    center_m,
-                    bounds_m,
-                    long,
-                    short,
-                    area,
-                    format!("柱·闭合环 {long:.2}×{short:.2}m"),
-                    &[layer],
-                    scale,
-                ));
-            } else if (0.08..=0.45).contains(&short) && long >= 0.6 && fill >= 0.8 {
-                // 细长闭合环：墙肢（门窗图层的细长环交给门窗判读，不判墙）
-                if cat != ComponentCategory::DoorWindow {
-                    out.push(make_candidate(
-                        GeoKind::Wall,
-                        0.70,
+                out.push(
+                    make_candidate(
+                        GeoKind::Column,
+                        0.66,
                         center_m,
                         bounds_m,
                         long,
                         short,
                         area,
-                        format!("墙体·闭合环 长{long:.2}m 厚{:.0}mm", short * 1000.0),
+                        format!("柱·闭合环 {long:.2}×{short:.2}m"),
                         &[layer],
                         scale,
-                    ));
+                    )
+                    .with_block_instance(region.block_instance),
+                );
+            } else if (0.08..=0.45).contains(&short) && long >= 0.6 && fill >= 0.8 {
+                // 细长闭合环：墙肢（门窗图层的细长环交给门窗判读，不判墙）
+                if cat != ComponentCategory::DoorWindow {
+                    out.push(
+                        make_candidate(
+                            GeoKind::Wall,
+                            0.70,
+                            center_m,
+                            bounds_m,
+                            long,
+                            short,
+                            area,
+                            format!("墙体·闭合环 长{long:.2}m 厚{:.0}mm", short * 1000.0),
+                            &[layer],
+                            scale,
+                        )
+                        .with_block_instance(region.block_instance),
+                    );
                 }
             } else if (0.2..=1.5).contains(&w) && (0.2..=1.5).contains(&h) && fill >= 0.75 {
-                out.push(make_candidate(
-                    GeoKind::Column,
-                    if fill >= 0.95 { 0.80 } else { 0.70 },
-                    center_m,
-                    bounds_m,
-                    long,
-                    short,
-                    area,
-                    format!("柱·闭合环 {long:.2}×{short:.2}m"),
-                    &[layer],
-                    scale,
-                ));
+                out.push(
+                    make_candidate(
+                        GeoKind::Column,
+                        if fill >= 0.95 { 0.80 } else { 0.70 },
+                        center_m,
+                        bounds_m,
+                        long,
+                        short,
+                        area,
+                        format!("柱·闭合环 {long:.2}×{short:.2}m"),
+                        &[layer],
+                        scale,
+                    )
+                    .with_block_instance(region.block_instance),
+                );
             } else if cat == ComponentCategory::DoorWindow
                 && (0.5..=3.0).contains(&long)
                 && short <= 0.6
@@ -1184,18 +1291,21 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                     None
                 };
                 if let Some(kind) = kind {
-                    out.push(make_candidate(
-                        kind,
-                        0.60,
-                        center_m,
-                        bounds_m,
-                        long,
-                        short,
-                        area,
-                        format!("{}·闭合环 宽{long:.2}m", kind.label()),
-                        &[layer],
-                        scale,
-                    ));
+                    out.push(
+                        make_candidate(
+                            kind,
+                            0.60,
+                            center_m,
+                            bounds_m,
+                            long,
+                            short,
+                            area,
+                            format!("{}·闭合环 宽{long:.2}m", kind.label()),
+                            &[layer],
+                            scale,
+                        )
+                        .with_block_instance(region.block_instance),
+                    );
                 }
             }
         }
@@ -1203,29 +1313,79 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
     out
 }
 
-/// 门窗图块实例补充候选：名称可辨门/窗时生成，名义尺寸从名称数字解析
-/// （如 DOOR_900 → 0.9m），解析不到用默认值。与几何门/窗同位置时去重合并。
+/// 图块名命名惯例判读：M0921/FM1021→门、C1515→窗（中文 CAD 门窗
+/// 编号：字母+宽高数字），KZ1/GZ2→柱。返回 None 表示名称无明确信息。
+fn block_name_kind(name: &str) -> Option<GeoKind> {
+    let up = name.to_ascii_uppercase();
+    if name.contains('窗') || up.contains("WINDOW") {
+        return Some(GeoKind::Window);
+    }
+    if name.contains('门') || up.contains("DOOR") {
+        return Some(GeoKind::Door);
+    }
+    if name.contains('柱') || up.contains("COLUMN") {
+        return Some(GeoKind::Column);
+    }
+    let tokens: Vec<&str> = up
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for t in tokens {
+        let bytes = t.as_bytes();
+        let digit_at = |i: usize| bytes.get(i).map(|b| b.is_ascii_digit()).unwrap_or(false);
+        if (t.starts_with("KZ")
+            || t.starts_with("GZ")
+            || t.starts_with("LZ")
+            || t.starts_with("XZ")
+            || t.starts_with("ZZ"))
+            && digit_at(2)
+        {
+            return Some(GeoKind::Column);
+        }
+        if t.starts_with("FM") && digit_at(2) {
+            return Some(GeoKind::Door);
+        }
+        // M/C + 至少两位数字（M0921、C1515）；MC 门窗合称不判
+        if t.len() >= 3 && digit_at(1) && digit_at(2) {
+            match bytes[0] {
+                b'M' => return Some(GeoKind::Door),
+                b'C' => return Some(GeoKind::Window),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// 图块实例补充候选（低置信、无几何证据）：块名可辨门/窗/柱
+/// （含 M0921、KZ1 命名惯例），或门窗/柱图层上名称含糊但图层可分时
+/// 生成；名义尺寸从名称数字解析（如 DOOR_900 → 0.9m、M0921 → 0.921m），
+/// 解析不到用默认值。候选带 `block_instance` 且
+/// `is_block_name_candidate=true`：同实例同类已有几何候选（块内弧/
+/// 闭合矩形展开识别）时在去重阶段被抑制，同一实例只计一次。
 fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
     let mut out = Vec::new();
-    for block in &doc.block_instances {
-        if layer_excluded(doc, &block.layer)
-            || classify_layer_category(&block.layer) != ComponentCategory::DoorWindow
-        {
+    for (block_index, block) in doc.block_instances.iter().enumerate() {
+        if layer_excluded(doc, &block.layer) {
             continue;
         }
-        let up = block.name.to_ascii_uppercase();
-        let kind = if block.name.contains('窗') || up.contains("WINDOW") || up.contains("WIN") {
-            GeoKind::Window
-        } else if block.name.contains('门') || up.contains("DOOR") {
-            GeoKind::Door
-        } else if block.layer.contains('窗') && !block.layer.contains('门') {
-            GeoKind::Window
-        } else if block.layer.contains('门') && !block.layer.contains('窗') {
-            GeoKind::Door
-        } else {
-            continue; // 分不清门/窗，不猜
+        let layer_cat = classify_layer_category(&block.layer);
+        let kind = match block_name_kind(&block.name) {
+            Some(kind) => kind,
+            None if layer_cat == ComponentCategory::DoorWindow => {
+                if block.layer.contains('窗') && !block.layer.contains('门') {
+                    GeoKind::Window
+                } else if block.layer.contains('门') && !block.layer.contains('窗') {
+                    GeoKind::Door
+                } else {
+                    continue; // 分不清门/窗，不猜
+                }
+            }
+            None if layer_cat == ComponentCategory::Column => GeoKind::Column,
+            None => continue,
         };
-        // 名称中的数字：600–3000 按 mm，0.6–3.0 按 m
+        // 名称中的数字：600–3000 按 mm，0.6–3.0 按 m；柱只认 ≥100 的
+        // mm 数（KZ1 的「1」是编号不是尺寸）
         let mut nominal: Option<f64> = None;
         let mut num = String::new();
         for ch in block.name.chars().chain(std::iter::once(' ')) {
@@ -1233,9 +1393,11 @@ fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
                 num.push(ch);
             } else {
                 if let Ok(v) = num.parse::<f64>() {
-                    if (600.0..=3000.0).contains(&v) {
+                    if (100.0..=3000.0).contains(&v) && kind == GeoKind::Column {
                         nominal = Some(v / 1000.0);
-                    } else if (0.6..=3.0).contains(&v) {
+                    } else if (600.0..=3000.0).contains(&v) {
+                        nominal = Some(v / 1000.0);
+                    } else if kind != GeoKind::Column && (0.6..=3.0).contains(&v) {
                         nominal = Some(v);
                     }
                 }
@@ -1244,27 +1406,37 @@ fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
         }
         let size = nominal.unwrap_or(match kind {
             GeoKind::Door => 0.9,
+            GeoKind::Column => 0.5,
             _ => 1.5,
         });
         let center_m = (block.x * scale, block.y * scale);
         let half = size / 2.0;
-        out.push(make_candidate(
-            kind,
-            0.52,
-            center_m,
-            (
-                center_m.0 - half,
-                center_m.1 - half,
-                center_m.0 + half,
-                center_m.1 + half,
-            ),
-            size,
-            0.0,
-            0.0,
-            format!("{}·图块 {} 宽{size:.2}m", kind.label(), block.name),
-            &[block.layer.as_str()],
-            scale,
-        ));
+        let (width_m, area_m2) = if kind == GeoKind::Column {
+            (size, size * size)
+        } else {
+            (0.0, 0.0)
+        };
+        out.push(
+            make_candidate(
+                kind,
+                0.52,
+                center_m,
+                (
+                    center_m.0 - half,
+                    center_m.1 - half,
+                    center_m.0 + half,
+                    center_m.1 + half,
+                ),
+                size,
+                width_m,
+                area_m2,
+                format!("{}·图块 {} 宽{size:.2}m", kind.label(), block.name),
+                &[block.layer.as_str()],
+                scale,
+            )
+            .with_block_instance(Some(block_index))
+            .as_block_name_candidate(),
+        );
     }
     out
 }
@@ -1511,6 +1683,9 @@ fn merge_collinear_walls(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandida
                 width_m * 1000.0
             ),
             layer: walls[longest].layer.clone(),
+            // 合并段同属一个图块实例时保留来源，否则为跨实例合并
+            block_instance: same_block_instance(idxs.iter().map(|&i| walls[i].block_instance)),
+            is_block_name_candidate: false,
         });
     }
     out
@@ -1518,8 +1693,25 @@ fn merge_collinear_walls(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandida
 
 /// 同类去重：中心距 < 0.3m 或 bounds IoU > 0.5 视为同一构件，
 /// 按置信度从高到低贪心保留（即保留置信度高者）。
+/// 另：同一图块实例同类候选中，图块名候选（无几何证据）与几何候选
+/// 视为同一构件（不论中心距——块基点未必在构件中心），几何候选
+/// 优先；同实例的多个几何候选（如双扇门块）不因此互杀。
 fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> {
-    let mut sorted = cands;
+    // 先剔除已有同实例同类几何候选的图块名候选（置信度排序无关）
+    let geo_instances: HashSet<(usize, GeoKind)> = cands
+        .iter()
+        .filter(|c| !c.is_block_name_candidate)
+        .filter_map(|c| c.block_instance.map(|i| (i, c.kind)))
+        .collect();
+    let mut sorted: Vec<GeoCandidate> = cands
+        .into_iter()
+        .filter(|c| {
+            !(c.is_block_name_candidate
+                && c.block_instance
+                    .map(|i| geo_instances.contains(&(i, c.kind)))
+                    .unwrap_or(false))
+        })
+        .collect();
     sorted.sort_by(|a, b| {
         b.confidence
             .partial_cmp(&a.confidence)
@@ -1610,6 +1802,7 @@ mod tests {
             x2,
             y2,
             color_idx: 7,
+            block_instance: None,
         }
     }
 
@@ -1739,6 +1932,7 @@ mod tests {
                 ],
                 closed: true,
                 color_idx: 7,
+                block_instance: None,
             }],
             vec![],
             vec![],
@@ -1786,6 +1980,7 @@ mod tests {
                     start_deg: 0.0,
                     end_deg: 90.0,
                     color_idx: 7,
+                    block_instance: None,
                 },
                 line("0", 0.0, 0.0, 900.0, 0.0), // 门扇，连在弧心
             ],
@@ -1812,6 +2007,7 @@ mod tests {
                 start_deg: 0.0,
                 end_deg: 90.0,
                 color_idx: 7,
+                block_instance: None,
             }],
             vec![],
             vec![],
@@ -1882,6 +2078,7 @@ mod tests {
                 ],
                 closed: true,
                 color_idx: 7,
+                block_instance: None,
             }],
             vec![("S-COLUMN", vec![region])],
             vec![],
@@ -1899,6 +2096,8 @@ mod tests {
             name: "DOOR_900".into(),
             x: 0.0,
             y: 0.0,
+            parent_instance: None,
+            depth: 1,
         }];
         // 只有图块：生成低置信门候选，名义宽 0.9m
         let doc = make_doc(0.001, vec![], vec![], blocks.clone());
@@ -1918,6 +2117,7 @@ mod tests {
                     start_deg: 0.0,
                     end_deg: 90.0,
                     color_idx: 7,
+                    block_instance: None,
                 },
                 line("DOOR", 0.0, 0.0, 900.0, 0.0),
             ],
@@ -1941,6 +2141,8 @@ mod tests {
             width_m: 0.2,
             label: String::new(),
             layer: "0".into(),
+            block_instance: None,
+            is_block_name_candidate: false,
         }
     }
 
@@ -2066,6 +2268,8 @@ mod tests {
             width_m: 0.24,
             label: "墙体·平行双线".into(),
             layer: "0".into(),
+            block_instance: None,
+            is_block_name_candidate: false,
         }
     }
 

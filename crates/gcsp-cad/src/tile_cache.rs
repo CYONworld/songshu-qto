@@ -167,6 +167,7 @@ fn content_hash(doc: &CadDocument) -> u64 {
                 x2,
                 y2,
                 color_idx,
+                block_instance,
             } => {
                 h.mix(1);
                 h.bytes(layer.as_bytes());
@@ -174,12 +175,14 @@ fn content_hash(doc: &CadDocument) -> u64 {
                     h.f64(*v);
                 }
                 h.mix(*color_idx as i64 as u64);
+                h.mix(block_instance.map(|i| i as u64 + 1).unwrap_or(0));
             }
             CadPrimitive::Polyline {
                 layer,
                 pts,
                 closed,
                 color_idx,
+                block_instance,
             } => {
                 h.mix(2);
                 h.bytes(layer.as_bytes());
@@ -190,6 +193,7 @@ fn content_hash(doc: &CadDocument) -> u64 {
                     h.f64(y);
                 }
                 h.mix(*color_idx as i64 as u64);
+                h.mix(block_instance.map(|i| i as u64 + 1).unwrap_or(0));
             }
             CadPrimitive::Circle {
                 layer,
@@ -197,6 +201,7 @@ fn content_hash(doc: &CadDocument) -> u64 {
                 cy,
                 r,
                 color_idx,
+                block_instance,
             } => {
                 h.mix(3);
                 h.bytes(layer.as_bytes());
@@ -204,6 +209,7 @@ fn content_hash(doc: &CadDocument) -> u64 {
                     h.f64(*v);
                 }
                 h.mix(*color_idx as i64 as u64);
+                h.mix(block_instance.map(|i| i as u64 + 1).unwrap_or(0));
             }
             CadPrimitive::Arc {
                 layer,
@@ -213,6 +219,7 @@ fn content_hash(doc: &CadDocument) -> u64 {
                 start_deg,
                 end_deg,
                 color_idx,
+                block_instance,
             } => {
                 h.mix(4);
                 h.bytes(layer.as_bytes());
@@ -220,6 +227,7 @@ fn content_hash(doc: &CadDocument) -> u64 {
                     h.f64(*v);
                 }
                 h.mix(*color_idx as i64 as u64);
+                h.mix(block_instance.map(|i| i as u64 + 1).unwrap_or(0));
             }
         }
     }
@@ -1026,6 +1034,7 @@ mod tests {
                     x2: x + 300.0 + rnd() * 600.0,
                     y2: y + (rnd() - 0.5) * 400.0,
                     color_idx: 7,
+                    block_instance: None,
                 },
                 1 => CadPrimitive::Polyline {
                     layer: layer.into(),
@@ -1037,6 +1046,7 @@ mod tests {
                     ],
                     closed: true,
                     color_idx: 3,
+                    block_instance: None,
                 },
                 2 => CadPrimitive::Circle {
                     layer: layer.into(),
@@ -1044,6 +1054,7 @@ mod tests {
                     cy: y,
                     r: 60.0 + rnd() * 120.0,
                     color_idx: 1,
+                    block_instance: None,
                 },
                 3 => CadPrimitive::Arc {
                     layer: layer.into(),
@@ -1053,12 +1064,14 @@ mod tests {
                     start_deg: rnd() * 180.0,
                     end_deg: 180.0 + rnd() * 180.0,
                     color_idx: 5,
+                    block_instance: None,
                 },
                 _ => CadPrimitive::Polyline {
                     layer: layer.into(),
                     pts: vec![(x, y), (x + 150.0, y + 90.0), (x + 320.0, y - 40.0)],
                     closed: false,
                     color_idx: 2,
+                    block_instance: None,
                 },
             });
         }

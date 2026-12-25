@@ -508,6 +508,7 @@ mod tests {
                 text: t.to_string(),
                 x: 100.0,
                 y: 200.0,
+                block_instance: None,
             })
             .collect()
     }

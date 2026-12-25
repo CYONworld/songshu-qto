@@ -1,0 +1,1425 @@
+//! 自动算量单一生成逻辑（beta.15 步骤 1+3 核心算法）。
+//!
+//! 把原 app 层两条入口（`generate_geo_rows` 几何识别 /
+//! `generate_component_rows` 按构件汇总）的核心规则收敛到 core 一处：
+//! app 只负责把 cad 候选/图层量测映射成本模块的输入结构体（core 不依赖
+//! gcsp-cad，避免循环依赖），再调用 [`apply_auto_takeoff`] 一次落入
+//! [`ProjectDoc`]（清旧行 + 量测 upsert + 追加计算行树）。
+//!
+//! 结算口径（用户纠正口径，全模块统一）：
+//! - 墙按墙厚分组、每组一行体积 m³：
+//!   `(中心线长合计×层高-该组门窗洞口面积)×墙厚`，洞口按门窗规格
+//!   宽×高×樘数扣；墙中心线长只计一次（双线墙不得按图层线长翻倍，
+//!   输入即中心线长，见 [`AutoWallInput::centerline_length_m`]）；
+//! - 柱 m³ = 截面合计×柱高（按柱高分组）；梁 m³ = 长×宽×高（按宽×高
+//!   规格分组，组内长合计）；
+//! - 门窗每规格（类别+宽×高）一行，单位樘，公式 = 个数（引用个数
+//!   量测保持追溯），洞口面积只作墙体/抹灰扣减量测、不作结算行；
+//! - 墙体抹灰 m² 与墙体积 m³ 分行、分名称/特征标注（双面可调）；
+//! - 房间地面/踢脚/墙面 m² 复用 [`crate::build_room_rows`] 联动行。
+//!
+//! 防双入口重复计量：所有生成行备注统一带 [`AUTO_TAKEOFF_MARK`]；
+//! [`clear_auto_takeoff_rows`] 同时清理新标记与旧两入口标记
+//! （[`LEGACY_GEO_MARK`] / [`LEGACY_COMPONENT_MARK`]），人工覆盖/锁定行
+//! 保留待人工处理。重复生成 = 先清后加 + 量测按标签 upsert，行数不变。
+
+use crate::door_window::DoorWindowKind;
+use crate::rooms::{RoomLinkInput, build_room_rows};
+use crate::{CalcRow, MeasureKind, MeasurementRecord, ProjectDoc, RowKind, Specialty};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+/// 自动算量统一标记：本模块生成的每一行（分组行+明细行）备注都带此标记，
+/// 是防重复计量的唯一识别依据，app 不得再自创标记。
+pub const AUTO_TAKEOFF_MARK: &str = "[自动算量]";
+/// 旧入口标记：几何识别生成行（beta.9 `generate_geo_rows`）。
+pub const LEGACY_GEO_MARK: &str = "[几何识别]";
+/// 旧入口标记：按构件汇总生成行（`generate_component_rows`）。
+pub const LEGACY_COMPONENT_MARK: &str = "[自动生成:构件汇总]";
+
+/// 一段墙的输入。`centerline_length_m` 必须是墙**中心线**长（双线墙取
+/// 两线中线、单线墙取线长），不是图层线长合计——后者会把双线墙算双倍。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoWallInput {
+    /// 中心线长（m）
+    pub centerline_length_m: f64,
+    /// 墙厚（m）；None = 用参数默认墙厚。分组按 mm 归整（240/120 分行）
+    #[serde(default)]
+    pub thickness_m: Option<f64>,
+    /// 来源图层（追溯标注用，可空）
+    #[serde(default)]
+    pub layer: String,
+    /// 来源说明（如候选编号/位置，可空）
+    #[serde(default)]
+    pub source_label: String,
+}
+
+impl AutoWallInput {
+    pub fn new(centerline_length_m: f64, thickness_m: f64) -> Self {
+        Self {
+            centerline_length_m,
+            thickness_m: Some(thickness_m),
+            layer: String::new(),
+            source_label: String::new(),
+        }
+    }
+}
+
+/// 一组同截面柱的输入。`section_area_m2_each` 为**单根**截面面积；
+/// app 若只有截面合计，用 [`AutoColumnInput::from_total`] 换算，避免
+/// 把合计再乘个数。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoColumnInput {
+    /// 单根截面面积（m²）
+    pub section_area_m2_each: f64,
+    /// 根数
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+    /// 柱高（m）；None = 用参数柱高（默认层高）
+    #[serde(default)]
+    pub height_m: Option<f64>,
+    #[serde(default)]
+    pub layer: String,
+    #[serde(default)]
+    pub source_label: String,
+}
+
+impl AutoColumnInput {
+    pub fn new(section_area_m2_each: f64, count: u32) -> Self {
+        Self {
+            section_area_m2_each,
+            count,
+            height_m: None,
+            layer: String::new(),
+            source_label: String::new(),
+        }
+    }
+
+    /// 由截面合计 + 根数构造（图层汇总口径）：单根 = 合计/根数，
+    /// 生成时截面合计量测仍还原为原合计，不重复乘个数。
+    pub fn from_total(total_section_area_m2: f64, count: u32) -> Self {
+        let each = if count > 0 {
+            total_section_area_m2 / count as f64
+        } else {
+            0.0
+        };
+        Self::new(each, count)
+    }
+}
+
+/// 一组同规格梁的输入：组内长合计 × 宽 × 高。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoBeamInput {
+    /// 单根（或本组已合计）梁长（m）；与 `count` 相乘得组内总长
+    pub length_m: f64,
+    /// 梁宽（m）
+    pub width_m: f64,
+    /// 梁高（m）
+    pub height_m: f64,
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+    #[serde(default)]
+    pub layer: String,
+    #[serde(default)]
+    pub source_label: String,
+}
+
+impl AutoBeamInput {
+    pub fn new(length_m: f64, width_m: f64, height_m: f64) -> Self {
+        Self {
+            length_m,
+            width_m,
+            height_m,
+            count: 1,
+            layer: String::new(),
+            source_label: String::new(),
+        }
+    }
+}
+
+/// 一组同规格门/窗的输入（规格宽×高 + 樘数）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoDoorWindowInput {
+    pub kind: DoorWindowKind,
+    /// 规格宽（m，如 0.9）
+    pub width_m: f64,
+    /// 规格高（m，如 2.1；平面无高度时 app 传参数/占位高）
+    pub height_m: f64,
+    /// 樘数
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+    /// 所在墙厚（m）：洞口面积扣到该墙厚组；None = 扣默认墙厚组
+    /// （无此组时扣中心线最长组并在 warnings 明示）
+    #[serde(default)]
+    pub wall_thickness_m: Option<f64>,
+    #[serde(default)]
+    pub layer: String,
+    #[serde(default)]
+    pub source_label: String,
+}
+
+impl AutoDoorWindowInput {
+    pub fn new(kind: DoorWindowKind, width_m: f64, height_m: f64, count: u32) -> Self {
+        Self {
+            kind,
+            width_m,
+            height_m,
+            count,
+            wall_thickness_m: None,
+            layer: String::new(),
+            source_label: String::new(),
+        }
+    }
+
+    /// 单樘洞口面积（m²），仅作扣减。
+    pub fn opening_area_each_m2(&self) -> f64 {
+        self.width_m * self.height_m
+    }
+}
+
+/// 一个房间闭合环的输入（地面/踢脚/墙面联动）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoRoomInput {
+    pub name: String,
+    /// 房间面积（m²）
+    pub area_m2: f64,
+    /// 房间周长（m，内墙面周长）
+    pub perimeter_m: f64,
+    /// 门洞宽合计（m）：踢脚线按周长扣此宽；0 = 不扣
+    #[serde(default)]
+    pub door_width_total_m: f64,
+    /// 墙面扣洞口面积（m²，门窗洞口）；0 = 不扣
+    #[serde(default)]
+    pub opening_area_m2: f64,
+    #[serde(default)]
+    pub layer: String,
+    #[serde(default)]
+    pub source_label: String,
+}
+
+impl AutoRoomInput {
+    pub fn new(name: impl Into<String>, area_m2: f64, perimeter_m: f64) -> Self {
+        Self {
+            name: name.into(),
+            area_m2,
+            perimeter_m,
+            door_width_total_m: 0.0,
+            opening_area_m2: 0.0,
+            layer: String::new(),
+            source_label: String::new(),
+        }
+    }
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+/// 自动算量参数。数值字段用于生成与预览/校验；`*_expr` 为 Some 时公式
+/// 引用该表达式（如工程参数名「层高」）保持参数联动，数值仍须与参数
+/// 当前值一致（供洞口超墙等校验）。expr 为 None 时公式写字面量。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoTakeoffParams {
+    /// 来源图纸 id（如 "D01"），量测 id 前缀与行备注溯源用
+    pub drawing_id: String,
+    /// 楼层（写入生成行 floor，可空）
+    #[serde(default)]
+    pub floor: String,
+    /// 层高（m），墙高/房间墙面用
+    pub storey_height_m: f64,
+    #[serde(default)]
+    pub storey_height_expr: Option<String>,
+    /// 默认墙厚（m）：墙段未给墙厚、门窗未指明所在墙厚时用
+    pub default_wall_thickness_m: f64,
+    /// 默认墙厚组的公式表达式（如工程参数「墙厚」）；仅当组墙厚与默认
+    /// 墙厚一致（mm 归整）时引用，其余组写字面墙厚
+    #[serde(default)]
+    pub default_wall_thickness_expr: Option<String>,
+    /// 柱高（m）；None = 按层高
+    #[serde(default)]
+    pub column_height_m: Option<f64>,
+    #[serde(default)]
+    pub column_height_expr: Option<String>,
+    /// 踢脚高（m），房间踢脚用
+    pub skirting_height_m: f64,
+    #[serde(default)]
+    pub skirting_height_expr: Option<String>,
+    /// 是否生成墙体抹灰 m² 行（与墙体积 m³ 分行标注）
+    #[serde(default = "default_true")]
+    pub include_wall_plaster: bool,
+    /// 抹灰面数（双面 = 2）
+    #[serde(default = "default_plaster_sides")]
+    pub plaster_sides: f64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_plaster_sides() -> f64 {
+    2.0
+}
+
+impl Default for AutoTakeoffParams {
+    fn default() -> Self {
+        Self {
+            drawing_id: "D01".into(),
+            floor: String::new(),
+            storey_height_m: 3.0,
+            storey_height_expr: None,
+            default_wall_thickness_m: 0.24,
+            default_wall_thickness_expr: None,
+            column_height_m: None,
+            column_height_expr: None,
+            skirting_height_m: 0.1,
+            skirting_height_expr: None,
+            include_wall_plaster: true,
+            plaster_sides: 2.0,
+        }
+    }
+}
+
+impl AutoTakeoffParams {
+    pub fn column_height(&self) -> f64 {
+        self.column_height_m.unwrap_or(self.storey_height_m)
+    }
+}
+
+/// 自动算量全部输入：app 把 cad 候选/量测映射到这里，core 不感知 cad。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AutoTakeoffInput {
+    pub params: AutoTakeoffParams,
+    #[serde(default)]
+    pub walls: Vec<AutoWallInput>,
+    #[serde(default)]
+    pub columns: Vec<AutoColumnInput>,
+    #[serde(default)]
+    pub beams: Vec<AutoBeamInput>,
+    #[serde(default)]
+    pub door_windows: Vec<AutoDoorWindowInput>,
+    #[serde(default)]
+    pub rooms: Vec<AutoRoomInput>,
+}
+
+/// 生成结果：计算行树 + 量测量测（app 可直接落 doc；或用
+/// [`apply_auto_takeoff`] 一步完成清旧/upsert/追加）。
+#[derive(Debug, Clone, Default)]
+pub struct AutoTakeoffOutput {
+    /// 分组行 + 明细行（level 0 根组 / 1 类别组 / 2 明细），备注均带
+    /// [`AUTO_TAKEOFF_MARK`] 与来源图纸
+    pub rows: Vec<CalcRow>,
+    /// 本次生成/更新的量测（按标签 upsert 后的最终形态，id 稳定）；
+    /// 公式引用这些 id。洞口面积量测也在内（仅供扣减，不作结算）
+    pub measurements: Vec<MeasurementRecord>,
+    /// 明细行数（不含分组行）
+    pub item_count: usize,
+    /// 墙体积预览合计（m³，按参数数值算，供状态栏/校验；公式为准）
+    pub wall_volume_m3: f64,
+    /// 门樘数合计 / 窗樘数合计 / 未区分门窗樘数合计
+    pub door_count: u32,
+    pub window_count: u32,
+    pub door_window_count: u32,
+    /// 需人工核对的提示（洞口超墙、洞口归组推定、无墙可扣等）
+    pub warnings: Vec<String>,
+    /// [`apply_auto_takeoff`] 清掉的旧自动行数（纯 build 时为 0）
+    pub removed_old_rows: usize,
+    /// 因人工覆盖/锁定保留的旧自动行数（纯 build 时为 0）
+    pub retained_manual_rows: usize,
+}
+
+/// 清旧结果计数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearAutoRowsResult {
+    pub removed: usize,
+    /// 带自动标记但人工覆盖/锁定而保留的行数
+    pub retained_manual: usize,
+}
+
+/// 一行是否自动算量生成（含旧两入口标记）。
+pub fn is_auto_takeoff_row(row: &CalcRow) -> bool {
+    row.note.contains(AUTO_TAKEOFF_MARK)
+        || row.note.contains(LEGACY_GEO_MARK)
+        || row.note.contains(LEGACY_COMPONENT_MARK)
+}
+
+/// 清理旧自动行（防双入口重复计量）：新标记、旧 `[几何识别]`、
+/// 旧 `[自动生成:构件汇总]` 三种标记一并清，人工覆盖/锁定行保留。
+///
+/// 图纸范围：新标记与旧几何行备注带「来源图纸 {id}」，只清本图纸的；
+/// 旧构件汇总的明细行备注只有标记、无图纸 id（旧 app 写法），无法按
+/// 图纸区分，故该标记行全清（它本就是单入口生成，清掉由新入口替代）。
+/// `drawing_id` 为空时三标记全清（等价 [`clear_all_auto_takeoff_rows`]）。
+pub fn clear_auto_takeoff_rows(rows: &mut Vec<CalcRow>, drawing_id: &str) -> ClearAutoRowsResult {
+    let scope = format!("来源图纸 {}", drawing_id.trim());
+    let scoped = !drawing_id.trim().is_empty();
+    let mut result = ClearAutoRowsResult::default();
+    rows.retain(|r| {
+        let is_legacy_component = r.note.contains(LEGACY_COMPONENT_MARK);
+        let is_scoped_auto = (r.note.contains(AUTO_TAKEOFF_MARK)
+            || r.note.contains(LEGACY_GEO_MARK))
+            && (!scoped || r.note.contains(&scope));
+        if !is_legacy_component && !is_scoped_auto {
+            return true;
+        }
+        if r.requires_manual_confirm() {
+            result.retained_manual += 1;
+            true
+        } else {
+            result.removed += 1;
+            false
+        }
+    });
+    result
+}
+
+/// 不分图纸清理全部自动行（新+旧两标记，人工覆盖/锁定保留）。
+pub fn clear_all_auto_takeoff_rows(rows: &mut Vec<CalcRow>) -> ClearAutoRowsResult {
+    clear_auto_takeoff_rows(rows, "")
+}
+
+/// 纯生成：输入 + 已有量测（按标签 upsert、id 不冲突分配）→ 行树+量测。
+/// 不改任何外部状态；落 doc 用 [`apply_auto_takeoff`]。
+pub fn build_auto_takeoff(
+    input: &AutoTakeoffInput,
+    existing_measurements: &[MeasurementRecord],
+) -> Result<AutoTakeoffOutput, String> {
+    let p = &input.params;
+    validate_params(p)?;
+    let drawing_id = p.drawing_id.trim().to_string();
+    let mark_prefix = format!("{AUTO_TAKEOFF_MARK} 来源图纸 {drawing_id}");
+    let floor = p.floor.trim().to_string();
+    let storey_expr = expr_or_literal(&p.storey_height_expr, p.storey_height_m);
+    let skirting_expr = expr_or_literal(&p.skirting_height_expr, p.skirting_height_m);
+    let column_expr = expr_or_literal(&p.column_height_expr, p.column_height());
+
+    let mut meas_alloc = MeasAllocator::new(&drawing_id, existing_measurements);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut out = AutoTakeoffOutput::default();
+    let mut body: Vec<CalcRow> = Vec::new();
+
+    // ---------- 门窗先分组：樘数行数据 + 洞口面积按墙厚组归集 ----------
+    // 键 (类别, 宽mm, 高mm)
+    struct DwGroup {
+        count: u32,
+        layers: Vec<String>,
+        sources: Vec<String>,
+    }
+    let mut dw_groups: BTreeMap<(DoorWindowKind, i64, i64), DwGroup> = BTreeMap::new();
+    // 洞口面积按目标墙厚 mm 归集；None 键 = 未指明所在墙厚，待墙分组后定组
+    let mut opening_by_thickness: BTreeMap<Option<i64>, f64> = BTreeMap::new();
+    for (i, dw) in input.door_windows.iter().enumerate() {
+        check_positive(&format!("第{}组门窗规格宽", i + 1), dw.width_m)?;
+        check_positive(&format!("第{}组门窗规格高", i + 1), dw.height_m)?;
+        if dw.count == 0 {
+            return Err(format!("第{}组门窗樘数为 0", i + 1));
+        }
+        if let Some(t) = dw.wall_thickness_m {
+            check_positive(&format!("第{}组门窗所在墙厚", i + 1), t)?;
+        }
+        let key = (dw.kind, mm(dw.width_m), mm(dw.height_m));
+        let g = dw_groups.entry(key).or_insert_with(|| DwGroup {
+            count: 0,
+            layers: Vec::new(),
+            sources: Vec::new(),
+        });
+        g.count += dw.count;
+        push_unique(&mut g.layers, dw.layer.trim());
+        push_unique(&mut g.sources, dw.source_label.trim());
+        *opening_by_thickness
+            .entry(dw.wall_thickness_m.map(mm))
+            .or_insert(0.0) += dw.opening_area_each_m2() * dw.count as f64;
+        match dw.kind {
+            DoorWindowKind::Door => out.door_count += dw.count,
+            DoorWindowKind::Window => out.window_count += dw.count,
+            DoorWindowKind::DoorWindow => out.door_window_count += dw.count,
+        }
+    }
+
+    // ---------- 墙：按墙厚 mm 分组，中心线长合计 ----------
+    struct WallGroup {
+        centerline_m: f64,
+        segments: usize,
+        layers: Vec<String>,
+        sources: Vec<String>,
+    }
+    let mut wall_groups: BTreeMap<i64, WallGroup> = BTreeMap::new();
+    for (i, w) in input.walls.iter().enumerate() {
+        check_positive(&format!("第{}段墙中心线长", i + 1), w.centerline_length_m)?;
+        let t = w.thickness_m.unwrap_or(p.default_wall_thickness_m);
+        check_positive(&format!("第{}段墙厚", i + 1), t)?;
+        let g = wall_groups.entry(mm(t)).or_insert_with(|| WallGroup {
+            centerline_m: 0.0,
+            segments: 0,
+            layers: Vec::new(),
+            sources: Vec::new(),
+        });
+        g.centerline_m += w.centerline_length_m;
+        g.segments += 1;
+        push_unique(&mut g.layers, w.layer.trim());
+        push_unique(&mut g.sources, w.source_label.trim());
+    }
+
+    // 洞口归组：指明墙厚但无该组墙时并入未指明组并提示；未指明组扣
+    // 默认墙厚组，无此组扣中心线最长组（多组时提示人工核对）。
+    let mut opening_for_wall: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut unassigned_opening = 0.0;
+    for (key, area) in &opening_by_thickness {
+        match key {
+            Some(t) if wall_groups.contains_key(t) => {
+                *opening_for_wall.entry(*t).or_insert(0.0) += area;
+            }
+            Some(t) => {
+                warnings.push(format!(
+                    "门窗洞口 {area:.3}m² 指明所在墙厚 {t}mm，但无该墙厚墙段，已改扣其他墙组，请核对"
+                ));
+                unassigned_opening += area;
+            }
+            None => unassigned_opening += area,
+        }
+    }
+    if unassigned_opening > 1e-9 {
+        if wall_groups.is_empty() {
+            warnings.push(format!(
+                "门窗洞口面积 {unassigned_opening:.3}m² 无墙段可扣（未输入墙），仅生成门窗樘数行，请核对墙输入"
+            ));
+        } else {
+            let default_mm = mm(p.default_wall_thickness_m);
+            let target = if wall_groups.contains_key(&default_mm) {
+                default_mm
+            } else {
+                // 中心线最长组（BTreeMap 顺序下取 max，确定性）
+                *wall_groups
+                    .iter()
+                    .max_by(|a, b| a.1.centerline_m.total_cmp(&b.1.centerline_m))
+                    .map(|(k, _)| k)
+                    .unwrap()
+            };
+            if wall_groups.len() > 1 {
+                warnings.push(format!(
+                    "未指明所在墙厚的门窗洞口 {unassigned_opening:.3}m² 已扣 {target}mm 墙组；多墙厚时请在输入中指明所在墙厚核对"
+                ));
+            }
+            *opening_for_wall.entry(target).or_insert(0.0) += unassigned_opening;
+        }
+    }
+
+    if !wall_groups.is_empty() {
+        body.push(group_row(
+            1,
+            Specialty::Civil,
+            "墙体工程",
+            &mark_prefix,
+            &floor,
+        ));
+        for (t_mm, g) in &wall_groups {
+            let thickness_m = *t_mm as f64 / 1000.0;
+            let len_meas = meas_alloc.upsert(
+                first_layer(&g.layers),
+                MeasureKind::Length,
+                g.centerline_m,
+                "m",
+                format!("{drawing_id} / 自动算量 / 墙中心线长（{t_mm}厚）"),
+            );
+            let opening_area = opening_for_wall.get(t_mm).copied().unwrap_or(0.0);
+            let opening_meas = if opening_area > 1e-9 {
+                Some(meas_alloc.upsert(
+                    "",
+                    MeasureKind::Area,
+                    opening_area,
+                    "m²",
+                    format!(
+                        "{drawing_id} / 自动算量 / 门窗洞口面积（{t_mm}厚墙，仅供墙体扣减，不作结算）"
+                    ),
+                ))
+            } else {
+                None
+            };
+            let gross_area = g.centerline_m * p.storey_height_m;
+            if opening_area >= gross_area && opening_area > 0.0 {
+                warnings.push(format!(
+                    "{t_mm}厚墙洞口面积 {opening_area:.3}m² 已达到/超过毛墙面 {gross_area:.3}m²，净量为负或零，请核对中心线长、层高与洞口是否重复"
+                ));
+            }
+            let net_expr = match &opening_meas {
+                Some(om) => format!(
+                    "({}[墙中心线长:{t_mm}厚]*{storey_expr}[层高]-{}[扣门窗洞口])",
+                    len_meas.id, om.id
+                ),
+                None => format!("{}[墙中心线长:{t_mm}厚]*{storey_expr}[层高]", len_meas.id),
+            };
+            let thickness_expr = if *t_mm == mm(p.default_wall_thickness_m) {
+                expr_or_literal(&p.default_wall_thickness_expr, thickness_m)
+            } else {
+                fmt_num(thickness_m)
+            };
+            let volume = (gross_area - opening_area) * thickness_m;
+            out.wall_volume_m3 += volume;
+            let src = source_text(&g.layers, &g.sources);
+            let deduct_txt = if opening_meas.is_some() {
+                format!(
+                    "已扣门窗洞口 {opening_area:.3}m²（按规格宽×高×樘数，洞口量测仅供扣减，门窗按樘结算）"
+                )
+            } else {
+                "无门窗洞口可扣（未输入门窗或洞口为零，请核对）".to_string()
+            };
+            let mut row = CalcRow::item_from_measurement(
+                2,
+                Specialty::Civil,
+                format!("墙体砌筑体积（{t_mm}厚）"),
+                format!("{net_expr}*{thickness_expr}[墙厚{t_mm}]"),
+                "m³",
+                format!(
+                    "{mark_prefix}；{t_mm}厚墙 {} 段，中心线长合计 {:.3}m{src}；公式（中心线长×层高-洞口）×墙厚按 m³ 结算；{deduct_txt}",
+                    g.segments, g.centerline_m
+                ),
+                &len_meas,
+            );
+            row.floor = floor.clone();
+            row.item_feature = format!("{t_mm}厚墙按体积 m³ 结算，扣门窗洞口");
+            body.push(row);
+            out.item_count += 1;
+
+            if p.include_wall_plaster {
+                let sides = p.plaster_sides;
+                let sides_txt = if (sides - 2.0).abs() < 1e-9 {
+                    "双面".to_string()
+                } else if (sides - 1.0).abs() < 1e-9 {
+                    "单面".to_string()
+                } else {
+                    format!("{}面", fmt_num(sides))
+                };
+                let mut plaster = CalcRow::item_from_measurement(
+                    2,
+                    Specialty::Civil,
+                    format!("墙体抹灰面积（{t_mm}厚，{sides_txt}）"),
+                    format!("{net_expr}*{}[抹灰{sides_txt}]", fmt_num(sides)),
+                    "m²",
+                    format!(
+                        "{mark_prefix}；{t_mm}厚墙{sides_txt}抹灰按 m² 结算（与上方墙砌筑 m³ 分开计量、不得相加）；公式（中心线长×层高-洞口）×面数；{deduct_txt}"
+                    ),
+                    &len_meas,
+                );
+                plaster.floor = floor.clone();
+                plaster.item_feature = "墙体抹灰按面积 m² 结算，扣门窗洞口；非墙体体积".into();
+                body.push(plaster);
+                out.item_count += 1;
+            }
+        }
+    }
+
+    // ---------- 柱：按柱高 mm 分组，截面合计×柱高 ----------
+    struct ColGroup {
+        section_total_m2: f64,
+        count: u32,
+        layers: Vec<String>,
+        sources: Vec<String>,
+    }
+    let mut col_groups: BTreeMap<i64, ColGroup> = BTreeMap::new();
+    for (i, c) in input.columns.iter().enumerate() {
+        check_positive(&format!("第{}组柱截面面积", i + 1), c.section_area_m2_each)?;
+        if c.count == 0 {
+            return Err(format!("第{}组柱根数为 0", i + 1));
+        }
+        let h = c.height_m.unwrap_or_else(|| p.column_height());
+        check_positive(&format!("第{}组柱高", i + 1), h)?;
+        let g = col_groups.entry(mm(h)).or_insert_with(|| ColGroup {
+            section_total_m2: 0.0,
+            count: 0,
+            layers: Vec::new(),
+            sources: Vec::new(),
+        });
+        g.section_total_m2 += c.section_area_m2_each * c.count as f64;
+        g.count += c.count;
+        push_unique(&mut g.layers, c.layer.trim());
+        push_unique(&mut g.sources, c.source_label.trim());
+    }
+    if !col_groups.is_empty() {
+        body.push(group_row(
+            1,
+            Specialty::Civil,
+            "柱工程",
+            &mark_prefix,
+            &floor,
+        ));
+        for (h_mm, g) in &col_groups {
+            let meas = meas_alloc.upsert(
+                first_layer(&g.layers),
+                MeasureKind::Area,
+                g.section_total_m2,
+                "m²",
+                format!(
+                    "{drawing_id} / 自动算量 / 柱截面合计（柱高{h_mm}，{}根）",
+                    g.count
+                ),
+            );
+            // 柱高与参数柱高一致时引用表达式（参数联动），否则字面量
+            let h_expr = if *h_mm == mm(p.column_height()) {
+                column_expr.clone()
+            } else {
+                fmt_num(*h_mm as f64 / 1000.0)
+            };
+            let src = source_text(&g.layers, &g.sources);
+            let mut row = CalcRow::item_from_measurement(
+                2,
+                Specialty::Civil,
+                format!("柱混凝土体积（{}根）", g.count),
+                format!("{}[柱截面合计]*{h_expr}[柱高]", meas.id),
+                "m³",
+                format!(
+                    "{mark_prefix}；柱 {} 根，截面合计 {:.3}m²{src}；公式截面合计×柱高按 m³ 结算",
+                    g.count, g.section_total_m2
+                ),
+                &meas,
+            );
+            row.floor = floor.clone();
+            row.item_feature = "柱混凝土按体积 m³ 结算".into();
+            body.push(row);
+            out.item_count += 1;
+        }
+    }
+
+    // ---------- 梁：按宽×高规格分组，总长×宽×高 ----------
+    struct BeamGroup {
+        total_length_m: f64,
+        count: u32,
+        layers: Vec<String>,
+        sources: Vec<String>,
+    }
+    let mut beam_groups: BTreeMap<(i64, i64), BeamGroup> = BTreeMap::new();
+    for (i, b) in input.beams.iter().enumerate() {
+        check_positive(&format!("第{}组梁长", i + 1), b.length_m)?;
+        check_positive(&format!("第{}组梁宽", i + 1), b.width_m)?;
+        check_positive(&format!("第{}组梁高", i + 1), b.height_m)?;
+        if b.count == 0 {
+            return Err(format!("第{}组梁根数为 0", i + 1));
+        }
+        let g = beam_groups
+            .entry((mm(b.width_m), mm(b.height_m)))
+            .or_insert_with(|| BeamGroup {
+                total_length_m: 0.0,
+                count: 0,
+                layers: Vec::new(),
+                sources: Vec::new(),
+            });
+        g.total_length_m += b.length_m * b.count as f64;
+        g.count += b.count;
+        push_unique(&mut g.layers, b.layer.trim());
+        push_unique(&mut g.sources, b.source_label.trim());
+    }
+    if !beam_groups.is_empty() {
+        body.push(group_row(
+            1,
+            Specialty::Civil,
+            "梁工程",
+            &mark_prefix,
+            &floor,
+        ));
+        for ((w_mm, h_mm), g) in &beam_groups {
+            let meas = meas_alloc.upsert(
+                first_layer(&g.layers),
+                MeasureKind::Length,
+                g.total_length_m,
+                "m",
+                format!("{drawing_id} / 自动算量 / 梁总长（{w_mm}×{h_mm}）"),
+            );
+            let src = source_text(&g.layers, &g.sources);
+            let mut row = CalcRow::item_from_measurement(
+                2,
+                Specialty::Civil,
+                format!("梁混凝土体积（{w_mm}×{h_mm}，{}根）", g.count),
+                format!(
+                    "{}[梁总长]*{}[梁宽]*{}[梁高]",
+                    meas.id,
+                    fmt_num(*w_mm as f64 / 1000.0),
+                    fmt_num(*h_mm as f64 / 1000.0)
+                ),
+                "m³",
+                format!(
+                    "{mark_prefix}；梁 {w_mm}×{h_mm} 共 {} 根，总长 {:.3}m{src}；公式长×宽×高按 m³ 结算",
+                    g.count, g.total_length_m
+                ),
+                &meas,
+            );
+            row.floor = floor.clone();
+            row.item_feature = format!("梁 {w_mm}×{h_mm} 混凝土按体积 m³ 结算");
+            body.push(row);
+            out.item_count += 1;
+        }
+    }
+
+    // ---------- 门窗：每规格一行樘，公式=个数（引用个数 量测） ----------
+    if !dw_groups.is_empty() {
+        body.push(group_row(
+            1,
+            Specialty::Civil,
+            "门窗工程",
+            &mark_prefix,
+            &floor,
+        ));
+        for ((kind, w_mm, h_mm), g) in &dw_groups {
+            let spec = format!("{w_mm}×{h_mm}");
+            let meas = meas_alloc.upsert(
+                first_layer(&g.layers),
+                MeasureKind::Count,
+                g.count as f64,
+                "樘",
+                format!("{drawing_id} / 自动算量 / {}{spec}个数", kind.label()),
+            );
+            let opening_area = (*w_mm as f64 / 1000.0) * (*h_mm as f64 / 1000.0) * g.count as f64;
+            let src = source_text(&g.layers, &g.sources);
+            let mut row = CalcRow::item_from_measurement(
+                2,
+                Specialty::Civil,
+                format!("{} {spec}", kind.label()),
+                format!("{}[{}{spec}个数]", meas.id, kind.label()),
+                "樘",
+                format!(
+                    "{mark_prefix}；{} {spec} 共 {} 樘{src}；按规格以樘计量（不按面积结算）；洞口面积合计 {opening_area:.3}m² 仅供墙体/抹灰扣减",
+                    kind.label(),
+                    g.count
+                ),
+                &meas,
+            );
+            row.floor = floor.clone();
+            row.item_feature = format!("{}规格 {spec}，按樘计量", kind.label());
+            body.push(row);
+            out.item_count += 1;
+        }
+    }
+
+    // ---------- 房间：地面/踢脚/墙面 m²（复用 rooms 联动） ----------
+    if !input.rooms.is_empty() {
+        body.push(group_row(
+            1,
+            Specialty::Decoration,
+            "房间装修",
+            &mark_prefix,
+            &floor,
+        ));
+        let mut name_seen: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, room) in input.rooms.iter().enumerate() {
+            let name = room.name.trim();
+            if name.is_empty() {
+                return Err(format!("第{}个房间名不能为空", i + 1));
+            }
+            check_positive(&format!("房间「{name}」面积"), room.area_m2)?;
+            check_positive(&format!("房间「{name}」周长"), room.perimeter_m)?;
+            check_non_negative(
+                &format!("房间「{name}」门洞宽合计"),
+                room.door_width_total_m,
+            )?;
+            check_non_negative(&format!("房间「{name}」墙面洞口面积"), room.opening_area_m2)?;
+            if room.door_width_total_m >= room.perimeter_m && room.door_width_total_m > 0.0 {
+                warnings.push(format!(
+                    "房间「{name}」门洞宽合计 {:.3}m 已达到/超过周长 {:.3}m，踢脚线净长为负或零，请核对",
+                    room.door_width_total_m, room.perimeter_m
+                ));
+            }
+            // 同名房间量测标签加序号防 upsert 串行
+            let nth = {
+                let e = name_seen.entry(name.to_string()).or_insert(0);
+                *e += 1;
+                *e
+            };
+            let tag = if nth > 1 {
+                format!("{name}#{nth}")
+            } else {
+                name.to_string()
+            };
+            let area_meas = meas_alloc.upsert(
+                room.layer.trim(),
+                MeasureKind::Area,
+                room.area_m2,
+                "m²",
+                format!("{drawing_id} / 自动算量 / 房间「{tag}」面积"),
+            );
+            let peri_meas = meas_alloc.upsert(
+                room.layer.trim(),
+                MeasureKind::Length,
+                room.perimeter_m,
+                "m",
+                format!("{drawing_id} / 自动算量 / 房间「{tag}」周长"),
+            );
+            let opening_meas = if room.opening_area_m2 > 1e-9 {
+                Some(meas_alloc.upsert(
+                    room.layer.trim(),
+                    MeasureKind::Area,
+                    room.opening_area_m2,
+                    "m²",
+                    format!(
+                        "{drawing_id} / 自动算量 / 房间「{tag}」墙面洞口面积（仅供墙面扣减，不作结算）"
+                    ),
+                ))
+            } else {
+                None
+            };
+            let mut link = RoomLinkInput::new(name, area_meas, peri_meas);
+            link.floor = floor.clone();
+            link.storey_height_expr = storey_expr.clone();
+            link.skirting_height_expr = skirting_expr.clone();
+            link.door_width_m = room.door_width_total_m;
+            link.wall_opening_measurement = opening_meas;
+            link.storey_height_m = Some(p.storey_height_m);
+            link.skirting_height_m = Some(p.skirting_height_m);
+            let result = build_room_rows(2, &link)?;
+            for mut row in result.rows {
+                row.note = format!("{mark_prefix}；{}", row.note);
+                if !room.source_label.trim().is_empty() {
+                    row.note
+                        .push_str(&format!("；来源[{}]", room.source_label.trim()));
+                }
+                body.push(row);
+                out.item_count += 1;
+            }
+        }
+    }
+
+    if out.item_count == 0 {
+        return Err("自动算量无可生成项：墙/柱/梁/门窗/房间输入均为空，请先识别或量测构件".into());
+    }
+
+    let mut root = CalcRow::group(0, Specialty::Civil, "自动算量（自动生成）");
+    root.note = format!(
+        "{mark_prefix}；单一自动算量入口生成（墙/柱/梁按 m³、抹灰/房间按 m²、门窗按规格以樘计量，洞口面积仅供扣减）；重复生成自动替换本图纸旧 {AUTO_TAKEOFF_MARK} 及旧入口标记行，人工覆盖/锁定行保留；候选为推定必须人工核对"
+    );
+    root.floor = floor;
+    out.rows.push(root);
+    out.rows.extend(body);
+    out.measurements = meas_alloc.into_measurements();
+    out.warnings = warnings;
+    Ok(out)
+}
+
+/// 一步落 doc：先纯生成（失败不改 doc），再清旧自动行（含旧两标记，
+/// 人工覆盖/锁定保留）、量测按 id upsert 进 `doc.measurements`、追加
+/// 新行树。重复调用行数不变（防双入口重复计量）。
+/// 返回结果含 `removed_old_rows` / `retained_manual_rows` 供状态栏提示；
+/// 保留的人工行若与新行同项，须人工处理（warnings 不代替该提示）。
+pub fn apply_auto_takeoff(
+    doc: &mut ProjectDoc,
+    input: &AutoTakeoffInput,
+) -> Result<AutoTakeoffOutput, String> {
+    let mut out = build_auto_takeoff(input, &doc.measurements)?;
+    let cleared = clear_auto_takeoff_rows(&mut doc.rows, &input.params.drawing_id);
+    out.removed_old_rows = cleared.removed;
+    out.retained_manual_rows = cleared.retained_manual;
+    for meas in &out.measurements {
+        if let Some(existing) = doc.measurements.iter_mut().find(|m| m.id == meas.id) {
+            *existing = meas.clone();
+        } else {
+            doc.measurements.push(meas.clone());
+        }
+    }
+    doc.rows.extend(out.rows.iter().cloned());
+    Ok(out)
+}
+
+// ---------- 内部工具 ----------
+
+fn validate_params(p: &AutoTakeoffParams) -> Result<(), String> {
+    if p.drawing_id.trim().is_empty() {
+        return Err("自动算量参数 drawing_id 不能为空（如 \"D01\"）".into());
+    }
+    check_positive("层高", p.storey_height_m)?;
+    check_positive("默认墙厚", p.default_wall_thickness_m)?;
+    if let Some(h) = p.column_height_m {
+        check_positive("柱高", h)?;
+    }
+    check_non_negative("踢脚高", p.skirting_height_m)?;
+    if p.include_wall_plaster {
+        check_positive("抹灰面数", p.plaster_sides)?;
+    }
+    for (name, expr) in [
+        ("层高表达式", &p.storey_height_expr),
+        ("默认墙厚表达式", &p.default_wall_thickness_expr),
+        ("柱高表达式", &p.column_height_expr),
+        ("踢脚高表达式", &p.skirting_height_expr),
+    ] {
+        if let Some(e) = expr {
+            if e.trim().is_empty() {
+                return Err(format!("{name}不能为空串（不用参数联动时传 None）"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_positive(name: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("{name}必须为正有限数（当前 {v}）"));
+    }
+    Ok(())
+}
+
+fn check_non_negative(name: &str, v: f64) -> Result<(), String> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("{name}必须为非负有限数（当前 {v}）"));
+    }
+    Ok(())
+}
+
+/// 米 → mm 归整（分组键）：0.24→240，0.897→897（规格已由 app 归整时不变）。
+fn mm(v_m: f64) -> i64 {
+    (v_m * 1000.0).round() as i64
+}
+
+fn fmt_num(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn expr_or_literal(expr: &Option<String>, value: f64) -> String {
+    match expr {
+        Some(e) => e.trim().to_string(),
+        None => fmt_num(value),
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, v: &str) {
+    if !v.is_empty() && !list.iter().any(|x| x == v) {
+        list.push(v.to_string());
+    }
+}
+
+fn first_layer(layers: &[String]) -> &str {
+    layers.first().map(|s| s.as_str()).unwrap_or_default()
+}
+
+fn source_text(layers: &[String], sources: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !layers.is_empty() {
+        parts.push(format!("图层[{}]", layers.join("/")));
+    }
+    if !sources.is_empty() {
+        parts.push(format!("来源[{}]", sources.join("；")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("，{}", parts.join("，"))
+    }
+}
+
+fn group_row(
+    level: u8,
+    specialty: Specialty,
+    name: &str,
+    mark_prefix: &str,
+    floor: &str,
+) -> CalcRow {
+    let mut g = CalcRow::group(level, specialty, name);
+    g.note = mark_prefix.to_string();
+    g.floor = floor.to_string();
+    debug_assert_eq!(g.kind, RowKind::Group);
+    g
+}
+
+/// 量测分配器：按标签 upsert（同标签复用旧 id 更新数值，不堆叠），
+/// 新量测分配 `{drawing_id}_M###` 且不与已有 id 冲突。
+struct MeasAllocator {
+    drawing_id: String,
+    by_label: BTreeMap<String, MeasurementRecord>,
+    used_ids: HashSet<String>,
+    order: Vec<String>,
+}
+
+impl MeasAllocator {
+    fn new(drawing_id: &str, existing: &[MeasurementRecord]) -> Self {
+        Self {
+            drawing_id: drawing_id.to_string(),
+            by_label: existing
+                .iter()
+                .map(|m| (m.label.clone(), m.clone()))
+                .collect(),
+            used_ids: existing.iter().map(|m| m.id.clone()).collect(),
+            order: Vec::new(),
+        }
+    }
+
+    fn upsert(
+        &mut self,
+        layer: &str,
+        kind: MeasureKind,
+        raw_value: f64,
+        unit: &str,
+        label: String,
+    ) -> MeasurementRecord {
+        if let Some(m) = self.by_label.get_mut(&label) {
+            m.raw_value = raw_value;
+            m.kind = kind;
+            m.unit = unit.to_string();
+            if !layer.trim().is_empty() {
+                m.layer = layer.trim().to_string();
+            }
+            let rec = m.clone();
+            if !self.order.contains(&label) {
+                self.order.push(label);
+            }
+            return rec;
+        }
+        let prefix = format!("{}_M", self.drawing_id);
+        let mut n = 1usize;
+        loop {
+            let id = format!("{prefix}{n:03}");
+            if !self.used_ids.contains(&id) {
+                self.used_ids.insert(id.clone());
+                let rec = MeasurementRecord {
+                    id,
+                    drawing_id: self.drawing_id.clone(),
+                    layer: layer.trim().to_string(),
+                    kind,
+                    raw_value,
+                    unit: unit.to_string(),
+                    label: label.clone(),
+                };
+                self.by_label.insert(label.clone(), rec.clone());
+                self.order.push(label);
+                return rec;
+            }
+            n += 1;
+        }
+    }
+
+    fn into_measurements(self) -> Vec<MeasurementRecord> {
+        self.order
+            .iter()
+            .filter_map(|label| self.by_label.get(label).cloned())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evaluate_tree;
+
+    /// 金样：两间房外墙 8×6m + 一道内墙，中心线合计
+    /// 外墙周长 28 + 内墙 5.76 = 33.76m，墙厚 240，层高 3.0，
+    /// 一门 900×2100、一窗 1500×1500。
+    fn gold_input() -> AutoTakeoffInput {
+        AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                drawing_id: "D01".into(),
+                storey_height_m: 3.0,
+                default_wall_thickness_m: 0.24,
+                ..AutoTakeoffParams::default()
+            },
+            // 外墙四段 8+8+6+6=28，内墙 5.76；中心线长只计一次
+            walls: vec![
+                AutoWallInput::new(8.0, 0.24),
+                AutoWallInput::new(8.0, 0.24),
+                AutoWallInput::new(6.0, 0.24),
+                AutoWallInput::new(6.0, 0.24),
+                AutoWallInput::new(5.76, 0.24),
+            ],
+            door_windows: vec![
+                AutoDoorWindowInput::new(DoorWindowKind::Door, 0.9, 2.1, 1),
+                AutoDoorWindowInput::new(DoorWindowKind::Window, 1.5, 1.5, 1),
+            ],
+            ..AutoTakeoffInput::default()
+        }
+    }
+
+    fn item_rows<'a>(rows: &'a [CalcRow], unit: &str) -> Vec<&'a CalcRow> {
+        rows.iter()
+            .filter(|r| r.kind == RowKind::Item && r.unit == unit)
+            .collect()
+    }
+
+    fn eval_of(doc: &ProjectDoc, row: &CalcRow) -> f64 {
+        let idx = doc
+            .rows
+            .iter()
+            .position(|r| r == row)
+            .expect("行应在 doc 中");
+        evaluate_tree(doc)[idx]
+            .subtotal
+            .clone()
+            .expect("公式应可求值")
+    }
+
+    #[test]
+    fn gold_wall_volume_door_window_counts() {
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear(); // 去掉默认示例行，只验生成行
+        let out = apply_auto_takeoff(&mut doc, &gold_input()).unwrap();
+
+        // 墙体积 = (33.76×3.0-0.9×2.1-1.5×1.5)×0.24 = 23.3136 ≈ 23.31
+        assert!(
+            (out.wall_volume_m3 - 23.3136).abs() < 0.01,
+            "{}",
+            out.wall_volume_m3
+        );
+        let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
+            .into_iter()
+            .filter(|r| r.name.contains("墙体砌筑体积"))
+            .collect();
+        assert_eq!(wall_rows.len(), 1, "240厚墙只应一行，不得双入口重复");
+        let v = eval_of(&doc, wall_rows[0]);
+        assert!((v - 23.31).abs() <= 0.01, "墙体积 {v} 应为 23.31±0.01");
+
+        // 无图层总长双倍：中心线量测 = 33.76，不是双线翻倍的 67.52
+        let len_meas = doc
+            .measurements
+            .iter()
+            .find(|m| m.label.contains("墙中心线长"))
+            .expect("应有墙中心线量测");
+        assert!(
+            (len_meas.raw_value - 33.76).abs() < 1e-9,
+            "{}",
+            len_meas.raw_value
+        );
+        // 洞口量测 = 1.89+2.25 = 4.14，只扣一次
+        let opening = doc
+            .measurements
+            .iter()
+            .find(|m| m.label.contains("洞口面积"))
+            .expect("应有洞口扣减量测");
+        assert!(
+            (opening.raw_value - 4.14).abs() < 1e-9,
+            "{}",
+            opening.raw_value
+        );
+        assert_eq!(wall_rows[0].formula.matches(&opening.id).count(), 1);
+
+        // 门 1 樘、窗 1 樘，每规格一行、单位樘、公式=个数
+        let dw_rows = item_rows(&doc.rows, "樘");
+        assert_eq!(dw_rows.len(), 2);
+        let door = dw_rows.iter().find(|r| r.name == "门 900×2100").unwrap();
+        let window = dw_rows.iter().find(|r| r.name == "窗 1500×1500").unwrap();
+        assert_eq!(eval_of(&doc, door), 1.0);
+        assert_eq!(eval_of(&doc, window), 1.0);
+        assert_eq!(out.door_count, 1);
+        assert_eq!(out.window_count, 1);
+
+        // 抹灰 m² 与体积行分开：(33.76×3-4.14)×2 = 194.28
+        let plaster: Vec<&CalcRow> = item_rows(&doc.rows, "m²")
+            .into_iter()
+            .filter(|r| r.name.contains("抹灰"))
+            .collect();
+        assert_eq!(plaster.len(), 1);
+        assert!((eval_of(&doc, plaster[0]) - 194.28).abs() < 0.01);
+
+        // 全部生成行带统一标记
+        assert!(doc.rows.iter().all(|r| r.note.contains(AUTO_TAKEOFF_MARK)));
+    }
+
+    #[test]
+    fn gold_regeneration_no_duplicate_rows() {
+        let mut doc = ProjectDoc::default();
+        // 预置一条人工行，重复生成不得误删
+        doc.rows.push(CalcRow::item(
+            0,
+            Specialty::Civil,
+            "",
+            "人工行",
+            "1",
+            "1",
+            "项",
+            "手工添加",
+        ));
+        let first = apply_auto_takeoff(&mut doc, &gold_input()).unwrap();
+        let rows_after_first = doc.rows.len();
+        let meas_after_first = doc.measurements.len();
+        assert_eq!(first.removed_old_rows, 0);
+
+        let second = apply_auto_takeoff(&mut doc, &gold_input()).unwrap();
+        assert_eq!(doc.rows.len(), rows_after_first, "二次生成行数不变");
+        assert_eq!(
+            doc.measurements.len(),
+            meas_after_first,
+            "量测 upsert 不堆叠"
+        );
+        assert!(second.removed_old_rows > 0, "旧自动行应被清掉再生成");
+        assert_eq!(
+            item_rows(&doc.rows, "m³")
+                .iter()
+                .filter(|r| r.name.contains("墙体砌筑体积"))
+                .count(),
+            1,
+            "无重复墙体积行"
+        );
+        assert!(doc.rows.iter().any(|r| r.name == "人工行"));
+    }
+
+    #[test]
+    fn wall_thickness_grouping_two_rows() {
+        let mut input = gold_input();
+        input.walls = vec![
+            AutoWallInput::new(10.0, 0.24),
+            AutoWallInput::new(5.0, 0.12),
+            AutoWallInput::new(3.0, 0.12),
+        ];
+        input.door_windows = vec![
+            // 门在 120 内墙上：洞口只扣 120 组
+            AutoDoorWindowInput {
+                wall_thickness_m: Some(0.12),
+                ..AutoDoorWindowInput::new(DoorWindowKind::Door, 0.9, 2.1, 1)
+            },
+        ];
+        let mut doc = ProjectDoc::default();
+        apply_auto_takeoff(&mut doc, &input).unwrap();
+        let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
+            .into_iter()
+            .filter(|r| r.name.contains("墙体砌筑体积"))
+            .collect();
+        assert_eq!(wall_rows.len(), 2, "240 与 120 应分两行");
+        let r240 = wall_rows.iter().find(|r| r.name.contains("240")).unwrap();
+        let r120 = wall_rows.iter().find(|r| r.name.contains("120")).unwrap();
+        // 240: 10×3×0.24=7.2（无洞口）；120: (8×3-1.89)×0.12=2.6532
+        assert!((eval_of(&doc, r240) - 7.2).abs() < 0.01);
+        assert!((eval_of(&doc, r120) - 2.6532).abs() < 0.01);
+    }
+
+    #[test]
+    fn clear_legacy_marks_keeps_manual_and_locked() {
+        let mk = |name: &str, note: &str| {
+            CalcRow::item(1, Specialty::Civil, "", name, "1", "1", "m³", note)
+        };
+        let mut manual = mk("旧几何人工覆盖行", "[几何识别] 来源图纸 D01 墙");
+        manual.mark_manual_override("按现场签证");
+        let mut locked = mk("旧构件锁定行", "[自动生成:构件汇总] 墙");
+        locked.locked = true;
+        let mut rows = vec![
+            mk("旧几何行", "[几何识别] 来源图纸 D01 墙"),
+            mk("旧几何他图行", "[几何识别] 来源图纸 D02 墙"),
+            mk("旧构件行", "[自动生成:构件汇总] 墙砌筑"),
+            mk("新自动行", "[自动算量] 来源图纸 D01；墙"),
+            mk("人工行", "手工添加"),
+            manual,
+            locked,
+        ];
+        let res = clear_auto_takeoff_rows(&mut rows, "D01");
+        // 清：旧几何 D01、旧构件、新自动 D01；留：他图几何、人工行、
+        // 人工覆盖、锁定
+        assert_eq!(res.removed, 3);
+        assert_eq!(res.retained_manual, 2);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["旧几何他图行", "人工行", "旧几何人工覆盖行", "旧构件锁定行"]
+        );
+        // 全清模式连他图旧行一起清，人工覆盖/锁定仍保留
+        let res2 = clear_all_auto_takeoff_rows(&mut rows);
+        assert_eq!(res2.removed, 1);
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|r| !is_auto_takeoff_row(r) || r.requires_manual_confirm())
+        );
+    }
+
+    #[test]
+    fn apply_clears_legacy_rows_no_double_count() {
+        // 双入口遗留：旧几何+旧构件各一份墙行，apply 后只剩新入口一份
+        let mut doc = ProjectDoc::default();
+        for (name, note) in [
+            ("墙体砌筑体积（几何识别5段）", "[几何识别] 来源图纸 D01 墙"),
+            ("墙体砌筑体积", "[自动生成:构件汇总] 墙砌筑按 m³"),
+        ] {
+            doc.rows.push(CalcRow::item(
+                1,
+                Specialty::Civil,
+                "",
+                name,
+                "23.31",
+                "1",
+                "m³",
+                note,
+            ));
+        }
+        let out = apply_auto_takeoff(&mut doc, &gold_input()).unwrap();
+        assert_eq!(out.removed_old_rows, 2);
+        assert_eq!(
+            item_rows(&doc.rows, "m³")
+                .iter()
+                .filter(|r| r.name.contains("墙体砌筑体积"))
+                .count(),
+            1
+        );
+        assert!(
+            doc.rows
+                .iter()
+                .all(|r| !r.note.contains(LEGACY_GEO_MARK)
+                    && !r.note.contains(LEGACY_COMPONENT_MARK))
+        );
+    }
+
+    #[test]
+    fn column_beam_room_rows() {
+        let mut input = gold_input();
+        input.columns = vec![AutoColumnInput::new(0.16, 4)]; // 400×400×4
+        input.beams = vec![AutoBeamInput {
+            count: 2,
+            ..AutoBeamInput::new(6.0, 0.25, 0.5)
+        }];
+        input.rooms = vec![AutoRoomInput {
+            door_width_total_m: 0.9,
+            opening_area_m2: 1.89,
+            ..AutoRoomInput::new("客厅", 24.0, 20.0)
+        }];
+        let mut doc = ProjectDoc::default();
+        apply_auto_takeoff(&mut doc, &input).unwrap();
+
+        let col = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("柱混凝土体积"))
+            .unwrap();
+        assert_eq!(col.unit, "m³");
+        assert!((eval_of(&doc, col) - 0.16 * 4.0 * 3.0).abs() < 0.01); // 1.92
+
+        let beam = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("梁混凝土体积"))
+            .unwrap();
+        assert_eq!(beam.unit, "m³");
+        assert!((eval_of(&doc, beam) - 12.0 * 0.25 * 0.5).abs() < 0.01); // 1.5
+
+        // 房间地面 24 / 踢脚 (20-0.9)×0.1=1.91 / 墙面 20×3-1.89=58.11
+        for (name, expect) in [
+            ("客厅地面", 24.0),
+            ("客厅踢脚线", 1.91),
+            ("客厅墙面", 58.11),
+        ] {
+            let row = doc.rows.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(row.unit, "m²", "{name}");
+            assert!(
+                (eval_of(&doc, row) - expect).abs() < 0.01,
+                "{name} {} != {expect}",
+                eval_of(&doc, row)
+            );
+            assert!(row.note.contains(AUTO_TAKEOFF_MARK), "{name} 应带统一标记");
+        }
+    }
+
+    #[test]
+    fn param_expr_linkage_and_invalid_input_keeps_doc() {
+        let mut input = gold_input();
+        input.params.storey_height_expr = Some("层高".into());
+        input.params.default_wall_thickness_expr = Some("墙厚".into());
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        let wall = out
+            .rows
+            .iter()
+            .find(|r| r.name.contains("墙体砌筑体积"))
+            .unwrap();
+        assert!(wall.formula.contains("层高[层高]"), "{}", wall.formula);
+        assert!(wall.formula.contains("墙厚[墙厚240]"), "{}", wall.formula);
+
+        // 无效输入报错且不改 doc（不清旧行）
+        let mut doc = ProjectDoc::default();
+        apply_auto_takeoff(&mut doc, &gold_input()).unwrap();
+        let before = doc.rows.len();
+        let mut bad = gold_input();
+        bad.walls[0].centerline_length_m = -1.0;
+        assert!(apply_auto_takeoff(&mut doc, &bad).is_err());
+        assert_eq!(doc.rows.len(), before);
+        // 全空输入报错
+        assert!(build_auto_takeoff(&AutoTakeoffInput::default(), &[]).is_err());
+    }
+}
