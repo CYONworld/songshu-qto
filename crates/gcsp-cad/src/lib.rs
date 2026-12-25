@@ -11,6 +11,7 @@ pub mod geometry;
 mod pdf;
 mod proxy;
 pub mod rebar;
+mod tile_cache;
 mod underlay;
 
 pub use underlay::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, UnderlayImage};
@@ -2848,6 +2849,35 @@ pub fn render_cad_preview_png_with_blocks(
     excluded_blocks: &HashSet<usize>,
     show_block_markers: bool,
 ) -> Result<(), String> {
+    // 大图（图元数达阈值）静态图元层走分块离屏缓存，小图全量直绘；
+    // 公开签名与 app 侧调用不变，缓存细节见 tile_cache 模块文档。
+    let use_tile_cache = doc.primitives.len() >= tile_cache::MIN_PRIMITIVES_FOR_CACHE;
+    let pixmap = render_cad_pixmap(
+        doc,
+        width,
+        height,
+        opts,
+        excluded_blocks,
+        show_block_markers,
+        use_tile_cache,
+    )?;
+    pixmap
+        .save_png(out_png)
+        .map_err(|e| format!("保存图纸预览图失败: {e}"))?;
+    Ok(())
+}
+
+/// 渲染到 pixmap（内部）：底图 -> 静态图元层（分块缓存或直绘）->
+/// 动态层（徽章/图块/平法/描量标记每帧重绘）。
+fn render_cad_pixmap(
+    doc: &CadDocument,
+    width: u32,
+    height: u32,
+    opts: &CadRenderOptions,
+    excluded_blocks: &HashSet<usize>,
+    show_block_markers: bool,
+    use_tile_cache: bool,
+) -> Result<tiny_skia::Pixmap, String> {
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("创建画布失败")?;
     pixmap.fill(tiny_skia::Color::from_rgba8(22, 26, 34, 255));
 
@@ -2857,7 +2887,6 @@ pub fn render_cad_preview_png_with_blocks(
         .filter(|(_, l)| l.visible)
         .map(|(k, _)| k.as_str())
         .collect();
-    let highlight_layer = opts.highlight_layer.as_deref();
     let (scale, (cx_w, cy_w)) = view_transform(doc, width, height, opts);
     let (cx_s, cy_s) = (width as f64 * 0.5, height as f64 * 0.5);
     let to_s = |wx: f64, wy: f64| -> (f32, f32) {
@@ -2883,162 +2912,19 @@ pub fn render_cad_preview_png_with_blocks(
         .keys()
         .map(|k| (k.as_str(), classify_layer_category(k)))
         .collect();
-    let (vw, vh) = (width as f32, height as f32);
-    for prim in &doc.primitives {
-        let (layer, color_idx) = match prim {
-            CadPrimitive::Line {
-                layer, color_idx, ..
-            }
-            | CadPrimitive::Polyline {
-                layer, color_idx, ..
-            }
-            | CadPrimitive::Circle {
-                layer, color_idx, ..
-            }
-            | CadPrimitive::Arc {
-                layer, color_idx, ..
-            } => (layer.as_str(), *color_idx),
-        };
-        if !visible_layers.contains(layer) {
-            continue;
-        }
-        let cat = layer_cat
-            .get(layer)
-            .copied()
-            .unwrap_or(ComponentCategory::Other);
-        let is_hl = highlight_layer == Some(layer);
-        let filtered_out = opts.category_filter.map(|f| f != cat).unwrap_or(false);
-        // 着色优先级：追溯高亮 > 类别筛选压暗 > 类别色（墙/柱加粗醒目，轴线/标注压暗）
-        let (r, g, b, alpha, w) = if is_hl {
-            (251, 191, 36, 255, 3.6) // 琥珀金高亮所追溯图层
-        } else if filtered_out {
-            let (r0, g0, b0) = cat.color_rgb();
-            (r0, g0, b0, 22, 0.8) // 筛选外类别极淡，只留方位参照
-        } else if highlight_layer.is_some() {
-            let (r0, g0, b0) = cat.color_rgb();
-            (r0, g0, b0, 110, 1.0)
-        } else {
-            let (r0, g0, b0) = cat.color_rgb();
-            match cat {
-                ComponentCategory::Wall => (r0, g0, b0, 255, 2.6),
-                ComponentCategory::Column => (r0, g0, b0, 255, 2.8),
-                ComponentCategory::Beam => (r0, g0, b0, 240, 1.9),
-                ComponentCategory::DoorWindow => (r0, g0, b0, 235, 1.6),
-                ComponentCategory::Axis | ComponentCategory::Annotation => (r0, g0, b0, 130, 0.9),
-                ComponentCategory::Other => {
-                    let (a, bb, c) = aci_to_rgba(color_idx);
-                    (a, bb, c, 200, 1.2)
-                }
-            }
-        };
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color(tiny_skia::Color::from_rgba8(r, g, b, alpha));
-        paint.anti_alias = !opts.fast_preview;
-        let stroke = tiny_skia::Stroke {
-            width: w,
-            ..Default::default()
-        };
-
-        let mut pb = tiny_skia::PathBuilder::new();
-        match prim {
-            CadPrimitive::Line { x1, y1, x2, y2, .. } => {
-                let p1 = to_s(*x1, *y1);
-                let p2 = to_s(*x2, *y2);
-                pb.move_to(p1.0, p1.1);
-                pb.line_to(p2.0, p2.1);
-            }
-            CadPrimitive::Polyline { pts, closed, .. } => {
-                if let Some((x0, y0)) = pts.first() {
-                    let p0 = to_s(*x0, *y0);
-                    pb.move_to(p0.0, p0.1);
-                    for &(x, y) in pts.iter().skip(1) {
-                        let p = to_s(x, y);
-                        pb.line_to(p.0, p.1);
-                    }
-                    if *closed {
-                        pb.close();
-                    }
-                }
-            }
-            CadPrimitive::Circle { cx, cy, r, .. } => {
-                let seg = if opts.fast_preview { 14 } else { 36 };
-                for i in 0..=seg {
-                    let ang = (i as f64) * 2.0 * std::f64::consts::PI / seg as f64;
-                    let p = to_s(cx + r * ang.cos(), cy + r * ang.sin());
-                    if i == 0 {
-                        pb.move_to(p.0, p.1);
-                    } else {
-                        pb.line_to(p.0, p.1);
-                    }
-                }
-                pb.close();
-            }
-            CadPrimitive::Arc {
-                cx,
-                cy,
-                r,
-                start_deg,
-                end_deg,
-                ..
-            } => {
-                let mut sweep = (end_deg - start_deg).rem_euclid(360.0);
-                if sweep <= 0.0 {
-                    sweep = 360.0;
-                }
-                let seg = if opts.fast_preview { 10 } else { 24 };
-                for i in 0..=seg {
-                    let ang = (start_deg + sweep * (i as f64) / seg as f64).to_radians();
-                    let p = to_s(cx + r * ang.cos(), cy + r * ang.sin());
-                    if i == 0 {
-                        pb.move_to(p.0, p.1);
-                    } else {
-                        pb.line_to(p.0, p.1);
-                    }
-                }
-            }
-        }
-        if let Some(path) = pb.finish() {
-            // 视口裁剪：完全在画布外的图元跳过绘制（大图拖拽/放大时省大量绘制）
-            let bb = path.bounds();
-            if bb.right() < -40.0
-                || bb.bottom() < -40.0
-                || bb.left() > vw + 40.0
-                || bb.top() > vh + 40.0
-            {
-                continue;
-            }
-            // 墙/柱闭合轮廓半透明填充，一眼认出构件实体
-            let is_closed_poly = matches!(prim, CadPrimitive::Polyline { closed: true, .. })
-                || matches!(prim, CadPrimitive::Circle { .. });
-            if is_closed_poly
-                && !filtered_out
-                && matches!(cat, ComponentCategory::Wall | ComponentCategory::Column)
-            {
-                let mut fill = tiny_skia::Paint::default();
-                fill.set_color(tiny_skia::Color::from_rgba8(
-                    r,
-                    g,
-                    b,
-                    if is_hl { 70 } else { 46 },
-                ));
-                fill.anti_alias = !opts.fast_preview;
-                pixmap.fill_path(
-                    &path,
-                    &fill,
-                    tiny_skia::FillRule::Winding,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
-            }
-            pixmap.stroke_path(
-                &path,
-                &paint,
-                &stroke,
-                tiny_skia::Transform::identity(),
-                None,
-            );
-        }
-    }
+    // 静态图元层：分块离屏缓存（大图）或全量直绘（小图/回退）。
+    // 高亮在缓存路径为动态叠加层、直绘路径烘焙着色，见 tile_cache。
+    tile_cache::draw_static_primitives(
+        &mut pixmap,
+        doc,
+        opts,
+        &visible_layers,
+        &layer_cat,
+        scale,
+        (cx_w, cy_w),
+        (cx_s, cy_s),
+        use_tile_cache,
+    );
 
     // 闭合环编号徽章：编号与右侧量测列表、计算书来源标签一一对应。
     // 聚合策略：环数 >100（Auto）或快速预览时只画选中+悬停徽章，
@@ -3210,10 +3096,28 @@ pub fn render_cad_preview_png_with_blocks(
     }
     // beta.12 手动描量标记（最上层）：顶点圆点 + 连线 + 闭合半透明填充
     draw_manual_points(&mut pixmap, opts, &to_s);
-    pixmap
-        .save_png(out_png)
-        .map_err(|e| format!("保存图纸预览图失败: {e}"))?;
-    Ok(())
+    Ok(pixmap)
+}
+
+/// 单元测试入口：强制分块缓存/直绘渲染到 pixmap 做像素对比。
+#[cfg(test)]
+pub(crate) fn render_cad_pixmap_for_test(
+    doc: &CadDocument,
+    width: u32,
+    height: u32,
+    opts: &CadRenderOptions,
+    use_tile_cache: bool,
+) -> tiny_skia::Pixmap {
+    render_cad_pixmap(
+        doc,
+        width,
+        height,
+        opts,
+        &HashSet::new(),
+        false,
+        use_tile_cache,
+    )
+    .unwrap()
 }
 
 thread_local! {

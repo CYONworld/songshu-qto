@@ -26,3 +26,14 @@ gcsp-export = { path = "../gcsp-export" }
 [build-dependencies]
 windows-reactor-setup = "=0.101.0"
 winresource = "0.1"
+[target.'cfg(windows)'.dependencies]
+# beta.13 Windows 系统 OCR（Windows.Media.Ocr WinRT 投影）
+windows = { version = "0.62", features = [
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Globalization",
+    "Foundation",
+    "Foundation_Collections",
+] }
+windows-future = "0.3"

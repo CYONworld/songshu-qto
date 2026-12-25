@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ocr;
 mod tray;
 
 use gcsp_cad::{
-    BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, ComponentCategory,
-    DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerSemantic, LayerStat,
-    RebarAnnotation, RebarKind, UncertainItem, UnitSource, block_indices_near, build_demo_drawing,
-    category_summaries, classify_layer_category, closed_region_refs, count_blocks,
-    detect_geometry_candidates, layer_bounds, load_cad_file, load_cad_file_typed,
+    BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
+    ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerSemantic,
+    LayerStat, RebarAnnotation, RebarKind, UncertainItem, UnitSource, block_indices_near,
+    build_demo_drawing, category_summaries, classify_layer_category, closed_region_refs,
+    count_blocks, detect_geometry_candidates, layer_bounds, load_cad_file, load_cad_file_typed,
     measure_closed_area_at, measure_distance, nearest_closed_region, pad_bounds,
     parse_rebar_annotations, rebar_unit_weight_kg_per_m, region_global_number,
     render_cad_preview_png_with_blocks, scale_sanity_warnings, screen_to_world, snap_point,
@@ -364,6 +365,11 @@ enum AppMsg {
     GenerateComponentRows,
     // 平法钢筋识别：扫描当前图纸文字标注 / 勾选 / 确认生成钢筋行
     ScanRebarAnnotations,
+    /// beta.13 Windows 系统 OCR 识别底图文字 → text_items → 平法解析
+    RunOcr,
+    OcrDone(Result<Vec<ocr::OcrLine>, String>),
+    /// beta.13 一键导出诊断包（版本/日志/导入诊断文本）
+    ExportDiagnostics,
     ToggleRebarChecked(usize),
     SetAllRebarChecked(bool),
     ConfirmGenerateRebarRows,
@@ -2185,6 +2191,58 @@ impl GcspApp {
 
     /// 钢筋平法识别：扫描当前图纸文字标注（cad 层 parse_rebar_annotations），
     /// 结果存入状态供右侧列表勾选；无文字/无标注时状态栏明确提示。
+    /// beta.13 诊断包文本：版本/工程/图纸导入诊断/日志尾部，一键导出供排障
+    fn diagnostics_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "松鼠算量 songshu-qto 诊断包\n版本: {}\n操作系统: {}\n工程: {}（{} 行，{} 张图纸，{} 条量测）\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            self.doc.project_name,
+            self.doc.rows.len(),
+            self.doc.drawings.len(),
+            self.doc.measurements.len(),
+        ));
+        for (i, d) in self.doc.drawings.iter().enumerate() {
+            out.push_str(&format!(
+                "\n[图纸 {}] {} 楼栋{} 楼层{} 专业{} 图号{} 版本{} sha:{}",
+                i + 1,
+                d.name,
+                d.building,
+                d.floor,
+                d.discipline,
+                d.sheet_no,
+                d.revision,
+                d.source_sha256
+            ));
+        }
+        if let Some(cad) = &self.cad_doc {
+            let g = &cad.diagnostics;
+            out.push_str(&format!(
+                "\n\n[当前图纸] {}\n图元 {} 闭合环 {} 图块 {} 文字 {} 不支持 {} 代理实体 {} 代理对象 {} 代理提取 {} 丢失类型 {:?}\n警告: {}\n底图: {}\n状态栏: {}",
+                cad.display_name,
+                g.geometry_count,
+                g.closed_count,
+                g.block_count,
+                g.text_count,
+                g.unsupported_count,
+                g.proxy_entity_count,
+                g.proxy_object_count,
+                g.proxy_extracted_count,
+                g.proxy_lost_types,
+                g.proxy_warning.clone().unwrap_or_else(|| "无".into()),
+                cad.underlay
+                    .as_ref()
+                    .map(|u| format!("{}x{}px", u.width_px, u.height_px))
+                    .unwrap_or_else(|| "无".into()),
+                self.status_text,
+            ));
+        }
+        out.push_str("\n\n[日志尾部]\n");
+        out.push_str(&read_log_tail(200));
+        out
+    }
+
     fn scan_rebar_annotations(&mut self) {
         let Some(cad) = &self.cad_doc else {
             self.status_text = "请先导入图纸，再进行钢筋平法识别".into();
@@ -4716,6 +4774,88 @@ impl Component for GcspApp {
                 self.scan_rebar_annotations();
                 self.rebar_selected = None;
                 self.rerender_cad_preview();
+            }
+            AppMsg::RunOcr => {
+                // beta.13 系统 OCR：取当前图纸底图 PNG，后台识别
+                let png = self
+                    .cad_doc
+                    .as_ref()
+                    .and_then(|c| c.underlay.as_ref())
+                    .map(|u| u.png_bytes());
+                match png {
+                    Some(Ok(bytes)) => {
+                        self.status_text =
+                            "系统 OCR 识别中…（Windows.Media.Ocr，底图较大时需数秒）".into();
+                        context.spawn_background(move |_| AppMsg::OcrDone(ocr::ocr_png(&bytes)));
+                    }
+                    Some(Err(e)) => self.status_text = format!("OCR 失败：{e}"),
+                    None => {
+                        self.status_text =
+                            "当前图纸无图片底图，无需 OCR；扫描图请先导入 PNG/JPG 或扫描 PDF 作底图"
+                                .into()
+                    }
+                }
+            }
+            AppMsg::OcrDone(Err(e)) => {
+                self.status_text = format!("OCR 失败：{e}");
+                log_line(&format!("OCR 失败: {e}"));
+            }
+            AppMsg::OcrDone(Ok(lines)) => {
+                // 像素坐标 → 世界坐标（底图 bounds，y 翻转），写入 text_items
+                let mut added = 0usize;
+                if let Some(cad) = &mut self.cad_doc {
+                    if let Some(u) = &cad.underlay {
+                        let (bx0, by0, bx1, by1) = u.bounds;
+                        let (wp, hp) = (u.width_px.max(1) as f64, u.height_px.max(1) as f64);
+                        cad.text_items.retain(|t| t.layer != "OCR文字");
+                        for l in &lines {
+                            let cx = l.x + l.w / 2.0;
+                            let cy = l.y + l.h / 2.0;
+                            cad.text_items.push(CadTextItem {
+                                layer: "OCR文字".into(),
+                                text: l.text.clone(),
+                                x: bx0 + cx / wp * (bx1 - bx0),
+                                y: by1 - cy / hp * (by1 - by0),
+                            });
+                            added += 1;
+                        }
+                    }
+                }
+                if added > 0 {
+                    self.persist_active_cad_into_doc();
+                    self.is_dirty = true;
+                    self.scan_rebar_annotations();
+                    self.rebar_selected = None;
+                    self.rerender_cad_preview();
+                    self.status_text = format!(
+                        "系统 OCR 识别 {added} 行文字已写入图纸（图层 OCR文字，随工程保存）；{}",
+                        self.status_text
+                    );
+                    log_line(&format!("OCR 识别 {added} 行"));
+                } else {
+                    self.status_text =
+                        "系统 OCR 未识别到文字：请确认底图清晰、方向正确，或继续手动描量".into();
+                }
+            }
+            AppMsg::ExportDiagnostics => {
+                let text = self.diagnostics_text();
+                context.spawn_background(move |_| {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("导出诊断包")
+                        .add_filter("文本", &["txt"])
+                        .set_file_name(format!(
+                            "songshu-qto-诊断-{}.txt",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .save_file();
+                    match picked {
+                        Some(path) => match std::fs::write(&path, text) {
+                            Ok(_) => AppMsg::XlsxExported(Ok(path)),
+                            Err(e) => AppMsg::XlsxExported(Err(format!("诊断导出失败：{e}"))),
+                        },
+                        None => AppMsg::XlsxExported(Err("已取消导出诊断包".into())),
+                    }
+                });
             }
             AppMsg::LocateRebarAnnotation(i) => {
                 if let Some(ann) = self.rebar_annotations.get(i).cloned() {
@@ -7276,6 +7416,8 @@ impl Component for GcspApp {
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt("导出 PDF 计算书", pal.text_pri)).on_click(context.message(AppMsg::PickExportPdf)),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
+                                        .content(btn_txt("导出诊断包", pal.text_pri)).on_click(context.message(AppMsg::ExportDiagnostics)),
+                                    Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt(if self.is_dirty { "保存工程 *" } else { "保存工程" }, pal.text_pri)).on_click(context.message(AppMsg::SaveProject)),
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt("另存为 .gcsp", pal.text_pri)).on_click(context.message(AppMsg::PickSaveProject)),
@@ -7332,6 +7474,7 @@ impl Component for GcspApp {
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "清高亮" } else { "清除高亮" }, pal.text_pri)).on_click(context.message(AppMsg::ClearCadHighlight)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "按构件生成" } else { "⚙ 按构件生成计算式" }, pal.text_acc)).on_click(context.message(AppMsg::GenerateComponentRows)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if narrow { "平法识别" } else { "钢筋平法识别" }, pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "OCR" } else { "OCR识别文字" }, pal.text_pri)).on_click(context.message(AppMsg::RunOcr)),
                                 Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("批量导入", pal.text_pri)).on_click(context.message(AppMsg::PickImportCadBatch)),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if narrow { "重新导入" } else { "重新导入(差异对比)" }, pal.text_pri)).on_click(context.message(AppMsg::PickReimportCad)),
@@ -8447,6 +8590,63 @@ impl Component for GcspApp {
     }
 }
 
+/// beta.13 日志文件：%TEMP%/squirrel_qty/app.log（追加，超 1MB 截断重写）
+fn log_path() -> PathBuf {
+    std::env::temp_dir().join("squirrel_qty").join("app.log")
+}
+
+fn log_line(msg: &str) {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let _ = std::fs::remove_file(&path);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+fn read_log_tail(max_lines: usize) -> String {
+    match std::fs::read_to_string(log_path()) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(max_lines);
+            lines[start..].join("\n")
+        }
+        Err(_) => "（无日志文件）".into(),
+    }
+}
+
 fn main() {
+    // beta.13 崩溃日志：panic 时写 app.log + crash.log，再走默认处理
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("PANIC: {info}");
+        log_line(&msg);
+        let crash = std::env::temp_dir().join("squirrel_qty").join("crash.log");
+        if let Some(dir) = crash.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(
+            &crash,
+            format!(
+                "松鼠算量 {} 崩溃\n{msg}\n请把汇总页「导出诊断包」文件发给开发者排障",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        default_hook(info);
+    }));
+    log_line(&format!("启动 songshu-qto {}", env!("CARGO_PKG_VERSION")));
     App::run_component::<GcspApp>(()).unwrap();
 }
