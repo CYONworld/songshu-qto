@@ -2787,8 +2787,8 @@ impl GcspApp {
                 room_n += 1;
                 let mut r = AutoRoomInput::new(
                     format!("房间{room_n}"),
-                    reg.area * scale * scale,
-                    reg.perimeter * scale,
+                    reg.area_raw * scale * scale,
+                    reg.perimeter_raw * scale,
                 );
                 r.door_width_total_m = door_w_total;
                 r.opening_area_m2 = opening_total;
