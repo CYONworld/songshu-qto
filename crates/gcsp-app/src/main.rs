@@ -3293,13 +3293,17 @@ impl GcspApp {
                     // 未定义用占位（门2100/窗1500mm）请按实际改。
                     // 洞口面积量测已在上方建立，仅供墙体扣减。
                     let mut widths_by_kind: Vec<(&'static str, Vec<f64>)> = Vec::new();
-                    let mut push_width = |kind: &'static str, w: f64| {
+                    fn push_width(
+                        widths_by_kind: &mut Vec<(&'static str, Vec<f64>)>,
+                        kind: &'static str,
+                        w: f64,
+                    ) {
                         if let Some(e) = widths_by_kind.iter_mut().find(|e| e.0 == kind) {
                             e.1.push(w);
                         } else {
                             widths_by_kind.push((kind, vec![w]));
                         }
-                    };
+                    }
                     for lname in &sum.layers {
                         if let Some(stat) = cad.layers.get(lname) {
                             let kind = door_window_kind_label(lname, None);
@@ -3308,12 +3312,12 @@ impl GcspApp {
                                     .abs()
                                     .max((reg.bounds.3 - reg.bounds.1).abs())
                                     * scale;
-                                push_width(kind, w);
+                                push_width(&mut widths_by_kind, kind, w);
                             }
                             for (bname, &bcnt) in &stat.block_counts {
                                 let bkind = door_window_kind_label(lname, Some(bname));
                                 for _ in 0..bcnt {
-                                    push_width(bkind, 0.0);
+                                    push_width(&mut widths_by_kind, bkind, 0.0);
                                 }
                             }
                         }
@@ -3324,7 +3328,7 @@ impl GcspApp {
                     let detailed_cnt: usize = widths_by_kind.iter().map(|e| e.1.len()).sum();
                     if total_cnt > detailed_cnt {
                         for _ in 0..(total_cnt - detailed_cnt) {
-                            push_width("门窗", 0.0);
+                            push_width(&mut widths_by_kind, "门窗", 0.0);
                         }
                     }
                     for (kind, widths) in &widths_by_kind {
