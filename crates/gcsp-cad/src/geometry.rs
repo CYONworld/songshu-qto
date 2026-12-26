@@ -301,8 +301,19 @@ pub(crate) fn doc_scale(doc: &CadDocument) -> f64 {
 /// 图层吻合（+0.12），总置信度也压到默认勾选阈值以下（见墙配对
 /// 公式），只保留候选供人工核对，不默认计量。
 fn wall_thickness_adj(thickness_m: f64) -> f64 {
+    wall_thickness_adj_on(thickness_m, false)
+}
+
+/// beta.18：双线/闭合环明确在墙图层（WALL/墙，含天正外部参照
+/// 复合图层名如 `(2023)平面图05[新设-1]5[WALL]`）时，图层本身
+/// 就是墙的证据，非常用墙厚（如 150/220/260/330mm 砌体/剪力墙）
+/// 不再扣分压到默认勾选线下——真图纸验证发现这类墙候选全部
+/// 默认未勾选，自动算量生成不出砌体 m³ 行。未知图层仍扣分。
+fn wall_thickness_adj_on(thickness_m: f64, on_wall_layer: bool) -> f64 {
     if is_common_wall_thickness(thickness_m) {
         0.12
+    } else if on_wall_layer {
+        0.0
     } else {
         -0.20
     }
@@ -1121,16 +1132,26 @@ fn detect_walls_and_pair_windows(
             });
             continue;
         }
-        // 墙：间距 0.10–0.40m，重叠 ≥0.6m 且 ≥ 短线长 50%
-        if !(0.10..=0.40).contains(&p.spacing) || p.overlap < 0.6 || p.overlap < 0.5 * min_len {
+        // 墙：间距 0.10–0.40m，重叠 ≥0.6m 且 ≥ 短线长 50%；
+        // beta.18 双线同在墙图层时放宽到重叠 ≥0.4m 且 ≥ 短线长 40%
+        // （天正墙轮廓在转角/洞口处被打断成碎段，严格阈值漏墙）
+        let both_on_wall_layer = layers
+            .iter()
+            .all(|l| classify_layer_category(l) == ComponentCategory::Wall);
+        let (min_overlap, min_ratio) = if both_on_wall_layer {
+            (0.4, 0.4)
+        } else {
+            (0.6, 0.5)
+        };
+        if !(0.10..=0.40).contains(&p.spacing)
+            || p.overlap < min_overlap
+            || p.overlap < min_ratio * min_len
+        {
             continue;
         }
         if has_between_line(p) {
             continue;
         }
-        let both_on_wall_layer = layers
-            .iter()
-            .all(|l| classify_layer_category(l) == ComponentCategory::Wall);
         if !both_on_wall_layer && equidistant_run_len(p) >= 3 {
             continue; // 等距平行线组：楼梯踏步/填充，不判墙
         }
@@ -1139,7 +1160,7 @@ fn detect_walls_and_pair_windows(
         let conf = 0.38
             + 0.18 * overlap_ratio
             + 0.10 * (p.overlap / 3.0).min(1.0)
-            + wall_thickness_adj(p.spacing);
+            + wall_thickness_adj_on(p.spacing, both_on_wall_layer);
         entries.push(Entry {
             cand: make_candidate(
                 GeoKind::Wall,
@@ -1500,8 +1521,12 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                         out.push(
                             make_candidate(
                                 GeoKind::Wall,
-                                // 常用墙厚 0.84；非常用墙厚压到默认勾选线下
-                                0.72 + wall_thickness_adj(short),
+                                // 常用墙厚 0.84；非常用墙厚在未知图层压到
+                                // 默认勾选线下，墙图层上不扣分（beta.18）
+                                0.72 + wall_thickness_adj_on(
+                                    short,
+                                    classify_layer_category(layer) == ComponentCategory::Wall,
+                                ),
                                 center,
                                 bounds,
                                 long,
@@ -1733,14 +1758,22 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                     )
                     .with_block_instance(region.block_instance),
                 );
-            } else if (0.08..=0.45).contains(&short) && long >= 0.6 && fill >= 0.8 {
+            } else if (0.08..=0.45).contains(&short)
+                && long >= 0.6
+                && (fill >= 0.8 || (cat == ComponentCategory::Wall && fill >= 0.55))
+            {
                 // 细长闭合环：墙肢（门窗图层的细长环交给门窗判读，不判墙）
                 if cat != ComponentCategory::DoorWindow {
                     out.push(
                         make_candidate(
                             GeoKind::Wall,
-                            // 常用墙厚 0.70；非常用墙厚压到默认勾选线下
-                            0.58 + wall_thickness_adj(short),
+                            // 常用墙厚 0.70；非常用墙厚未知图层压到线下，
+                            // 墙图层闭合环不扣分且基础分更高（beta.18）
+                            (if cat == ComponentCategory::Wall {
+                                0.66
+                            } else {
+                                0.58
+                            }) + wall_thickness_adj_on(short, cat == ComponentCategory::Wall),
                             center_m,
                             bounds_m,
                             long,
@@ -3073,24 +3106,28 @@ mod tests {
         assert!(is_common_wall_thickness(0.240));
         assert!(!is_common_wall_thickness(0.150));
         assert!(!is_common_wall_thickness(0.330));
-        // 150mm 厚、长 3600mm、即使在墙图层上也不默认勾选（候选保留）
-        let doc = make_doc(
-            0.001,
-            vec![
-                line("A-WALL", 0.0, 0.0, 3600.0, 0.0),
-                line("A-WALL", 0.0, 150.0, 3600.0, 150.0),
-            ],
-            vec![],
-            vec![],
-        );
-        let cands = detect_geometry_candidates(&doc);
-        let walls = of_kind(&cands, GeoKind::Wall);
-        assert_eq!(walls.len(), 1, "{cands:?}");
-        assert!(
-            walls[0].confidence < DEFAULT_CHECK_CONFIDENCE,
-            "{}",
-            walls[0].confidence
-        );
+        // beta.18 政策反转（真图纸无砌体 m³）：150mm 厚在墙图层上
+        // 默认勾选（图层即证据），未知图层仍不默认勾选（候选保留）
+        for (layer, checked) in [("A-WALL", true), ("0", false)] {
+            let doc = make_doc(
+                0.001,
+                vec![
+                    line(layer, 0.0, 0.0, 3600.0, 0.0),
+                    line(layer, 0.0, 150.0, 3600.0, 150.0),
+                ],
+                vec![],
+                vec![],
+            );
+            let cands = detect_geometry_candidates(&doc);
+            let walls = of_kind(&cands, GeoKind::Wall);
+            assert_eq!(walls.len(), 1, "{layer}: {cands:?}");
+            assert_eq!(
+                walls[0].confidence >= DEFAULT_CHECK_CONFIDENCE,
+                checked,
+                "{layer}: {}",
+                walls[0].confidence
+            );
+        }
     }
 
     #[test]
@@ -3146,6 +3183,46 @@ mod tests {
             "{}",
             cols[0].confidence
         );
+    }
+
+    #[test]
+    fn tianzheng_xref_wall_layer_uncommon_thickness_default_checked() {
+        // beta.18 回归（真图纸）：天正外部参照复合图层名 + 非常用
+        // 墙厚 220mm 双线墙，须识别为墙且过默认勾选线，否则自动
+        // 算量生成不出砌体 m³ 行；同几何放未知图层仍默认不勾选。
+        let layer = "(2023)平面图05[新设-1]5[WALL]";
+        assert_eq!(classify_layer_category(layer), ComponentCategory::Wall);
+        for (name, checked) in [(layer, true), ("0", false)] {
+            let doc = make_doc(
+                0.001,
+                vec![
+                    line(name, 0.0, 0.0, 4200.0, 0.0),
+                    line(name, 0.0, 220.0, 4200.0, 220.0),
+                    // 碎段墙：对侧线被洞口打断，重叠仅 500mm
+                    line(name, 0.0, 3000.0, 3000.0, 3000.0),
+                    line(name, 1000.0, 3220.0, 1500.0, 3220.0),
+                ],
+                vec![],
+                vec![],
+            );
+            let cands = detect_geometry_candidates(&doc);
+            let walls = of_kind(&cands, GeoKind::Wall);
+            assert!(!walls.is_empty(), "{name}: {cands:?}");
+            let main = walls
+                .iter()
+                .max_by(|a, b| a.length_m.total_cmp(&b.length_m))
+                .unwrap();
+            assert!((main.width_m - 0.22).abs() < 0.01, "{main:?}");
+            if checked {
+                assert!(
+                    main.confidence >= DEFAULT_CHECK_CONFIDENCE,
+                    "墙图层非常用墙厚应默认勾选: {}",
+                    main.confidence
+                );
+            } else {
+                assert!(main.confidence < DEFAULT_CHECK_CONFIDENCE);
+            }
+        }
     }
 
     #[test]

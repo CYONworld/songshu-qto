@@ -2811,7 +2811,15 @@ impl GcspApp {
         });
         self.geo_checked = cands
             .iter()
-            .map(|c: &GeoCandidate| c.confidence >= self.geo_feedback.threshold(c.kind))
+            .map(|c: &GeoCandidate| {
+                c.confidence >= self.geo_feedback.threshold(c.kind)
+                    // beta.18：墙图层（WALL/墙，含天正复合图层名）上的
+                    // 墙候选默认勾选，不被非常用墙厚/反馈阈值挡掉，
+                    // 保证自动算量生成砌体 m³ 行（仍可人工取消勾选）
+                    || (c.kind == GeoKind::Wall
+                        && classify_layer_category(&c.layer) == ComponentCategory::Wall
+                        && c.confidence >= 0.50)
+            })
             .collect();
         self.geo_feedback_marks = vec![None; cands.len()];
         let n: usize = cands.len();
@@ -2824,6 +2832,22 @@ impl GcspApp {
             count_kind(GeoKind::Door),
             count_kind(GeoKind::Window),
         );
+        // beta.18 状态栏明示墙勾选段数与中心线长，无墙时给出原因
+        let (wall_checked, wall_centerline): (usize, f64) = cands
+            .iter()
+            .zip(self.geo_checked.iter())
+            .filter(|(c, ck)| c.kind == GeoKind::Wall && **ck)
+            .fold((0usize, 0.0f64), |(n, l), (c, _)| (n + 1, l + c.length_m));
+        let wall_note: String = if n_wall == 0 {
+            "；未识别到墙候选（墙线可能在代理实体/隐藏层或未分幅，请看导入诊断与标红线）"
+                .to_string()
+        } else if wall_checked == 0 {
+            format!("；墙候选 {n_wall} 段但未勾选，自动算量不会生成砌体 m³，请勾选墙候选")
+        } else {
+            format!(
+                "；墙已勾选 {wall_checked}/{n_wall} 段、中心线合计 {wall_centerline:.2}m，自动算量将生成砌体 m³ 行"
+            )
+        };
         self.geo_candidates = cands;
         self.geo_scanned_for = Some(d_id);
         self.geo_selected = None;
@@ -2831,7 +2855,7 @@ impl GcspApp {
             "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或手动量测".into()
         } else {
             format!(
-                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
+                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}{wall_note}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
                 match &scope {
                     Some(sc) => format!("（仅{}「{}」范围）", sc.source.label(), sc.name),
                     None => String::new(),
@@ -3083,6 +3107,8 @@ impl GcspApp {
                 }
             }
         }
+        let wall_seg_count: usize = input.walls.len();
+        let wall_centerline_m: f64 = input.walls.iter().map(|w| w.centerline_length_m).sum();
         if input.walls.is_empty()
             && input.columns.is_empty()
             && input.beams.is_empty()
@@ -3090,7 +3116,7 @@ impl GcspApp {
             && input.rooms.is_empty()
         {
             self.status_text =
-                "自动算量：未勾选候选且无梁/房间图层，未生成计算行（先点「几何识别」核对勾选）"
+                "自动算量：未生成计算行——未勾选任何墙/柱/门窗候选且无梁/房间图层（砌体 m³ 需勾选墙候选；先点「几何识别」看墙段数与勾选状态）"
                     .into();
             return;
         }
@@ -3109,8 +3135,10 @@ impl GcspApp {
                 self.load_row_into_draft(start);
                 self.is_dirty = true;
                 self.status_text = format!(
-                    "自动算量已生成 {} 项（墙体积 {:.2}m³ 按墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}",
+                    "自动算量已生成 {} 项（砌体墙 {} 段、中心线 {:.2}m、墙体积 {:.2}m³ 按墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}{}",
                     out.item_count,
+                    wall_seg_count,
+                    wall_centerline_m,
                     out.wall_volume_m3,
                     out.door_window_count,
                     out.removed_old_rows,
@@ -3121,6 +3149,11 @@ impl GcspApp {
                         )
                     } else {
                         String::new()
+                    },
+                    if wall_seg_count == 0 {
+                        "；注意：本次无墙段入选，未生成砌体 m³ 行（请在几何识别列表勾选墙候选，或确认墙图层未被指认排除/未分幅外）"
+                    } else {
+                        ""
                     },
                     if out.warnings.is_empty() {
                         String::new()

@@ -707,7 +707,7 @@ pub fn build_auto_takeoff(
         body.push(group_row(
             1,
             Specialty::Civil,
-            "墙体工程",
+            "砌体工程",
             &mark_prefix,
             &floor,
         ));
@@ -823,7 +823,7 @@ pub fn build_auto_takeoff(
             let mut row = CalcRow::item_from_measurement(
                 2,
                 Specialty::Civil,
-                format!("墙体砌筑体积（{t_mm}厚）"),
+                format!("砌体墙体积（墙体砌筑，{t_mm}厚）"),
                 volume_formula,
                 "m³",
                 format!(
@@ -1469,7 +1469,7 @@ mod tests {
         );
         let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
             .into_iter()
-            .filter(|r| r.name.contains("墙体砌筑体积"))
+            .filter(|r| r.name.contains("砌体墙体积"))
             .collect();
         assert_eq!(wall_rows.len(), 1, "240厚墙只应一行，不得双入口重复");
         let v = eval_of(&doc, wall_rows[0]);
@@ -1551,7 +1551,7 @@ mod tests {
         assert_eq!(
             item_rows(&doc.rows, "m³")
                 .iter()
-                .filter(|r| r.name.contains("墙体砌筑体积"))
+                .filter(|r| r.name.contains("砌体墙体积"))
                 .count(),
             1,
             "无重复墙体积行"
@@ -1578,7 +1578,7 @@ mod tests {
         apply_auto_takeoff(&mut doc, &input).unwrap();
         let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
             .into_iter()
-            .filter(|r| r.name.contains("墙体砌筑体积"))
+            .filter(|r| r.name.contains("砌体墙体积"))
             .collect();
         assert_eq!(wall_rows.len(), 2, "240 与 120 应分两行");
         let r240 = wall_rows.iter().find(|r| r.name.contains("240")).unwrap();
@@ -1650,7 +1650,7 @@ mod tests {
         assert_eq!(
             item_rows(&doc.rows, "m³")
                 .iter()
-                .filter(|r| r.name.contains("墙体砌筑体积"))
+                .filter(|r| r.name.contains("砌体墙体积"))
                 .count(),
             1
         );
@@ -1720,7 +1720,7 @@ mod tests {
         let wall = out
             .rows
             .iter()
-            .find(|r| r.name.contains("墙体砌筑体积"))
+            .find(|r| r.name.contains("砌体墙体积"))
             .unwrap();
         assert!(wall.formula.contains("层高[层高]"), "{}", wall.formula);
         assert!(wall.formula.contains("墙厚[墙厚240]"), "{}", wall.formula);
@@ -1756,7 +1756,7 @@ mod tests {
         let wall = doc
             .rows
             .iter()
-            .find(|r| r.name.contains("墙体砌筑体积"))
+            .find(|r| r.name.contains("砌体墙体积"))
             .unwrap();
         assert!(
             wall.formula.contains("-0.9936[扣门窗洞口体积]"),
@@ -1790,7 +1790,7 @@ mod tests {
         let wall = out
             .rows
             .iter()
-            .find(|r| r.name.contains("墙体砌筑体积"))
+            .find(|r| r.name.contains("砌体墙体积"))
             .unwrap();
         assert!(wall.formula.contains("[扣门窗洞口]"), "{}", wall.formula);
         assert!(wall.formula.contains("-0.1[扣柱重叠体积]"));
@@ -1853,7 +1853,7 @@ mod tests {
         let wall = out
             .rows
             .iter()
-            .find(|r| r.name.contains("墙体砌筑体积"))
+            .find(|r| r.name.contains("砌体墙体积"))
             .unwrap();
         assert!(wall.note.contains("待补参数：层高"), "{}", wall.note);
         assert!(wall.note.contains("待补参数：墙厚"), "{}", wall.note);
@@ -1892,7 +1892,7 @@ mod tests {
         let wall = out
             .rows
             .iter()
-            .find(|r| r.name.contains("墙体砌筑体积"))
+            .find(|r| r.name.contains("砌体墙体积"))
             .unwrap();
         assert!(wall.note.contains("待补参数：层高"));
         assert!(!wall.note.contains("待补参数：墙厚"), "{}", wall.note);
