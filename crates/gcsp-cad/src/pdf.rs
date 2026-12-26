@@ -2662,8 +2662,9 @@ mod tests {
         .unwrap();
         let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&out).unwrap()).unwrap();
         let _ = std::fs::remove_file(&out);
-        let top = pm.pixel(153, 60).unwrap();
-        let bottom = pm.pixel(153, 336).unwrap();
+        // beta.23 边距等比后描量多边形覆盖中心，取多边形外底图区采样
+        let top = pm.pixel(30, 60).unwrap();
+        let bottom = pm.pixel(30, 336).unwrap();
         assert!(top.red() > 150 && top.blue() < 110, "top red: {top:?}");
         assert!(
             bottom.blue() > 150 && bottom.red() < 110,

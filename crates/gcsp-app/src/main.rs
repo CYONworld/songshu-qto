@@ -33,6 +33,7 @@ use gcsp_core::{
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tray::{AppSettings, DragTickResult};
 use windows_reactor::*;
@@ -58,6 +59,16 @@ const SUMMARY_PAGE_SIZE: usize = 60;
 /// beta.8 计算书表格窗口化：每页只构建 80 行 View（此前全行构建，
 /// 大工程整树重建是拖拽分隔条卡顿主因之一）
 const TABLE_PAGE_SIZE: usize = 80;
+/// beta.23 渲染根治：滚轮停稳判定 300ms（连续事件重置计时），
+/// 期间绝不全量重绘，只变换已有位图（Border composition scale/
+/// translation，不触发布局）；预览位图低清 640x400 快速版，
+/// 全量渲染在后台线程双缓冲换帧，UI 线程不阻塞、不闪空白。
+const CAD_SETTLE_MS: u64 = 300;
+const CAD_PREVIEW_W: u32 = 640;
+const CAD_PREVIEW_H: u32 = 400;
+/// 后台渲染结果队列：(序号, 结果路径/错误)。轮询线程发现结果后
+/// 唤醒 UI 换帧；旧帧在新帧显示后才删除（双缓冲）。
+static CAD_RENDER_RESULT: Mutex<Option<(u64, Result<PathBuf, String>)>> = Mutex::new(None);
 
 /// 小屏适配阈值（DIP）：1366x768@125% 逻辑约 1093x614，低于此宽进入
 /// 窄屏派生布局（自动折叠常用常量区/公式模板区、列宽按比例压缩、
@@ -426,6 +437,8 @@ enum AppMsg {
     /// (x, y, 左键按下, 中键按下, 画布左上角 x, y)
     CadPointerMoved(f64, f64, bool, bool, f64, f64),
     CadPointerReleased(f64, f64),
+    /// beta.23 指针移动事件合并：16ms 内重复移动丢弃（每帧最多一次）
+    CadPointerCoalesced,
     CadKey(CadKeyAction),
     SetCadCategoryFilter(Option<ComponentCategory>),
     CadShowFullBounds,
@@ -600,6 +613,20 @@ fn msg_canvas_pressed(info: PointerEventInfo) -> AppMsg {
     )
 }
 fn msg_canvas_moved(info: PointerEventInfo) -> AppMsg {
+    // beta.23 事件合并：拖拽中指针移动每帧（16ms）最多处理一次，
+    // 中间事件丢弃（松手时按释放坐标补齐剩余增量，不丢位移）；
+    // 非拖拽悬停不合并（吸附/悬停环另有节流）。
+    if info.is_left_button_pressed || info.is_middle_button_pressed {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = LAST_MOVE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < 16 {
+            return AppMsg::CadPointerCoalesced;
+        }
+        LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
+    }
     AppMsg::CadPointerMoved(
         info.x,
         info.y,
@@ -1301,12 +1328,15 @@ struct GcspApp {
     /// 拖动位图偏移预览 DIP：拖动中只偏移已有预览图不重绘（防闪烁），松手清零全量渲染
     cad_preview_offset: (f64, f64),
     /// beta.21 滚轮位图缩放预览：相对已渲染位图的缩放倍率+光标锚点(画布DIP)；
-    /// 缩放中只变换已有位图不重绘PNG（防闪烁/跟手），停稳150ms后全量渲染清零
+    /// 缩放中只变换已有位图不重绘PNG（防闪烁/跟手），停稳300ms后全量渲染清零
     cad_preview_scale: f64,
     cad_preview_anchor: (f64, f64),
     cad_zoom_settle_at: Option<Instant>,
     /// 上一帧预览PNG：新帧就绪后才删旧帧，避免Image源文件先删后建闪空白
     cad_preview_old_path: Option<PathBuf>,
+    /// beta.23 后台渲染进行中的序号（None=空闲）；进行中再请求只记
+    /// pending，完成后按最新状态补渲一帧（合并，不排队积压）
+    cad_render_inflight: Option<u64>,
     /// 画布左上角客户区 DIP（指针事件动态记录，滚轮光标换算用）
     cad_canvas_origin: Option<(f64, f64)>,
     /// 上次中键按下时刻：中键双击适应窗口判定
@@ -1486,11 +1516,22 @@ impl GcspApp {
             loop {
                 // beta.21 跟手：画布激活时8ms采样（旧60ms是滚轮/中键
                 // 不跟手主因）；事件在tray原子队列累积合并，不积压
+                // beta.23 事件合并每帧最多一次：画布激活时 16ms 采样
+                // （约60fps），滚轮/中键增量在 tray 原子队列累积，
+                // 一帧只向 UI 发一条消息，整树重建不超帧率。
                 std::thread::sleep(Duration::from_millis(if fast || canvas_active {
-                    if preview && !canvas_active { 33 } else { 8 }
+                    if preview && !canvas_active { 33 } else { 16 }
                 } else {
                     60
                 }));
+                // 后台渲染完成：唤醒 UI 双缓冲换帧
+                if CAD_RENDER_RESULT
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
+                {
+                    return AppMsg::DragPollTick(tray::sample_edge_drag());
+                }
                 // 滚轮停稳到期：唤醒UI做全量渲染（无新事件也要返回一帧）
                 if let Some(d) = settle_in {
                     if poll_start.elapsed() >= d && !tray::wheel_pending() {
@@ -2718,45 +2759,90 @@ impl GcspApp {
         }
     }
 
+    /// beta.23 全量渲染根治：
+    /// - 拖拽/中键/滚轮缩放期间绝不全量重绘，只变换已有位图；
+    ///   请求记 pending，松手/停稳300ms后才渲。
+    /// - 渲染在后台线程（低清640x400快速版），UI 不阻塞；
+    /// - 双缓冲：旧帧继续显示（带预览变换对齐），新帧就绪才换
+    ///   Image 源并清变换，旧文件换帧后才删，不闪空白。
+    /// 闪烁源（旧版）：UI 线程同步渲染 PNG 阻塞消息泵 + Image 源
+    /// 文件反复更换/先删后建 + margin 布局变换逐帧重排。
     fn rerender_cad_preview(&mut self) {
-        // 全量渲染后位图即当前视图，预览变换必须清零防叠加缩放/偏移
-        self.cad_preview_scale = 1.0;
-        self.cad_preview_offset = (0.0, 0.0);
-        self.cad_zoom_settle_at = None;
-        // 拖拽中节流到约 30fps（快速预览），松手时补一帧全量渲染
-        if self.cad_drag.map(|d| d.4).unwrap_or(false) {
-            if let Some(t) = self.cad_last_render {
-                if t.elapsed() < Duration::from_millis(33) {
-                    self.cad_render_pending = true;
-                    return;
-                }
-            }
+        let interacting = self.cad_drag.map(|d| d.4).unwrap_or(false)
+            || self.cad_middle_drag.is_some()
+            || self
+                .cad_zoom_settle_at
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+        if interacting || self.cad_render_inflight.is_some() {
+            self.cad_render_pending = true;
+            return;
         }
+        let Some(cad) = self.cad_doc.clone() else {
+            return;
+        };
         self.cad_last_render = Some(Instant::now());
         self.cad_render_pending = false;
-        let Some(ref cad) = self.cad_doc else { return };
-        // beta.21：先渲染新帧再删旧帧，Image源不出现文件缺失空白闪烁
-        if let Some(old) = self.cad_preview_old_path.take() {
-            let _ = std::fs::remove_file(old);
-        }
-        self.cad_preview_old_path = self.cad_preview_path.take();
         self.cad_render_seq += 1;
+        let seq = self.cad_render_seq;
+        self.cad_render_inflight = Some(seq);
         let cache_dir = std::env::temp_dir().join("squirrel_qty_cad");
         let _ = std::fs::create_dir_all(&cache_dir);
-        let out_png = cache_dir.join(format!("cad_preview_{}.png", self.cad_render_seq));
-        let opts = self.cad_render_options();
-        if let Err(e) = render_cad_preview_png_with_blocks(
-            cad,
-            &out_png,
-            960,
-            600,
-            &opts,
-            &self.cad_excluded_blocks,
-            self.cad_tool == CadTool::BlockExclude,
-        ) {
-            self.status_text = e;
-        } else {
-            self.cad_preview_path = Some(out_png);
+        // 双缓冲唯一文件名：不覆盖正在显示的帧，也不撞 Image URI 缓存
+        let out_png = cache_dir.join(format!("cad_preview_{seq}.png"));
+        let mut opts = self.cad_render_options();
+        opts.fast_preview = true; // 低清快速版：关抗锯齿/降弧段
+        let excluded = self.cad_excluded_blocks.clone();
+        let show_markers = self.cad_tool == CadTool::BlockExclude;
+        std::thread::spawn(move || {
+            let r = render_cad_preview_png_with_blocks(
+                &cad,
+                &out_png,
+                CAD_PREVIEW_W,
+                CAD_PREVIEW_H,
+                &opts,
+                &excluded,
+                show_markers,
+            )
+            .map(|_| out_png);
+            if let Ok(mut g) = CAD_RENDER_RESULT.lock() {
+                *g = Some((seq, r));
+            }
+        });
+    }
+
+    /// 后台渲染完成换帧（DragPollTick 调用）：新帧显示后才删旧帧
+    /// 文件并清预览变换；有 pending 请求按最新状态补渲一帧。
+    fn poll_cad_render_result(&mut self) {
+        let result = CAD_RENDER_RESULT.lock().ok().and_then(|mut g| g.take());
+        let Some((seq, r)) = result else { return };
+        if self.cad_render_inflight != Some(seq) {
+            return; // 过期帧丢弃
+        }
+        self.cad_render_inflight = None;
+        match r {
+            Ok(path) => {
+                let old = self.cad_preview_path.replace(path);
+                self.cad_preview_scale = 1.0;
+                self.cad_preview_offset = (0.0, 0.0);
+                // 旧帧文件在新帧已换上后删除
+                if let Some(old) = old {
+                    if Some(&old) != self.cad_preview_path.as_ref() {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+                self.cad_preview_old_path = None;
+            }
+            Err(e) => {
+                self.status_text = e;
+                self.cad_preview_scale = 1.0;
+                self.cad_preview_offset = (0.0, 0.0);
+            }
+        }
+        if self.cad_render_pending {
+            self.cad_render_pending = false;
+            // 仍在交互中则 rerender 内部会再记 pending，不强渲
+            self.rerender_cad_preview();
         }
     }
 
@@ -2804,7 +2890,7 @@ impl GcspApp {
             self.cad_pan_y = (cy_needed - (base.1 + base.3) * 0.5) / span_y;
         }
         // beta.21：缩放中只变换已有位图（scale+锚点），不重绘PNG；
-        // 停稳150ms由轮询唤醒全量渲染。逻辑zoom/pan已更新，拾取准确。
+        // 停稳300ms由轮询唤醒全量渲染。逻辑zoom/pan已更新，拾取准确。
         let eff_factor = if old_zoom > 0.0 {
             self.cad_zoom / old_zoom
         } else {
@@ -2812,12 +2898,8 @@ impl GcspApp {
         };
         self.cad_preview_scale = (self.cad_preview_scale * eff_factor).clamp(0.05, 20.0);
         self.cad_preview_anchor = (sx, sy);
-        self.cad_zoom_settle_at = Some(Instant::now() + Duration::from_millis(150));
-        self.status_text = format!(
-            "滚轮缩放 {:.0}%（以光标为中心）| {}",
-            self.cad_zoom * 100.0,
-            tray::input_diagnostics()
-        );
+        self.cad_zoom_settle_at = Some(Instant::now() + Duration::from_millis(CAD_SETTLE_MS)); // 连续滚轮重置计时
+        // 缩放中不逐帧改状态栏文本（减少整树 diff），停稳后由渲染换帧
     }
 
     /// 画布快捷键动作（钩子截获与画布焦点两路共用）
@@ -3763,6 +3845,7 @@ impl Component for GcspApp {
             cad_preview_anchor: (0.0, 0.0),
             cad_zoom_settle_at: None,
             cad_preview_old_path: None,
+            cad_render_inflight: None,
             cad_canvas_origin: None,
             cad_last_middle_press: None,
             cad_tool: CadTool::Pick,
@@ -3889,6 +3972,8 @@ impl Component for GcspApp {
                 }
                 // 钩子重试安装：启动时窗口未就绪也不永久失效
                 tray::install_tray_hook_on_ui();
+                // beta.23 后台渲染完成双缓冲换帧
+                self.poll_cad_render_result();
                 if tick.settle_due
                     && self
                         .cad_zoom_settle_at
@@ -3896,17 +3981,17 @@ impl Component for GcspApp {
                         .unwrap_or(false)
                 {
                     self.cad_zoom_settle_at = None;
-                    self.cad_preview_scale = 1.0;
-                    self.cad_preview_offset = (0.0, 0.0);
-                    self.rerender_cad_preview(); // 停稳全量渲染
+                    // 不清预览变换：旧帧带变换继续显示，新帧换上才清
+                    self.rerender_cad_preview(); // 停稳300ms全量渲染
                 }
                 if tick.middle_pan.is_none()
                     && self.cad_preview_offset != (0.0, 0.0)
                     && self.cad_middle_drag.is_none()
                     && self.cad_drag.is_none()
+                    && self.cad_render_inflight.is_none()
+                    && self.cad_zoom_settle_at.is_none()
                 {
-                    self.cad_preview_offset = (0.0, 0.0);
-                    self.rerender_cad_preview(); // 松手完整渲染
+                    self.rerender_cad_preview(); // 松手完整渲染（变换换帧时清）
                 }
                 if let Some((dx, dy, _)) = tick.middle_pan {
                     if self.tab == WorkspaceTab::Cad
@@ -3917,9 +4002,7 @@ impl Component for GcspApp {
                         self.cad_pan_x -= dx / cv_w / self.cad_zoom.max(0.05);
                         self.cad_pan_y += dy / (cv_w * 0.625) / self.cad_zoom.max(0.05);
                         self.cad_preview_offset.0 += dx;
-                        self.cad_preview_offset.1 += dy; // 位图偏移，不重绘
-                        self.status_text =
-                            format!("中键拖拽平移中 | {}", tray::input_diagnostics());
+                        self.cad_preview_offset.1 += dy; // 位图偏移，不重绘/不改状态栏
                     }
                 }
                 if let Some((delta, cx, cy)) = tick.wheel {
@@ -5288,8 +5371,7 @@ impl Component for GcspApp {
                     self.cad_middle_drag = Some((sx, sy));
                     return;
                 } else if self.cad_middle_drag.take().is_some() {
-                    self.cad_preview_offset = (0.0, 0.0);
-                    self.rerender_cad_preview(); // 中键松手补全量渲染
+                    self.rerender_cad_preview(); // 中键松手补全量渲染（变换换帧时清）
                 }
                 // 闭合环徽章悬停：拾取/点选面积工具下节流 80ms 计算悬停环，
                 // 仅悬停环变化时更新状态并重绘（工具栏同步显示环号）。
@@ -5380,14 +5462,24 @@ impl Component for GcspApp {
                     }
                 }
             }
+            AppMsg::CadPointerCoalesced => {} // 事件合并丢弃，无状态变化
             AppMsg::CadPointerReleased(sx, sy) => {
-                if self.cad_middle_drag.take().is_some() {
-                    self.cad_preview_offset = (0.0, 0.0);
+                if let Some((lx, ly)) = self.cad_middle_drag.take() {
+                    self.cad_drag_pan(sx - lx, sy - ly); // 补齐合并丢弃的位移
                     self.rerender_cad_preview();
                     return;
                 }
-                self.cad_preview_offset = (0.0, 0.0);
-                let was_drag = self.cad_drag.take().map(|d| d.4).unwrap_or(false);
+                // 补齐事件合并丢弃的最后一段位移，再松手全量渲染；
+                // 预览变换不清，新帧换上时清（防旧图跳回闪烁）
+                let was_drag = match self.cad_drag.take() {
+                    Some((_, _, lx, ly, true)) => {
+                        if self.cad_tool != CadTool::ScopeSelect {
+                            self.cad_drag_pan(sx - lx, sy - ly);
+                        }
+                        true
+                    }
+                    _ => false,
+                };
                 if self.cad_tool == CadTool::ScopeSelect {
                     if let (Some(a), Some(cad)) =
                         (self.scope_drag_start.take(), self.cad_doc.clone())
@@ -8917,17 +9009,23 @@ impl Component for GcspApp {
                     // beta.21 严格裁剪：预览图放进ScrollViewer视口（双向
                     // Disabled禁滚动），拖动/缩放变换溢出部分被视口裁掉，
                     // 不再溢到工具栏/侧栏。变换=位图缩放(锚点)+平移偏移。
+                    // beta.23 位图变换走 Border composition scale/translation
+                    // （GPU 合成，不触发布局重排）：旧版改 Image 宽高+负
+                    // margin 逐帧重排是延迟不跟手/闪烁主因之一。scale
+                    // 绕元素中心，translation 按锚点公式补偿：
+                    // t = offset + (anchor-center)*(1-scale)
                     let pv_scale = self.cad_preview_scale;
-                    let pv_ox = self.cad_preview_anchor.0 * (1.0 - pv_scale)
-                        + self.cad_preview_offset.0;
-                    let pv_oy = self.cad_preview_anchor.1 * (1.0 - pv_scale)
-                        + self.cad_preview_offset.1;
+                    let pv_tx = self.cad_preview_offset.0
+                        + (self.cad_preview_anchor.0 - cv_w * 0.5) * (1.0 - pv_scale);
+                    let pv_ty = self.cad_preview_offset.1
+                        + (self.cad_preview_anchor.1 - cv_h * 0.5) * (1.0 - pv_scale);
                     let preview_inner: View = if let Some(ref png) = self.cad_preview_path {
                         let uri = format!("file:///{}", png.to_string_lossy().replace('\\', "/"));
                         match Image::new().source(uri.as_str()) {
-                            Ok(img) => img.stretch(Stretch::Fill)
-                                .width(cv_w * pv_scale).height(cv_h * pv_scale)
-                                .margin(Thickness::new(pv_ox, pv_oy, -pv_ox - cv_w * (pv_scale - 1.0), -pv_oy - cv_h * (pv_scale - 1.0)))
+                            Ok(img) => Border::new().width(cv_w).height(cv_h)
+                                .scale(pv_scale, pv_scale)
+                                .translation(pv_tx, pv_ty)
+                                .content(img.stretch(Stretch::Fill).width(cv_w).height(cv_h))
                                 .into(),
                             Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into(),
                         }

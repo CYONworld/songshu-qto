@@ -2694,7 +2694,9 @@ pub fn view_transform(
         .unwrap_or_else(|| doc.effective_view_bounds());
     let span_x = (base.2 - base.0).max(1.0);
     let span_y = (base.3 - base.1).max(1.0);
-    let pad = 32.0;
+    // 边距按宽度等比（960 时为 32）：低清预览 640x400 与逻辑
+    // 960x600 几何完全一致，换帧不跳位、拾取反算不变
+    let pad = 32.0 * (width.min(960)) as f64 / 960.0;
     let zoom = if opts.zoom <= 0.0 { 1.0 } else { opts.zoom };
     let scale = ((width as f64 - 2.0 * pad) / span_x).min((height as f64 - 2.0 * pad) / span_y)
         * zoom.clamp(0.2, 25.0);
@@ -7047,8 +7049,9 @@ mod tests {
             };
             render_cad_preview_png_ex(&doc, &out, 400, 300, &opts).unwrap();
             let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&out).unwrap()).unwrap();
-            let top = pm.pixel(200, 60).unwrap();
-            let bottom = pm.pixel(200, 240).unwrap();
+            // beta.23 边距等比后描量多边形覆盖中心，取多边形外底图区采样
+            let top = pm.pixel(25, 60).unwrap();
+            let bottom = pm.pixel(25, 240).unwrap();
             assert!(
                 top.red() > 150 && top.blue() < 110,
                 "top should be red: {top:?}"
