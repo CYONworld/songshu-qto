@@ -1347,6 +1347,7 @@ mod tests {
             custom_templates: Vec::new(),
             parameters: gcsp_core::default_parameters(),
             diff_records: Vec::new(),
+            layer_assignments: Vec::new(),
         };
         let path = std::env::temp_dir().join("gcsp_export_test_v120.xlsx");
         export_to_xlsx(&doc, &path).expect("export should succeed");

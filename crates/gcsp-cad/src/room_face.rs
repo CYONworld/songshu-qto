@@ -1,0 +1,816 @@
+//! 房间围合求面（评审步骤6）：墙中心线在交点处打断建平面图，
+//! 半边角度遍历求面，剔除外无限面与过小面，得到房间净面积/
+//! 净周长（地面/天棚/踢脚计量口径）。
+//!
+//! 口径说明：
+//! - 面多边形为墙**中心线**围合面（`polygon/center/bounds` 为
+//!   图纸原始坐标，画布定位用）；
+//! - 净面积/净周长按内边线近似：中心线面面积 A、周长 P，平均
+//!   半墙厚 h（各边墙厚按边长加权），角部修正系数
+//!   k = Σ tan(转角/2)（矩形 k=4），则净面积 ≈ A − P·h + k·h²、
+//!   净周长 ≈ P − 2k·h。各边墙厚不同时以加权平均近似；
+//!   例：8×6m 外墙中心线、内墙居中、墙厚 240，两间房净面积
+//!   合计 = (8−0.24)(6−0.24) − 0.24(6−0.24) ≈ 43.32m²；
+//! - 共线墙段间隙 ≤3.0m 按门窗洞口桥接围合（门洞/窗洞处墙线
+//!   中断但房间仍围合）；开放式大开口（>3m 或非共线）不桥接，
+//!   两空间合并为一面——开放平面误分/误合需人工核对；
+//! - 房间名取落在面内的图纸文字（非标注类内容：纯数字尺寸、
+//!   门窗编号、标高等不作房名），无则「房间N」；
+//! - `door_width_total_m` 为落在该面边界附近（≤0.45m）的门宽
+//!   合计（规格宽优先），踢脚线按净周长扣实际门宽用；内墙门
+//!   同时计入两侧房间（两侧踢脚都扣）。
+//!
+//! 已知局限：面内有独立柱/墙岛（洞）时净面积未扣岛面积；
+//! 墙线不闭合（缺墙/开口过大）的空间求不出面。
+
+use crate::CadDocument;
+use crate::geometry::{GeoCandidate, GeoKind, doc_scale, parse_door_window_spec};
+use crate::wall_network::{
+    CenterSeg, Pt, add, cross, dist, dot, extend_segments_to_intersections,
+    merge_collinear_segments, mul, point_segment_closest, sub, unit, wall_center_segments,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// 一个房间面。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomFace {
+    /// 房间名（面内文字命名，无则「房间N」）
+    pub name: String,
+    /// 中心线围合面多边形顶点（图纸原始坐标，逆时针，不重复首点）
+    pub polygon: Vec<(f64, f64)>,
+    /// 净面积（m²，内边线口径，见模块文档）
+    pub net_area_m2: f64,
+    /// 净周长（m，内边线口径，未扣门宽）
+    pub net_perimeter_m: f64,
+    /// 该面边界上门宽合计（m，踢脚扣减用）
+    pub door_width_total_m: f64,
+    /// 面形心（图纸原始坐标）
+    pub center: (f64, f64),
+    /// 面范围 (min_x, min_y, max_x, max_y)（图纸原始坐标）
+    pub bounds: (f64, f64, f64, f64),
+}
+
+/// 共线间隙桥接上限（米）：门窗洞口最大按 3.0m 桥接围合。
+const BRIDGE_MAX_GAP_M: f64 = 3.0;
+/// 过小面剔除阈值（净面积 m²）：柱井/管道井碎面不作房间。
+const MIN_ROOM_NET_AREA_M2: f64 = 1.0;
+/// 门落在面边界上的判定距离（米，门铰/插入点到中心线边）。
+const DOOR_ON_BOUNDARY_TOL_M: f64 = 0.45;
+
+/// 房间围合求面。`walls` 为墙候选（无 endpoints 者按 bounds
+/// 长轴推导中心线，斜墙推导不出则跳过），`doors` 为门候选
+/// （只用于门宽合计；围合桥接不依赖门候选，窗洞同样桥接）。
+pub fn detect_room_faces(
+    doc: &CadDocument,
+    walls: &[GeoCandidate],
+    doors: &[GeoCandidate],
+) -> Vec<RoomFace> {
+    let scale = doc_scale(doc);
+    let (segs, _fallback) = wall_center_segments(walls, scale, true);
+    // 共线桥接（门窗洞口）+ 交点延伸，再桥接一轮吸收延伸产生的小间隙
+    let bridge = |gap: f64, _mid: Pt, _dir: Pt| gap <= BRIDGE_MAX_GAP_M;
+    let segs = merge_collinear_segments(segs, &bridge);
+    let mut segs = segs;
+    extend_segments_to_intersections(&mut segs);
+    let segs = merge_collinear_segments(segs, &bridge);
+    let segs: Vec<CenterSeg> = segs.into_iter().filter(|s| s.len() > 0.05).collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    // ---- 在交点处打断建平面图 ----
+    let edges = build_planar_edges(&segs);
+    let edges = prune_dangling(edges);
+    if edges.is_empty() {
+        return Vec::new();
+    }
+
+    // ---- 半边遍历求面（面在左手侧，逆时针为正面积内面）----
+    let faces = traverse_faces(&edges);
+
+    let door_cands: Vec<&GeoCandidate> = doors.iter().filter(|c| c.kind == GeoKind::Door).collect();
+
+    let mut rooms: Vec<RoomFace> = Vec::new();
+    for face in faces {
+        let poly = &face.polygon_m;
+        if poly.len() < 3 {
+            continue;
+        }
+        let area = signed_area(poly);
+        if area <= 0.0 {
+            continue; // 外无限面（顺时针）与洞边界
+        }
+        let perimeter: f64 = (0..poly.len())
+            .map(|i| dist(poly[i], poly[(i + 1) % poly.len()]))
+            .sum();
+        // 平均半墙厚（边长加权）与角部修正系数 k=Σtan(转角/2)
+        let h = if perimeter > 1e-9 {
+            face.edge_thickness_weighted / perimeter / 2.0
+        } else {
+            0.12
+        };
+        let k = corner_coeff(poly);
+        let net_area = (area - perimeter * h + k * h * h).max(0.0);
+        if net_area < MIN_ROOM_NET_AREA_M2 {
+            continue;
+        }
+        let net_perimeter = (perimeter - 2.0 * k * h).max(0.0);
+        let center_m = polygon_centroid(poly);
+        let bounds_m = bounds_of(poly);
+
+        // 门宽合计：门参考点（center/端点中点）距面边界 ≤0.45m
+        let mut door_width_total_m = 0.0;
+        for d in &door_cands {
+            let width = match d.spec_width_mm {
+                Some(w) if w.is_finite() && w > 0.0 => w / 1000.0,
+                _ => d.length_m,
+            };
+            if !width.is_finite() || width <= 0.0 {
+                continue;
+            }
+            let mut refs = vec![(d.center.0 * scale, d.center.1 * scale)];
+            if let Some((a, b)) = d.endpoints {
+                refs.push(((a.0 + b.0) / 2.0 * scale, (a.1 + b.1) / 2.0 * scale));
+            }
+            let near = refs.iter().any(|&p| {
+                (0..poly.len()).any(|i| {
+                    point_segment_closest(p, poly[i], poly[(i + 1) % poly.len()]).0
+                        <= DOOR_ON_BOUNDARY_TOL_M
+                })
+            });
+            if near {
+                door_width_total_m += width;
+            }
+        }
+
+        rooms.push(RoomFace {
+            name: room_name_from_text(doc, scale, poly, center_m).unwrap_or_default(),
+            polygon: poly.iter().map(|p| (p.0 / scale, p.1 / scale)).collect(),
+            net_area_m2: net_area,
+            net_perimeter_m: net_perimeter,
+            door_width_total_m,
+            center: (center_m.0 / scale, center_m.1 / scale),
+            bounds: (
+                bounds_m.0 / scale,
+                bounds_m.1 / scale,
+                bounds_m.2 / scale,
+                bounds_m.3 / scale,
+            ),
+        });
+    }
+
+    // 确定性排序后给未命名房间编号
+    rooms.sort_by(|x, y| {
+        x.bounds
+            .0
+            .partial_cmp(&y.bounds.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                x.bounds
+                    .1
+                    .partial_cmp(&y.bounds.1)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(
+                x.center
+                    .0
+                    .partial_cmp(&y.center.0)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    for (i, room) in rooms.iter_mut().enumerate() {
+        if room.name.is_empty() {
+            room.name = format!("房间{}", i + 1);
+        }
+    }
+    rooms
+}
+
+struct Face {
+    polygon_m: Vec<Pt>,
+    /// Σ 边长×墙厚（求加权平均墙厚用）
+    edge_thickness_weighted: f64,
+}
+
+/// 平面图边（节点坐标米制 + 墙厚）。
+#[derive(Clone, Copy)]
+struct Edge {
+    a: Pt,
+    b: Pt,
+    thickness_m: f64,
+}
+
+/// 墙中心线段在全部交点（交叉/T 形/共线重叠端点）处打断，
+/// 生成平面图边集（节点按 1mm 量化合并，重复边去重）。
+fn build_planar_edges(segs: &[CenterSeg]) -> Vec<Edge> {
+    // 每段的打断参数 t（沿段长，米）
+    let mut splits: Vec<Vec<f64>> = segs.iter().map(|s| vec![0.0, s.len()]).collect();
+    for i in 0..segs.len() {
+        for j in (i + 1)..segs.len() {
+            let (si, sj) = (&segs[i], &segs[j]);
+            let (di, dj) = (si.dir(), sj.dir());
+            let denom = cross(di, dj);
+            if denom.abs() < 0.035 {
+                // 平行：共线重叠时以对方端点投影打断
+                let normal = (-di.1, di.0);
+                if dot(sub(sj.a, si.a), normal).abs() > 0.01 {
+                    continue;
+                }
+                for p in [sj.a, sj.b] {
+                    let t = dot(sub(p, si.a), di);
+                    if t > 0.001 && t < si.len() - 0.001 {
+                        splits[i].push(t);
+                    }
+                }
+                for p in [si.a, si.b] {
+                    let t = dot(sub(p, sj.a), dj);
+                    if t > 0.001 && t < sj.len() - 0.001 {
+                        splits[j].push(t);
+                    }
+                }
+                continue;
+            }
+            let rel = sub(sj.a, si.a);
+            let ti = cross(rel, dj) / cross(di, dj);
+            let tj = cross(rel, di) / cross(di, dj);
+            if ti >= -0.001 && ti <= si.len() + 0.001 && tj >= -0.001 && tj <= sj.len() + 0.001 {
+                splits[i].push(ti.clamp(0.0, si.len()));
+                splits[j].push(tj.clamp(0.0, sj.len()));
+            }
+        }
+    }
+
+    let mut node_index: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut nodes: Vec<Pt> = Vec::new();
+    let mut node_of = |p: Pt, nodes: &mut Vec<Pt>| -> usize {
+        let key = ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64);
+        *node_index.entry(key).or_insert_with(|| {
+            nodes.push(p);
+            nodes.len() - 1
+        })
+    };
+    let mut edge_map: HashMap<(usize, usize), Edge> = HashMap::new();
+    for (i, s) in segs.iter().enumerate() {
+        let d = s.dir();
+        let mut ts = splits[i].clone();
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        ts.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+        for w in ts.windows(2) {
+            if w[1] - w[0] < 0.001 {
+                continue;
+            }
+            let pa = add(s.a, mul(d, w[0]));
+            let pb = add(s.a, mul(d, w[1]));
+            let (na, nb) = (node_of(pa, &mut nodes), node_of(pb, &mut nodes));
+            if na == nb {
+                continue;
+            }
+            let key = (na.min(nb), na.max(nb));
+            let e = edge_map.entry(key).or_insert(Edge {
+                a: nodes[na],
+                b: nodes[nb],
+                thickness_m: s.thickness_m,
+            });
+            e.thickness_m = e.thickness_m.max(s.thickness_m);
+        }
+    }
+    edge_map.into_values().collect()
+}
+
+/// 迭代剪除悬垂边（度为 1 的节点）：伸入房间的墙头/未闭合残段
+/// 不参与围合，剪掉后不污染面周长。
+fn prune_dangling(mut edges: Vec<Edge>) -> Vec<Edge> {
+    loop {
+        let key = |p: Pt| ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64);
+        let mut degree: HashMap<(i64, i64), usize> = HashMap::new();
+        for e in &edges {
+            *degree.entry(key(e.a)).or_insert(0) += 1;
+            *degree.entry(key(e.b)).or_insert(0) += 1;
+        }
+        let before = edges.len();
+        edges.retain(|e| degree[&key(e.a)] > 1 && degree[&key(e.b)] > 1);
+        if edges.len() == before {
+            return edges;
+        }
+    }
+}
+
+/// 半边角度遍历求全部面：每条无向边拆两条有向半边，在节点处
+/// 按角度排序，下一半边取「反向边在逆时针序中的前一条」，
+/// 使遍历面恒在左手侧（内面逆时针正面积，外面顺时针负面积）。
+fn traverse_faces(edges: &[Edge]) -> Vec<Face> {
+    // 节点量化索引
+    let key = |p: Pt| ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64);
+    let mut node_index: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut nodes: Vec<Pt> = Vec::new();
+    let mut idx_of = |p: Pt| -> usize {
+        *node_index.entry(key(p)).or_insert_with(|| {
+            nodes.push(p);
+            nodes.len() - 1
+        })
+    };
+    // 半边：(from, to, thickness)
+    let mut half: Vec<(usize, usize, f64)> = Vec::new();
+    for e in edges {
+        let (a, b) = (idx_of(e.a), idx_of(e.b));
+        if a == b {
+            continue;
+        }
+        half.push((a, b, e.thickness_m));
+        half.push((b, a, e.thickness_m));
+    }
+    // 每节点出边按角度升序
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (h, &(from, _, _)) in half.iter().enumerate() {
+        outgoing[from].push(h);
+    }
+    for outs in outgoing.iter_mut() {
+        outs.sort_by(|&x, &y| {
+            let ang = |h: usize| {
+                let (f, t, _) = half[h];
+                let d = sub(nodes[t], nodes[f]);
+                d.1.atan2(d.0)
+            };
+            ang(x)
+                .partial_cmp(&ang(y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    // 半边 h 的下一条：在 h.to 处取反向边（h^1）在角度序中的前一条
+    let next_of = |h: usize| -> usize {
+        let to = half[h].1;
+        let outs = &outgoing[to];
+        let rev = h ^ 1;
+        let pos = outs.iter().position(|&x| x == rev).unwrap_or(0);
+        outs[(pos + outs.len() - 1) % outs.len()]
+    };
+
+    let mut visited = vec![false; half.len()];
+    let mut faces = Vec::new();
+    for start in 0..half.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut polygon = Vec::new();
+        let mut weighted = 0.0;
+        let mut h = start;
+        loop {
+            if visited[h] {
+                break;
+            }
+            visited[h] = true;
+            let (from, to, thickness) = half[h];
+            polygon.push(nodes[from]);
+            weighted += dist(nodes[from], nodes[to]) * thickness;
+            h = next_of(h);
+            if h == start {
+                break;
+            }
+            if polygon.len() > half.len() + 2 {
+                break; // 防御：异常图不死循环
+            }
+        }
+        if polygon.len() >= 3 {
+            faces.push(Face {
+                polygon_m: polygon,
+                edge_thickness_weighted: weighted,
+            });
+        }
+    }
+    faces
+}
+
+fn signed_area(poly: &[Pt]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..poly.len() {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % poly.len()];
+        s += x1 * y2 - x2 * y1;
+    }
+    s / 2.0
+}
+
+fn polygon_centroid(poly: &[Pt]) -> Pt {
+    let area = signed_area(poly);
+    if area.abs() < 1e-12 {
+        let n = poly.len() as f64;
+        return (
+            poly.iter().map(|p| p.0).sum::<f64>() / n,
+            poly.iter().map(|p| p.1).sum::<f64>() / n,
+        );
+    }
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for i in 0..poly.len() {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % poly.len()];
+        let f = x1 * y2 - x2 * y1;
+        cx += (x1 + x2) * f;
+        cy += (y1 + y2) * f;
+    }
+    (cx / (6.0 * area), cy / (6.0 * area))
+}
+
+fn bounds_of(poly: &[Pt]) -> (f64, f64, f64, f64) {
+    let mut b = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &(x, y) in poly {
+        b.0 = b.0.min(x);
+        b.1 = b.1.min(y);
+        b.2 = b.2.max(x);
+        b.3 = b.3.max(y);
+    }
+    b
+}
+
+/// 角部修正系数 k = Σ tan(转角/2)：内偏移 h 的面积/周长修正用
+/// （矩形 4、L 形 4、正 n 边形 n·tan(π/n)）。
+fn corner_coeff(poly: &[Pt]) -> f64 {
+    let n = poly.len();
+    let mut k = 0.0;
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let cur = poly[i];
+        let next = poly[(i + 1) % n];
+        let d1 = unit(sub(cur, prev));
+        let d2 = unit(sub(next, cur));
+        if d1 == (0.0, 0.0) || d2 == (0.0, 0.0) {
+            continue;
+        }
+        let turn = cross(d1, d2).atan2(dot(d1, d2));
+        k += (turn / 2.0).tan();
+    }
+    k
+}
+
+fn point_in_polygon(p: Pt, poly: &[Pt]) -> bool {
+    // 边界上视为内
+    for i in 0..poly.len() {
+        if point_segment_closest(p, poly[i], poly[(i + 1) % poly.len()]).0 < 0.01 {
+            return true;
+        }
+    }
+    let mut inside = false;
+    for i in 0..poly.len() {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % poly.len()];
+        if (y1 > p.1) != (y2 > p.1) {
+            let x_at = x1 + (p.1 - y1) / (y2 - y1) * (x2 - x1);
+            if p.0 < x_at {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// 文字是否为标注类内容（不作房名）：纯数字/尺寸、门窗编号、
+/// 标高/比例/轴线等标注词、钢筋平法符号。
+fn is_annotation_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 24 {
+        return true;
+    }
+    if parse_door_window_spec(t).is_some() {
+        return true;
+    }
+    // 纯数字/标点/单位（尺寸标注 3600、3.600、±0.000、12.5m²）
+    let has_cjk = t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if !has_cjk
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || ".,+-±:：/×xX*()（）mM²㎡ ".contains(c))
+    {
+        return true;
+    }
+    const ANNO_WORDS: &[&str] = &[
+        "标高",
+        "比例",
+        "轴线",
+        "图名",
+        "详图",
+        "剖面",
+        "立面",
+        "平面图",
+        "说明",
+        "备注",
+        "Φ",
+        "φ",
+    ];
+    if ANNO_WORDS.iter().any(|w| t.contains(w)) {
+        return true;
+    }
+    false
+}
+
+const ROOM_KEYWORDS: &[&str] = &[
+    "客厅",
+    "卧室",
+    "餐厅",
+    "厨房",
+    "卫生间",
+    "洗手间",
+    "阳台",
+    "玄关",
+    "书房",
+    "衣帽",
+    "储藏",
+    "走廊",
+    "过道",
+    "楼梯间",
+    "办公室",
+    "会议室",
+    "大堂",
+    "前台",
+    "接待",
+    "休息",
+    "活动",
+    "健身",
+    "茶水",
+    "配电",
+    "机房",
+    "车库",
+    "仓库",
+    "车间",
+    "教室",
+    "宿舍",
+    "病房",
+    "诊室",
+    "露台",
+    "房间",
+    "厅",
+    "房",
+    "室",
+    "厨",
+    "卫",
+];
+
+/// 面内文字命名：落在面内、非标注类的文字中，含房间关键词者优先，
+/// 其次距形心最近者。文字图层本身不排除（房名常在 TEXT 层，
+/// 以内容判标注类）。
+fn room_name_from_text(doc: &CadDocument, scale: f64, poly: &[Pt], center_m: Pt) -> Option<String> {
+    let mut best: Option<(bool, f64, String)> = None;
+    for item in &doc.text_items {
+        let text = item.text.trim();
+        if is_annotation_text(text) {
+            continue;
+        }
+        let p = (item.x * scale, item.y * scale);
+        if !point_in_polygon(p, poly) {
+            continue;
+        }
+        let has_keyword = ROOM_KEYWORDS.iter().any(|k| text.contains(k));
+        let d = dist(p, center_m);
+        let better = match &best {
+            None => true,
+            Some((bk, bd, _)) => (has_keyword && !bk) || (has_keyword == *bk && d < *bd),
+        };
+        if better {
+            best = Some((has_keyword, d, text.to_string()));
+        }
+    }
+    best.map(|(_, _, name)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wall_network::build_wall_network;
+    use crate::{CadPrimitive, CadTextItem, ImportDiagnostics, LayerStat};
+    use std::collections::BTreeMap;
+
+    fn line(layer: &str, x1: f64, y1: f64, x2: f64, y2: f64) -> CadPrimitive {
+        CadPrimitive::Line {
+            layer: layer.into(),
+            x1,
+            y1,
+            x2,
+            y2,
+            color_idx: 7,
+            block_instance: None,
+        }
+    }
+
+    /// 金样两间房图纸（mm）：外墙中心线 8×6m、内墙居中、墙厚 240，
+    /// 南墙窗洞 1500（窗线填充）、内墙门洞 900（弧+门扇），
+    /// 两房间文字命名。墙双线在洞口处中断，靠跨洞连通/桥接围合。
+    fn golden_doc() -> CadDocument {
+        let mut prims = Vec::new();
+        // 南墙（y=±120，窗洞 x=1000..2500）
+        for y in [-120.0, 120.0] {
+            prims.push(line("墙体", 0.0, y, 1000.0, y));
+            prims.push(line("墙体", 2500.0, y, 8000.0, y));
+        }
+        // 窗线（3 条平行线 + 两端 jamb）
+        for y in [-80.0, 0.0, 80.0] {
+            prims.push(line("门窗", 1000.0, y, 2500.0, y));
+        }
+        prims.push(line("门窗", 1000.0, -120.0, 1000.0, 120.0));
+        prims.push(line("门窗", 2500.0, -120.0, 2500.0, 120.0));
+        // 北墙 y=5880/6120
+        for y in [5880.0, 6120.0] {
+            prims.push(line("墙体", 0.0, y, 8000.0, y));
+        }
+        // 西墙 x=±120、东墙 x=7880/8120
+        for x in [-120.0, 120.0] {
+            prims.push(line("墙体", x, 0.0, x, 6000.0));
+        }
+        for x in [7880.0, 8120.0] {
+            prims.push(line("墙体", x, 0.0, x, 6000.0));
+        }
+        // 内墙 x=3880/4120，门洞 y=2550..3450
+        for x in [3880.0, 4120.0] {
+            prims.push(line("墙体", x, 120.0, x, 2550.0));
+            prims.push(line("墙体", x, 3450.0, x, 5880.0));
+        }
+        // 门：铰点 (4000,2550)，弧半径 900 + 门扇
+        prims.push(CadPrimitive::Arc {
+            layer: "门窗".into(),
+            cx: 4000.0,
+            cy: 2550.0,
+            r: 900.0,
+            start_deg: 0.0,
+            end_deg: 90.0,
+            color_idx: 7,
+            block_instance: None,
+        });
+        prims.push(line("门窗", 4000.0, 2550.0, 4900.0, 2550.0));
+
+        let mut layers = BTreeMap::new();
+        for name in ["墙体", "门窗"] {
+            layers.insert(
+                name.to_string(),
+                LayerStat {
+                    layer_name: name.to_string(),
+                    visible: true,
+                    ..Default::default()
+                },
+            );
+        }
+        CadDocument {
+            display_name: "golden".into(),
+            source_sha256: "test".into(),
+            primitives: prims,
+            layers,
+            bounds: (-120.0, -120.0, 8120.0, 6120.0),
+            view_bounds: None,
+            raw_entity_count: 0,
+            diagnostics: ImportDiagnostics::default(),
+            note: String::new(),
+            scale: 0.001,
+            unit_source: Default::default(),
+            unit_label: "mm".into(),
+            insunits_code: None,
+            block_instances: Vec::new(),
+            text_items: vec![
+                CadTextItem {
+                    layer: "TEXT".into(),
+                    text: "客厅".into(),
+                    x: 2000.0,
+                    y: 3000.0,
+                    block_instance: None,
+                },
+                CadTextItem {
+                    layer: "TEXT".into(),
+                    text: "卧室".into(),
+                    x: 6000.0,
+                    y: 3000.0,
+                    block_instance: None,
+                },
+                // 标注类文字不应作房名
+                CadTextItem {
+                    layer: "标注".into(),
+                    text: "3600".into(),
+                    x: 2000.0,
+                    y: 3200.0,
+                    block_instance: None,
+                },
+            ],
+            underlay: None,
+        }
+    }
+
+    #[test]
+    fn golden_two_rooms_wall_network_and_faces() {
+        // 金样口径：外墙中心线 8×6、内墙居中、墙厚 240、门 900 窗 1500。
+        // 墙网络中心线 = 外墙周长 2×(8+6) + 内墙净长 (6−0.24) = 33.76m；
+        // 洞口扣减 = (0.9×2.1 + 1.5×1.5)×0.24（门/窗无规格编号，
+        // 高取默认门 2.1/窗 1.5）；房间 2 个，净面积合计
+        // (8−0.24)(6−0.24) − 0.24(6−0.24) ≈ 43.32m²（内边线口径）。
+        let doc = golden_doc();
+        let cands = crate::geometry::detect_geometry_candidates(&doc);
+        let walls: Vec<_> = cands
+            .iter()
+            .filter(|c| c.kind == GeoKind::Wall)
+            .cloned()
+            .collect();
+        let openings: Vec<_> = cands
+            .iter()
+            .filter(|c| matches!(c.kind, GeoKind::Door | GeoKind::Window))
+            .cloned()
+            .collect();
+        let doors: Vec<_> = cands
+            .iter()
+            .filter(|c| c.kind == GeoKind::Door)
+            .cloned()
+            .collect();
+        assert_eq!(doors.len(), 1, "{cands:?}");
+        assert_eq!(
+            openings
+                .iter()
+                .filter(|c| c.kind == GeoKind::Window)
+                .count(),
+            1,
+            "{cands:?}"
+        );
+
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert!(
+            (net.total_centerline_m - 33.76).abs() < 0.01,
+            "中心线合计 {} != 33.76，segments={:?}",
+            net.total_centerline_m,
+            net.segments
+        );
+        let expect_deduction = (0.9 * 2.1 + 1.5 * 1.5) * 0.24;
+        assert!(
+            (net.opening_deduction_m3 - expect_deduction).abs() < 1e-6,
+            "{} vs {expect_deduction}",
+            net.opening_deduction_m3
+        );
+
+        let rooms = detect_room_faces(&doc, &walls, &doors);
+        assert_eq!(rooms.len(), 2, "{rooms:?}");
+        let total_net: f64 = rooms.iter().map(|r| r.net_area_m2).sum();
+        let expect_area = (8.0 - 0.24) * (6.0 - 0.24) - 0.24 * (6.0 - 0.24);
+        assert!(
+            (total_net - expect_area).abs() <= 0.6,
+            "净面积合计 {total_net} vs {expect_area}"
+        );
+        // 文字命名 + 每间净周长 (3.76+5.76)×2=19.04、门宽各扣 0.9
+        let names: Vec<&str> = rooms.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            names.contains(&"客厅") && names.contains(&"卧室"),
+            "{names:?}"
+        );
+        for r in &rooms {
+            assert!(
+                (r.net_perimeter_m - 19.04).abs() < 0.05,
+                "{} {}",
+                r.name,
+                r.net_perimeter_m
+            );
+            assert!(
+                (r.door_width_total_m - 0.9).abs() < 1e-6,
+                "{} 门宽 {}",
+                r.name,
+                r.door_width_total_m
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_room_and_small_face_filtered() {
+        // 单间 4×3 中心线、墙厚 240，无文字 → 房间1；
+        // 另有一个 0.8×0.8 小闭合面（净面积 <1m²）被剔除
+        let doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        let wall = |a: Pt, b: Pt| GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: 0.9,
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            bounds: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+            length_m: dist(a, b) / 1000.0,
+            width_m: 0.24,
+            label: "墙".into(),
+            layer: "墙体".into(),
+            endpoints: Some((a, b)),
+            ..Default::default()
+        };
+        let walls = vec![
+            wall((0.0, 0.0), (4000.0, 0.0)),
+            wall((4000.0, 0.0), (4000.0, 3000.0)),
+            wall((4000.0, 3000.0), (0.0, 3000.0)),
+            wall((0.0, 3000.0), (0.0, 0.0)),
+            // 小井道 800×800（独立闭合）
+            wall((6000.0, 0.0), (6800.0, 0.0)),
+            wall((6800.0, 0.0), (6800.0, 800.0)),
+            wall((6800.0, 800.0), (6000.0, 800.0)),
+            wall((6000.0, 800.0), (6000.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        assert_eq!(rooms[0].name, "房间1");
+        // 净面积 (4−0.24)(3−0.24)=10.3776
+        assert!(
+            (rooms[0].net_area_m2 - 3.76 * 2.76).abs() < 0.01,
+            "{}",
+            rooms[0].net_area_m2
+        );
+        assert_eq!(rooms[0].door_width_total_m, 0.0);
+    }
+}

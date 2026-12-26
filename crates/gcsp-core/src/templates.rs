@@ -592,6 +592,7 @@ pub fn build_custom_project(
         custom_templates: Vec::new(),
         parameters: crate::default_parameters(),
         diff_records: Vec::new(),
+        layer_assignments: Vec::new(),
     }
 }
 

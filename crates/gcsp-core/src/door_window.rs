@@ -5,7 +5,11 @@
 //!   绝不与樘数相加、也不单独生成 m² 结算行；
 //! - 宽度取量测/候选尺寸；平面识别无高度时用占位高度参数
 //!   （默认门 2.1m、窗 1.5m，可由工程参数「门高」/「窗高」改，
-//!   见 [`DoorWindowOptions::from_parameters`]），占位会在行特征中明示待核对。
+//!   见 [`DoorWindowOptions::from_parameters`]），占位会在行特征中明示待核对；
+//! - 门窗编号可推算规格（[`parse_door_window_code`]，如 `M0921` =
+//!   门 900×2100、`MC1521` 门连窗按门、`FM0921` 防火门按门），
+//!   门窗表文字行由 [`parse_door_window_schedule`] 提取，表内明示
+//!   尺寸优先于编号推算（表与编号不一致时以表为准）。
 
 use crate::{CalcRow, MeasureKind, MeasurementRecord, ProjectParameter, ReviewStatus, Specialty};
 use serde::{Deserialize, Serialize};
@@ -63,6 +67,453 @@ impl DoorWindowSpec {
     pub fn opening_area_m2(&self) -> f64 {
         self.width_mm as f64 / 1000.0 * (self.height_mm as f64 / 1000.0)
     }
+}
+
+/// 全角 ASCII（Ｍ０９２１、９００×２１００）归一为半角，CAD 文字常见。
+fn normalize_fullwidth(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '　' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+/// 编号归一（分组/显示用）：去空白、ASCII 大写，如 `fm-0921` → `FM-0921`。
+pub(crate) fn normalize_spec_code(code: &str) -> String {
+    normalize_fullwidth(code)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+/// 分组键用编号：再去掉 `-`/`_`，`FM-0921` 与 `FM0921` 视为同一编号。
+pub(crate) fn spec_code_key(code: &str) -> String {
+    normalize_spec_code(code)
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct FoundCode {
+    /// 类别「门」/「窗」
+    category: &'static str,
+    width_mm: f64,
+    height_mm: f64,
+    /// 在（归一后）原文中的字节起止，供门窗表分段找尺寸
+    start: usize,
+    end: usize,
+}
+
+/// 编号前缀 → 类别。约定：`M` 门、`C` 窗，复合前缀以 M/C 结尾
+/// （`FM`/`FHM` 防火门、`TLM` 推拉门、`BYC` 百叶窗、`GC` 高窗、
+/// `PC` 平开窗、`TC` 推拉窗…）；`MC`/`MLC` 门连窗按**门**计
+/// （结算以樘、洞口按整樘宽×高扣，不拆门/窗两行）。
+/// 前缀超过 3 个字母或为常见非门窗缩写（AM/PM/CM/MM…）不认，
+/// 避免把普通英文词+数字误判为门窗编号。
+fn code_prefix_category(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        "MC" | "MLC" => return Some("门"),
+        "AM" | "PM" | "CM" | "MM" | "KM" | "AC" | "DC" => return None,
+        _ => {}
+    }
+    if prefix.is_empty() || prefix.len() > 3 {
+        return None;
+    }
+    if prefix.ends_with('M') {
+        Some("门")
+    } else if prefix.ends_with('C') {
+        Some("窗")
+    } else {
+        None
+    }
+}
+
+/// 编号四位数字 = 宽/高各两位分米：`0921` → 900×2100mm。
+/// 宽 300~6000、高 300~4500 之外视为非规格编号（如年份/图号）。
+fn code_digits_size(digits: &str) -> Option<(f64, f64)> {
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let width_mm = digits[..2].parse::<f64>().ok()? * 100.0;
+    let height_mm = digits[2..].parse::<f64>().ok()? * 100.0;
+    if (300.0..=6000.0).contains(&width_mm) && (300.0..=4500.0).contains(&height_mm) {
+        Some((width_mm, height_mm))
+    } else {
+        None
+    }
+}
+
+/// 在一段文字中找出全部规格编号（`M0921`、`FM-0921`、`m0921`、
+/// `门0921` 等）。序号式编号（`M1`/`C2`）不在此列——它推不出
+/// 规格，只能靠门窗表尺寸，见 [`parse_door_window_schedule`]。
+fn find_spec_codes(text: &str) -> Vec<FoundCode> {
+    let text = normalize_fullwidth(text);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte, ch) = chars[i];
+        // 中文类别直写：门0921 / 窗1515（「门窗」连写不算，避免表头误判）
+        if (ch == '门' || ch == '窗')
+            && chars.get(i + 1).map(|(_, c)| *c) != Some('门')
+            && chars.get(i + 1).map(|(_, c)| *c) != Some('窗')
+        {
+            let mut j = i + 1;
+            if chars
+                .get(j)
+                .map(|(_, c)| *c)
+                .is_some_and(|c| c == '-' || c == '_')
+            {
+                j += 1;
+            }
+            let digits: String = chars[j..]
+                .iter()
+                .take_while(|(_, c)| c.is_ascii_digit())
+                .map(|(_, c)| *c)
+                .collect();
+            if let Some((w, h)) = code_digits_size(&digits) {
+                let end = chars
+                    .get(j + digits.len())
+                    .map(|(b, _)| *b)
+                    .unwrap_or(text.len());
+                out.push(FoundCode {
+                    category: if ch == '门' { "门" } else { "窗" },
+                    width_mm: w,
+                    height_mm: h,
+                    start: byte,
+                    end,
+                });
+                i = j + digits.len();
+                continue;
+            }
+        }
+        if !ch.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        // 字母段须在词首（前一字符非字母数字），否则是单词中段
+        if i > 0 && chars[i - 1].1.is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && chars[j].1.is_ascii_alphabetic() {
+            j += 1;
+        }
+        let prefix: String = chars[i..j]
+            .iter()
+            .map(|(_, c)| c.to_ascii_uppercase())
+            .collect();
+        // 前缀与数字之间允许一个 -/_/空格（FM-0921、M 0921）
+        let mut k = j;
+        if chars
+            .get(k)
+            .map(|(_, c)| *c)
+            .is_some_and(|c| c == '-' || c == '_' || c == ' ')
+        {
+            k += 1;
+        }
+        let digits: String = chars[k..]
+            .iter()
+            .take_while(|(_, c)| c.is_ascii_digit())
+            .map(|(_, c)| *c)
+            .collect();
+        let found = code_prefix_category(&prefix)
+            .and_then(|cat| code_digits_size(&digits).map(|(w, h)| (cat, w, h)));
+        match found {
+            Some((category, width_mm, height_mm)) => {
+                let end = chars
+                    .get(k + digits.len())
+                    .map(|(b, _)| *b)
+                    .unwrap_or(text.len());
+                out.push(FoundCode {
+                    category,
+                    width_mm,
+                    height_mm,
+                    start: byte,
+                    end,
+                });
+                i = k + digits.len();
+            }
+            None => {
+                // 跳过整个字母+数字段，避免段内子串二次误判（如 ROOM1234）
+                i = if digits.is_empty() {
+                    j
+                } else {
+                    k + digits.len()
+                };
+            }
+        }
+    }
+    out
+}
+
+/// 解析门窗编号 → (类别「门」/「窗」, 宽 mm, 高 mm)。
+///
+/// 编号约定四位数字为宽/高分米数：`M0921` = 门 900×2100、
+/// `M1021` = 门 1000×2100、`C1515` = 窗 1500×1500、
+/// `C0915` = 窗 900×1500；`MC1521` 门连窗按门、`FM0921`
+/// 防火门按门。大小写、全角、`FM-0921` 分隔符均可，编号嵌在
+/// 标注文字中（如「入户门 M1021」）也能提取。序号式编号
+/// （`M1`/`C2`）与非门窗文字返回 `None`——规格须查门窗表
+/// （[`parse_door_window_schedule`]）。
+pub fn parse_door_window_code(code: &str) -> Option<(String, f64, f64)> {
+    find_spec_codes(code)
+        .into_iter()
+        .next()
+        .map(|f| (f.category.to_string(), f.width_mm, f.height_mm))
+}
+
+/// 尺寸对归一为 mm 并校验范围：两数 ≤10 按米（0.9×2.1）、
+/// 均 <400 按厘米（90×210）、其余按 mm（900×2100）。
+fn normalize_dimension_pair(w: f64, h: f64) -> Option<(f64, f64)> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let (w, h) = if w <= 10.0 && h <= 10.0 {
+        (w * 1000.0, h * 1000.0)
+    } else if w < 400.0 && h < 400.0 {
+        (w * 10.0, h * 10.0)
+    } else {
+        (w, h)
+    };
+    if (300.0..=6000.0).contains(&w) && (300.0..=4500.0).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// 扫描文字中的数字（整数/小数/千分位逗号），返回 (起, 止, 值)。
+fn scan_numbers(text: &str) -> Vec<(usize, usize, f64)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !chars[i].1.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = chars[i].0;
+        let mut s = String::new();
+        let mut seen_dot = false;
+        while i < chars.len() {
+            let c = chars[i].1;
+            if c.is_ascii_digit() {
+                s.push(c);
+                i += 1;
+            } else if c == ','
+                && chars
+                    .get(i + 1)
+                    .map(|(_, n)| *n)
+                    .is_some_and(|n| n.is_ascii_digit())
+                && !seen_dot
+            {
+                i += 1; // 千分位逗号跳过
+            } else if c == '.'
+                && !seen_dot
+                && chars
+                    .get(i + 1)
+                    .map(|(_, n)| *n)
+                    .is_some_and(|n| n.is_ascii_digit())
+            {
+                seen_dot = true;
+                s.push(c);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let end = chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
+        if let Ok(v) = s.parse::<f64>() {
+            out.push((start, end, v));
+        }
+    }
+    out
+}
+
+/// 在文字中找明示尺寸：`900×2100` / `1500x1500` / `0.9×2.1` /
+/// `宽900高2100` 等，归一为 (宽 mm, 高 mm)。
+/// 编号自身的数字（紧跟字母，如 M0921 的 0921）不作尺寸起点，
+/// 避免 `M0921×2樘` 之类误读；樘数等孤立数字无 × 对不取。
+fn find_dimension(text: &str) -> Option<(f64, f64)> {
+    let text = normalize_fullwidth(text);
+    let numbers = scan_numbers(&text);
+    for pair in numbers.windows(2) {
+        let (s1, e1, w) = pair[0];
+        let (s2, _, h) = pair[1];
+        // 尺寸起点数字紧跟字母 = 编号数字段，跳过
+        if text[..s1]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let between = text[e1..s2].trim();
+        if matches!(between, "×" | "x" | "X" | "*" | "✕" | "╳" | "✖")
+            && let Some(dim) = normalize_dimension_pair(w, h)
+        {
+            return Some(dim);
+        }
+    }
+    // 宽/高分写：宽900mm 高2100mm / 洞口宽：900，洞口高：2100
+    let after_label = |label: char| -> Option<f64> {
+        let pos = text.find(label)? + label.len_utf8();
+        numbers
+            .iter()
+            .find(|(s, _, _)| *s >= pos && *s - pos <= 12)
+            .map(|(_, _, v)| *v)
+    };
+    if let (Some(w), Some(h)) = (after_label('宽'), after_label('高')) {
+        return normalize_dimension_pair(w, h);
+    }
+    None
+}
+
+/// 序号式编号（M1/C2/FM1/MC1…）的类别：推不出规格，
+/// 仅在门窗表行内与明示尺寸搭配时用。数字段 1~3 位且非
+/// 规格编号（4 位已由 [`find_spec_codes`] 处理）。
+fn find_serial_code_category(text: &str) -> Option<&'static str> {
+    let text = normalize_fullwidth(text);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !chars[i].1.is_ascii_alphabetic() || (i > 0 && chars[i - 1].1.is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && chars[j].1.is_ascii_alphabetic() {
+            j += 1;
+        }
+        let prefix: String = chars[i..j]
+            .iter()
+            .map(|(_, c)| c.to_ascii_uppercase())
+            .collect();
+        let mut k = j;
+        if chars
+            .get(k)
+            .map(|(_, c)| *c)
+            .is_some_and(|c| c == '-' || c == '_')
+        {
+            k += 1;
+        }
+        let digit_len = chars[k..]
+            .iter()
+            .take_while(|(_, c)| c.is_ascii_digit())
+            .count();
+        if (1..=3).contains(&digit_len)
+            && let Some(cat) = code_prefix_category(&prefix)
+        {
+            return Some(cat);
+        }
+        i = if digit_len > 0 { k + digit_len } else { j };
+    }
+    None
+}
+
+/// 无编号时由中文类别词判门/窗：「防火门/入户门」→门、「百叶窗」→窗；
+/// 「门窗」连写（表头/泛称）类别不明，返回 None 不猜。
+fn category_from_chinese(text: &str) -> Option<&'static str> {
+    let has_door = text.contains('门');
+    let has_window = text.contains('窗');
+    match (has_door, has_window) {
+        (true, false) => Some("门"),
+        (false, true) => Some("窗"),
+        _ => None,
+    }
+}
+
+/// 从门窗表文字提取规格清单：每条返回 (类别「门」/「窗」, 宽 mm, 高 mm)，
+/// 按首次出现顺序、去重（同类别同规格只留一条，樘数不由此函数返回）。
+///
+/// - 行内有规格编号时以编号定类别；**表内明示尺寸优先于编号推算**
+///   （`M0921 1000×2100` → 门 1000×2100），无明示尺寸用编号推算；
+/// - 序号式编号/中文类别 + 明示尺寸也可提取（`M1 1000×2100`、
+///   `入户门 1000×2100`）；只有尺寸、无编号无类别的行不取
+///   （房间尺寸等不误入）；
+/// - 表格单元格被拆成多个文字实体时（`["M0921", "1000×2100", "3"]`），
+///   编号行向后找最近的纯尺寸行配对（遇下一编号即止，不跨行误配）；
+/// - 一行多编号时各自取其后至下一编号前的尺寸。
+pub fn parse_door_window_schedule(texts: &[String]) -> Vec<(String, f64, f64)> {
+    let normalized: Vec<String> = texts.iter().map(|t| normalize_fullwidth(t)).collect();
+    let codes_per: Vec<Vec<FoundCode>> = normalized.iter().map(|t| find_spec_codes(t)).collect();
+    let mut consumed = vec![false; texts.len()];
+    let mut out: Vec<(String, f64, f64)> = Vec::new();
+    let push = |category: &str, w: f64, h: f64, out: &mut Vec<(String, f64, f64)>| {
+        let entry = (category.to_string(), w, h);
+        if !out
+            .iter()
+            .any(|(c, ow, oh)| *c == entry.0 && (*ow - w).abs() < 0.5 && (*oh - h).abs() < 0.5)
+        {
+            out.push(entry);
+        }
+    };
+    // 编号/类别行无行内尺寸时，向后至多 3 个文字找纯尺寸行
+    // （中间可隔材质/樘数等无尺寸单元格；遇下一编号/类别行即止）
+    let lookahead_dim = |from: usize, consumed: &mut [bool]| -> Option<(f64, f64)> {
+        for j in (from + 1)..=(from + 3).min(texts.len().saturating_sub(1)) {
+            if j >= texts.len() {
+                break;
+            }
+            // 遇下一编号即止（不跨行误配）；「木门/铝合金窗」等类型
+            // 单元格在编号与尺寸之间是常态，不作停止条件
+            if !codes_per[j].is_empty() || find_serial_code_category(&normalized[j]).is_some() {
+                break;
+            }
+            if let Some(dim) = find_dimension(&normalized[j]) {
+                consumed[j] = true;
+                return Some(dim);
+            }
+        }
+        None
+    };
+
+    for i in 0..texts.len() {
+        if consumed[i] {
+            continue;
+        }
+        let text = &normalized[i];
+        let codes = &codes_per[i];
+        if !codes.is_empty() {
+            for (idx, code) in codes.iter().enumerate() {
+                // 本编号段：编号之后至下一编号之前找尺寸；
+                // 单编号时尺寸也可写在编号之前（900×2100 M0921）
+                let seg_end = codes.get(idx + 1).map(|c| c.start).unwrap_or(text.len());
+                let dim = find_dimension(&text[code.end..seg_end])
+                    .or_else(|| {
+                        if codes.len() == 1 {
+                            find_dimension(&text[..code.start])
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        if codes.len() == 1 {
+                            lookahead_dim(i, &mut consumed)
+                        } else {
+                            None
+                        }
+                    });
+                let (w, h) = dim.unwrap_or((code.width_mm, code.height_mm));
+                push(code.category, w, h, &mut out);
+            }
+            continue;
+        }
+        // 无规格编号：序号编号或中文类别 + 明示尺寸（行内或紧随的尺寸行）
+        let category = find_serial_code_category(text).or_else(|| category_from_chinese(text));
+        if let Some(category) = category
+            && let Some((w, h)) = find_dimension(text).or_else(|| lookahead_dim(i, &mut consumed))
+        {
+            push(category, w, h, &mut out);
+        }
+    }
+    out
 }
 
 /// 规格分组选项：占位高度可改（工程参数「门高」/「窗高」优先），
@@ -175,6 +626,12 @@ pub struct DoorWindowInput {
     /// None 时按规格宽×高×个数推算
     #[serde(default)]
     pub opening_area_m2: Option<f64>,
+    /// 门窗编号（如 `M0921`/`FM0921`/`C1515`，来自图纸标注或门窗表）；
+    /// 显示在行名中并参与分组（同规格不同编号分行，如普通门与防火门）。
+    /// `height_m` 为 None 时先按编号推算高度（非占位），无编号才用占位参数。
+    /// 旧数据无此字段默认 None。
+    #[serde(default)]
+    pub spec_code: Option<String>,
 }
 
 fn default_one() -> u32 {
@@ -194,7 +651,14 @@ impl DoorWindowInput {
             count_measurement_id: None,
             opening_area_measurement_id: None,
             opening_area_m2: None,
+            spec_code: None,
         }
+    }
+
+    pub fn with_spec_code(mut self, spec_code: impl Into<String>) -> Self {
+        let code = normalize_spec_code(&spec_code.into());
+        self.spec_code = if code.is_empty() { None } else { Some(code) };
+        self
     }
 
     pub fn with_height(mut self, height_m: f64) -> Self {
@@ -292,7 +756,10 @@ fn to_metres(value: f64, unit: &str) -> f64 {
 pub struct DoorWindowSpecGroup {
     pub kind: DoorWindowKind,
     pub spec: DoorWindowSpec,
-    /// 如「门 900×2100」
+    /// 门窗编号（如 `M0921`）；无编号为 None。旧数据默认 None。
+    #[serde(default)]
+    pub spec_code: Option<String>,
+    /// 如「门 900×2100」；有编号时「门 M0921 900×2100」
     pub name: String,
     /// 恒为「樘」
     pub unit: String,
@@ -324,7 +791,9 @@ impl DoorWindowSpecGroup {
             self.opening_area_formula
         );
         if self.height_is_placeholder {
-            note.push_str("；高度为占位参数，请按门窗表核对后改规格");
+            note.push_str(
+                "；待补参数：高度为占位参数（无编号/门窗表尺寸），请按门窗表核对后改规格",
+            );
         }
         if !self.source_measurement_ids.is_empty() {
             note.push_str(&format!(
@@ -393,20 +862,25 @@ fn fmt_m(mm: u32) -> String {
     }
 }
 
-/// 按规格分组：同类别+同规格（+同楼层，若 group_by_floor）合并为一行，
-/// 个数相加；结果按类别、宽、高、楼层排序，顺序稳定可审计。
+/// 按规格分组：同类别+同编号+同规格（+同楼层，若 group_by_floor）
+/// 合并为一行，个数相加；同规格不同编号（如 M0921 与 FM0921）
+/// 分行结算。高度缺失时先按编号推算（非占位），无编号才用占位
+/// 参数并在特征/备注标「待补参数」。结果按类别、宽、高、编号、
+/// 楼层排序，顺序稳定可审计。
 pub fn group_door_window_specs(
     inputs: &[DoorWindowInput],
     opts: &DoorWindowOptions,
 ) -> Result<Vec<DoorWindowSpecGroup>, String> {
-    // 键: (类别, 宽mm, 高mm, 楼层)
-    type Key = (DoorWindowKind, u32, u32, String);
+    // 键: (类别, 宽mm, 高mm, 编号键, 楼层)
+    type Key = (DoorWindowKind, u32, u32, String, String);
     struct Acc {
         count: u32,
         formula_terms: Vec<String>,
         opening_area_m2: f64,
         opening_terms: Vec<String>,
         height_is_placeholder: bool,
+        spec_code: Option<String>,
+        code_mismatch: bool,
         source_ids: Vec<String>,
         source_labels: Vec<String>,
     }
@@ -424,6 +898,12 @@ pub fn group_door_window_specs(
         if input.count == 0 {
             return Err(format!("第{}条{}输入个数为 0", i + 1, input.kind.label()));
         }
+        let spec_code = input
+            .spec_code
+            .as_deref()
+            .map(normalize_spec_code)
+            .filter(|c| !c.is_empty());
+        let code_parsed = spec_code.as_deref().and_then(parse_door_window_code);
         let (height_m, placeholder) = match input.height_m {
             Some(h) if h.is_finite() && h > 0.0 && h <= 10.0 => (h, false),
             Some(h) => {
@@ -433,7 +913,11 @@ pub fn group_door_window_specs(
                     input.kind.label()
                 ));
             }
-            None => (opts.placeholder_height_m(input.kind), true),
+            // 无实测高：编号推算高优先（图纸依据，非占位），无编号才占位
+            None => match &code_parsed {
+                Some((_, _, h_mm)) => (h_mm / 1000.0, false),
+                None => (opts.placeholder_height_m(input.kind), true),
+            },
         };
         if !height_m.is_finite() || height_m <= 0.0 {
             return Err(format!(
@@ -451,19 +935,38 @@ pub fn group_door_window_specs(
         } else {
             String::new()
         };
+        let code_key = spec_code.as_deref().map(spec_code_key).unwrap_or_default();
         let acc = map
-            .entry((input.kind, spec.width_mm, spec.height_mm, floor))
+            .entry((input.kind, spec.width_mm, spec.height_mm, code_key, floor))
             .or_insert_with(|| Acc {
                 count: 0,
                 formula_terms: Vec::new(),
                 opening_area_m2: 0.0,
                 opening_terms: Vec::new(),
                 height_is_placeholder: false,
+                spec_code: None,
+                code_mismatch: false,
                 source_ids: Vec::new(),
                 source_labels: Vec::new(),
             });
         acc.count += input.count;
         acc.height_is_placeholder |= placeholder;
+        if acc.spec_code.is_none() {
+            acc.spec_code = spec_code.clone();
+        }
+        // 编号推算与实测/表内规格或类别不一致：不擅自改规格，特征中明示待核对
+        if let Some((category, w_mm, h_mm)) = &code_parsed {
+            let kind_mismatch = matches!(
+                (input.kind, category.as_str()),
+                (DoorWindowKind::Door, "窗") | (DoorWindowKind::Window, "门")
+            );
+            if kind_mismatch
+                || (spec.width_mm as f64 - w_mm).abs() > opts.width_round_mm.max(1) as f64
+                || (spec.height_mm as f64 - h_mm).abs() > opts.height_round_mm.max(1) as f64
+            {
+                acc.code_mismatch = true;
+            }
+        }
         // 公式 = 个数：有个数量测引用 id，否则字面个数；永不加面积
         match &input.count_measurement_id {
             Some(id) if !id.trim().is_empty() => {
@@ -504,26 +1007,37 @@ pub fn group_door_window_specs(
 
     Ok(map
         .into_iter()
-        .map(|((kind, width_mm, height_mm, floor), acc)| {
+        .map(|((kind, width_mm, height_mm, _code_key, floor), acc)| {
             let spec = DoorWindowSpec {
                 width_mm,
                 height_mm,
             };
-            let name = format!("{} {}", kind.label(), spec.label());
-            let mut feature = format!(
+            let name = match &acc.spec_code {
+                Some(code) => format!("{} {} {}", kind.label(), code, spec.label()),
+                None => format!("{} {}", kind.label(), spec.label()),
+            };
+            let mut feature = match &acc.spec_code {
+                Some(code) => format!("编号{code}，"),
+                None => String::new(),
+            };
+            feature.push_str(&format!(
                 "规格{}mm（宽×高），按樘计量；单樘洞口面积{:.3}m²仅作墙体/抹灰扣减，不计入工程量",
                 spec.label(),
                 spec.opening_area_m2()
-            );
+            ));
+            if acc.code_mismatch {
+                feature.push_str("；编号推算与本行规格/类别不一致，请按门窗表核对（表内尺寸优先）");
+            }
             if acc.height_is_placeholder {
                 feature.push_str(&format!(
-                    "；高度{}mm为占位参数，请按门窗表核对",
+                    "；待补参数：高度{}mm为占位参数，请按门窗表核对",
                     spec.height_mm
                 ));
             }
             DoorWindowSpecGroup {
                 kind,
                 spec,
+                spec_code: acc.spec_code.clone(),
                 name,
                 unit: "樘".into(),
                 formula: acc.formula_terms.join("+"),
@@ -728,5 +1242,152 @@ mod tests {
             Some(DoorWindowKind::Door)
         );
         assert_eq!(DoorWindowKind::from_label("WALL"), None);
+    }
+
+    #[test]
+    fn parse_code_variants() {
+        let cases = [
+            ("M0921", "门", 900.0, 2100.0),
+            ("C1515", "窗", 1500.0, 1500.0),
+            ("M1021", "门", 1000.0, 2100.0),
+            ("MC1521", "门", 1500.0, 2100.0), // 门连窗按门
+            ("FM0921", "门", 900.0, 2100.0),  // 防火门按门
+            ("C0915", "窗", 900.0, 1500.0),
+            ("fm-1021", "门", 1000.0, 2100.0),
+            ("入户门 M1021", "门", 1000.0, 2100.0),
+            ("Ｍ０９２１", "门", 900.0, 2100.0), // 全角
+            ("BYC0612", "窗", 600.0, 1200.0),
+        ];
+        for (code, cat, w, h) in cases {
+            assert_eq!(
+                parse_door_window_code(code),
+                Some((cat.to_string(), w, h)),
+                "{code}"
+            );
+        }
+        // 序号编号/非门窗文字推不出规格
+        for code in ["M1", "C2", "FM1", "WALL", "C30混凝土", "M0000", ""] {
+            assert_eq!(parse_door_window_code(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn parse_schedule_table_size_wins() {
+        let texts: Vec<String> = [
+            "门窗表",
+            "编号 洞口尺寸 樘数",
+            "M0921 900×2100",
+            "C1515 1500x1500 樘数3",
+            "M1021 1000×2100 2樘",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            parse_door_window_schedule(&texts),
+            vec![
+                ("门".to_string(), 900.0, 2100.0),
+                ("窗".to_string(), 1500.0, 1500.0),
+                ("门".to_string(), 1000.0, 2100.0),
+            ]
+        );
+        // 表内尺寸覆盖编号推算（M0921 编号推 900，表写 1000 以表为准）
+        let texts = vec!["M0921 1000×2100".to_string()];
+        assert_eq!(
+            parse_door_window_schedule(&texts),
+            vec![("门".to_string(), 1000.0, 2100.0)]
+        );
+        // 无表内尺寸用编号推算；重复行去重
+        let texts: Vec<String> = ["MC1521", "FM0921", "C0915", "FM0921"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            parse_door_window_schedule(&texts),
+            vec![
+                ("门".to_string(), 1500.0, 2100.0),
+                ("门".to_string(), 900.0, 2100.0),
+                ("窗".to_string(), 900.0, 1500.0),
+            ]
+        );
+        // 单元格拆分：编号 / 类型 / 尺寸 / 樘数 各为一个文字实体
+        let texts: Vec<String> = [
+            "M0921",
+            "木门",
+            "1000×2100",
+            "3",
+            "C1515",
+            "铝合金窗",
+            "1500×1500",
+            "2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            parse_door_window_schedule(&texts),
+            vec![
+                ("门".to_string(), 1000.0, 2100.0),
+                ("窗".to_string(), 1500.0, 1500.0),
+            ],
+            "拆分单元格应配对且表尺寸优先"
+        );
+        // 序号编号/中文类别靠表内尺寸；米制与宽高分写
+        let texts: Vec<String> = [
+            "M1 1.0×2.1",
+            "C2 宽1800mm 高1500mm",
+            "入户门 1200×2100",
+            "客厅 3600×4500", // 无编号无类别，不误入
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            parse_door_window_schedule(&texts),
+            vec![
+                ("门".to_string(), 1000.0, 2100.0),
+                ("窗".to_string(), 1800.0, 1500.0),
+                ("门".to_string(), 1200.0, 2100.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn spec_code_in_group_name_and_height_from_code() {
+        let inputs = vec![
+            // 无实测高：按编号 M0924 推高 2400（非占位 2100）
+            DoorWindowInput::new(DoorWindowKind::Door, 0.9).with_spec_code("M0924"),
+            // 同规格不同编号（防火门）分行
+            DoorWindowInput::new(DoorWindowKind::Door, 0.9).with_spec_code("FM0921"),
+            DoorWindowInput::new(DoorWindowKind::Door, 0.9).with_spec_code("M0921"),
+            DoorWindowInput::new(DoorWindowKind::Window, 1.5).with_spec_code("C1515"),
+        ];
+        let groups = group_door_window_specs(&inputs, &DoorWindowOptions::default()).unwrap();
+        assert_eq!(groups.len(), 4, "{groups:?}");
+        let m0924 = groups
+            .iter()
+            .find(|g| g.name == "门 M0924 900×2400")
+            .unwrap();
+        assert_eq!(m0924.spec_code.as_deref(), Some("M0924"));
+        assert!(!m0924.height_is_placeholder, "编号推高非占位");
+        assert!(m0924.item_feature.contains("编号M0924"));
+        assert!(groups.iter().any(|g| g.name == "门 FM0921 900×2100"));
+        assert!(groups.iter().any(|g| g.name == "门 M0921 900×2100"));
+        assert!(groups.iter().any(|g| g.name == "窗 C1515 1500×1500"));
+        // 无编号且无高度：占位并标待补参数
+        let groups = group_door_window_specs(
+            &[DoorWindowInput::new(DoorWindowKind::Door, 0.9)],
+            &DoorWindowOptions::default(),
+        )
+        .unwrap();
+        assert!(groups[0].height_is_placeholder);
+        assert!(groups[0].item_feature.contains("待补参数"));
+        let rows = build_door_window_rows(
+            2,
+            &[DoorWindowInput::new(DoorWindowKind::Door, 0.9)],
+            &DoorWindowOptions::default(),
+        )
+        .unwrap();
+        assert!(rows[0].note.contains("待补参数"), "{}", rows[0].note);
     }
 }

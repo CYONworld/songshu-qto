@@ -9,16 +9,23 @@ use std::process::Command;
 
 mod block_expand;
 pub mod geometry;
+pub mod layer_assign;
 mod pdf;
 mod proxy;
 pub mod rebar;
+pub mod room_face;
 mod tile_cache;
 mod underlay;
+pub mod wall_network;
 
 pub use underlay::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, UnderlayImage};
 
 pub use geometry::{
     GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, confidence_band, detect_geometry_candidates,
+    parse_door_window_spec,
+};
+pub use layer_assign::{
+    AssignKind, LayerAssignment, detect_geometry_candidates_assigned, preselect_assignments,
 };
 pub use pdf::{
     PdfImportError, TwoPointCalibration, calibrate_from_pixel_distance, calibrate_two_point,
@@ -26,6 +33,8 @@ pub use pdf::{
 };
 pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
+pub use room_face::{RoomFace, detect_room_faces};
+pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};
 
 /// 一条可计量/可绘制图元（图纸原始坐标）。
 ///

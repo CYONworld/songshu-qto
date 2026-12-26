@@ -657,6 +657,7 @@ mod tests {
             custom_templates: Vec::new(),
             parameters: Vec::new(),
             diff_records: Vec::new(),
+            layer_assignments: Vec::new(),
         }
     }
 

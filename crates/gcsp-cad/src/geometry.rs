@@ -10,11 +10,18 @@
 //! - `length_m` / `width_m` / `area_m2` 为米制量测，经 `doc.scale` 换算；
 //! - 下文所有尺寸阈值均为米制等效值（图纸 mm 时即 100–400mm 等）。
 //!
-//! 识别规则：
+//! 识别规则（评审步骤4核心规则）：
 //! - 墙：平行双线，间距 0.10–0.40m，投影重叠长度 ≥ 0.6m 且 ≥ 短线长的 50%；
 //!   闭合矩形环（长边 ≥ 0.6m、短边 0.10–0.40m 的细长环）也判墙。
+//!   两线之间还有别的平行线（且重叠充分）时外侧对不配对；≥3 条等距
+//!   平行线判楼梯踏步/填充不判墙（双线同属墙图层时豁免）；同一线段
+//!   的同一区间只能被一个墙/双线窗候选使用（按置信度贪心占用，
+//!   不重叠区间可复用）；墙厚须落在常用值 ±15mm 内才有加成，容差外
+//!   显著降置信度到默认勾选阈值（0.60）以下，候选保留供人工核对。
 //! - 柱：闭合四边形/矩形环（边长 0.2–1.5m）、四条直线围成的矩形、
 //!   直径 0.2–1.5m 的圆、以及同尺寸范围的闭合环（ClosedRegionItem）。
+//!   家具/楼梯等明确非结构图层上的矩形不判柱；图层未知（未吻合柱
+//!   图层）时柱置信度封顶 0.55，默认不勾选，柱图层上正常高置信。
 //! - 门：半径 0.6–1.5m 的弧（扫掠角 45°–135°）+ 一端连在弧心（门铰）
 //!   且长度 ≈ 半径的门扇直线；`center` 取门铰（弧心）。
 //! - 窗：≥3 条平行短线（长 0.5–3.2m、相邻间距 0.025–0.25m、总跨度
@@ -26,8 +33,10 @@
 //!   计数只计一次（防重复计量）。
 //!
 //! 已知局限：门弧若被打散成多段线近似则识别不到；两条平行短线且不在
-//! 门窗图层时判墙不判窗（与短墙段几何上不可区分）；家具矩形可能误报柱，
-//! 故结果为「候选」而非定论，置信度供界面排序/人工确认。
+//! 门窗图层时判墙不判窗（与短墙段几何上不可区分）；未知图层上的家具
+//! 平行线若间距恰为常用墙厚，几何上与真墙不可区分，仍可能默认勾选
+//! （靠图层指认 UI 解决，不在本模块范围）。结果为「候选」而非定论，
+//! 置信度供界面排序/人工确认，默认勾选阈值见 `DEFAULT_CHECK_CONFIDENCE`。
 
 use crate::{CadDocument, CadPrimitive, ComponentCategory, LayerSemantic, classify_layer_category};
 use serde::{Deserialize, Serialize};
@@ -91,6 +100,47 @@ pub struct GeoCandidate {
     /// 同实例同类几何候选存在时被去重抑制。
     #[serde(default)]
     pub is_block_name_candidate: bool,
+    /// 构件轴线/洞口两端（图纸原始坐标，与 `center`/`bounds` 同系）：
+    /// 墙 = 中心线两端，门 = 洞口两端（铰点到扇端），
+    /// 窗 = 平行线两端（中心线两端）。柱、仅图块名候选（方向未知）
+    /// 与旧数据为 `None`。墙网络（`wall_network`）与房间围合
+    /// （`room_face`）以此建中心线图。
+    #[serde(default)]
+    pub endpoints: Option<((f64, f64), (f64, f64))>,
+    /// 门窗规格编号（图块名解析，如 "M0921"/"C1515"/"FM1021"）；
+    /// 无编号或旧数据为 `None`。
+    #[serde(default)]
+    pub spec_code: Option<String>,
+    /// 规格洞口宽（mm，编号解析：M0921 → 900）；无编号为 `None`。
+    #[serde(default)]
+    pub spec_width_mm: Option<f64>,
+    /// 规格洞口高（mm，编号解析：M0921 → 2100、C1515 → 1500）；
+    /// 无编号为 `None`，扣洞口时按门 2.1m/窗 1.5m 默认高（见
+    /// `wall_network`）。
+    #[serde(default)]
+    pub spec_height_mm: Option<f64>,
+}
+
+impl Default for GeoCandidate {
+    fn default() -> Self {
+        Self {
+            kind: GeoKind::Wall,
+            confidence: 0.0,
+            center: (0.0, 0.0),
+            bounds: (0.0, 0.0, 0.0, 0.0),
+            length_m: 0.0,
+            area_m2: 0.0,
+            width_m: 0.0,
+            label: String::new(),
+            layer: String::new(),
+            block_instance: None,
+            is_block_name_candidate: false,
+            endpoints: None,
+            spec_code: None,
+            spec_width_mm: None,
+            spec_height_mm: None,
+        }
+    }
 }
 
 impl GeoCandidate {
@@ -102,6 +152,96 @@ impl GeoCandidate {
         self.is_block_name_candidate = true;
         self
     }
+    /// 设置轴线/洞口两端（图纸原始坐标）。
+    pub fn with_endpoints(mut self, endpoints: Option<((f64, f64), (f64, f64))>) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+    /// 以米制坐标设置两端，内部换算回图纸原始坐标。
+    pub(crate) fn with_endpoints_m(mut self, a: Pt, b: Pt, scale: f64) -> Self {
+        self.endpoints = Some(((a.0 / scale, a.1 / scale), (b.0 / scale, b.1 / scale)));
+        self
+    }
+    /// 设置门窗规格（编号 + 宽高 mm）。
+    pub fn with_spec(
+        mut self,
+        spec_code: Option<String>,
+        spec_width_mm: Option<f64>,
+        spec_height_mm: Option<f64>,
+    ) -> Self {
+        self.spec_code = spec_code;
+        self.spec_width_mm = spec_width_mm;
+        self.spec_height_mm = spec_height_mm;
+        self
+    }
+}
+
+/// 解析门窗规格编号：字母前缀（末字母 M=门 / C=窗，如 M、FM、C、TC；
+/// MC/MLC 门连窗按门计，与 gcsp-core 门窗表口径一致）
+/// + 2 位宽（分米）+ 2 位高（分米）。例：M0921 → ("M0921", 900, 2100)、
+/// C1515 → ("C1515", 1500, 1500)、M1021 → 1000×2100、C0915 → 900×1500、
+/// FM1021 → ("FM1021", 1000, 2100)。编号可嵌在块名中（如 "M0921乙"、
+/// "A-M0921"、"FM-1021" 分隔符归一去掉），取首个可解析者；
+/// "FM乙" 等无四位数字者返回 `None`（只取可解析者，不猜尺寸）。
+/// 前缀超过 3 个字母或为 AM/PM/CM/MM 等非门窗缩写不认；
+/// 宽 0.3–6.0m、高 0.3–4.5m 为合理洞口范围。
+/// 返回 (规格编号, 宽 mm, 高 mm)。
+pub fn parse_door_window_spec(name: &str) -> Option<(String, f64, f64)> {
+    // 全角字母/数字归一为半角后大写扫描
+    let up: Vec<char> = name
+        .chars()
+        .map(|c| match c {
+            '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{ff10}'..='\u{ff19}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        })
+        .collect::<String>()
+        .to_ascii_uppercase()
+        .chars()
+        .collect();
+    let mut i = 0usize;
+    while i < up.len() {
+        if !up[i].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        // 字母前缀（连续字母段）
+        let start = i;
+        while i < up.len() && up[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let prefix: String = up[start..i].iter().collect();
+        let prefix_ok = prefix.len() <= 3
+            && !matches!(
+                prefix.as_str(),
+                "AM" | "PM" | "CM" | "MM" | "KM" | "AC" | "DC"
+            )
+            && (prefix.ends_with('M') || prefix.ends_with('C'));
+        if !prefix_ok {
+            continue;
+        }
+        // 前缀与数字间可有 -/_ 分隔符（FM-1021），编号归一去掉
+        let mut d = i;
+        if d < up.len() && (up[d] == '-' || up[d] == '_') {
+            d += 1;
+        }
+        // 恰好 4 位数字（第 5 位不是数字，避免把长数字串误读为宽高）
+        let digits: Vec<char> = up[d..].iter().take(4).copied().collect();
+        let fifth_is_digit = up.get(d + 4).map(|c| c.is_ascii_digit()).unwrap_or(false);
+        if digits.len() == 4 && digits.iter().all(|c| c.is_ascii_digit()) && !fifth_is_digit {
+            let num = |a: char, b: char| {
+                (a.to_digit(10).unwrap_or(0) * 10 + b.to_digit(10).unwrap_or(0)) as f64
+            };
+            let width_mm = num(digits[0], digits[1]) * 100.0;
+            let height_mm = num(digits[2], digits[3]) * 100.0;
+            if (300.0..=6000.0).contains(&width_mm) && (300.0..=4500.0).contains(&height_mm) {
+                let code: String = prefix.chars().chain(digits).collect();
+                return Some((code, width_mm, height_mm));
+            }
+        }
+    }
+    None
 }
 
 /// 一组图元/线段同属一个图块实例时返回该实例，否则 None。
@@ -112,6 +252,82 @@ fn same_block_instance(mut iter: impl Iterator<Item = Option<usize>>) -> Option<
     } else {
         None
     }
+}
+
+/// 默认勾选阈值：候选置信度 ≥ 此值时界面默认勾选（app 侧反馈微调
+/// 的基准值同为 0.60）。本模块的置信度标定以此为界：真墙（常用墙厚、
+/// 长重叠）与柱图层上的柱在界上；家具/楼梯平行线、非常用墙厚、
+/// 未知图层柱在界下，保留候选但默认不勾选。
+pub const DEFAULT_CHECK_CONFIDENCE: f64 = 0.60;
+
+/// 常用墙厚（米）：100/120/180/200/240/250/300/370mm。
+pub(crate) const COMMON_WALL_THICKNESS_M: [f64; 8] =
+    [0.100, 0.120, 0.180, 0.200, 0.240, 0.250, 0.300, 0.370];
+/// 常用墙厚容差 ±15mm（绘图取整/粉刷层线等小偏差可容忍；
+/// 150mm、330mm 等非常用厚度距最近常用值 30mm 以上，落在容差外）。
+const WALL_THICKNESS_TOL_M: f64 = 0.015;
+
+fn is_common_wall_thickness(thickness_m: f64) -> bool {
+    COMMON_WALL_THICKNESS_M
+        .iter()
+        .any(|&t| (thickness_m - t).abs() <= WALL_THICKNESS_TOL_M)
+}
+
+/// 墙厚归整：落在常用墙厚 ±15mm 内时归整到该常用值（如 238mm→240mm），
+/// 否则归整到厘米（如 150mm 保持 0.15）。墙网络按墙厚分组汇总用。
+pub(crate) fn snap_wall_thickness_m(thickness_m: f64) -> f64 {
+    if !thickness_m.is_finite() || thickness_m <= 0.0 {
+        return 0.24;
+    }
+    for &t in &COMMON_WALL_THICKNESS_M {
+        if (thickness_m - t).abs() <= WALL_THICKNESS_TOL_M {
+            return t;
+        }
+    }
+    (thickness_m * 100.0).round() / 100.0
+}
+
+/// 图纸比例（图纸单位→米），异常时按 mm 图纸兜底 0.001，
+/// 与旧工程文件默认值一致。
+pub(crate) fn doc_scale(doc: &CadDocument) -> f64 {
+    if doc.scale.is_finite() && doc.scale > 0.0 {
+        doc.scale
+    } else {
+        0.001
+    }
+}
+
+/// 墙厚置信度调整：常用墙厚 +0.12；容差外 −0.20——即使长重叠且
+/// 图层吻合（+0.12），总置信度也压到默认勾选阈值以下（见墙配对
+/// 公式），只保留候选供人工核对，不默认计量。
+fn wall_thickness_adj(thickness_m: f64) -> f64 {
+    if is_common_wall_thickness(thickness_m) {
+        0.12
+    } else {
+        -0.20
+    }
+}
+
+/// 明确非结构图层（家具/楼梯/洁具等）：`classify_layer_category`
+/// 对这类图层返回 Other（无构件类别），故在此按关键词单独识别。
+/// 这类图层上的平行线/矩形几何上再像墙/柱也不应默认计量：
+/// 墙候选显著降置信度，柱候选直接不生成（柱图层关键词同时出现时
+/// 以柱图层为准，见各调用处）。图层指认 UI 上线后应以用户指认为准。
+pub(crate) fn is_nonstructural_layer(layer_name: &str) -> bool {
+    const CN: &[&str] = &[
+        "家具", "楼梯", "踏步", "台阶", "扶手", "栏杆", "洁具", "卫浴", "橱柜", "沙发", "床", "桌",
+        "椅", "柜",
+    ];
+    if CN.iter().any(|k| layer_name.contains(k)) {
+        return true;
+    }
+    let up = layer_name.to_ascii_uppercase();
+    [
+        "FURN", "STAIR", "STEP", "RAIL", "SANITARY", "KITCHEN", "SOFA", "BED", "TABLE", "CHAIR",
+        "CABINET", "FIXTURE",
+    ]
+    .iter()
+    .any(|k| up.contains(k))
 }
 
 /// 置信度分组（界面分组展示/默认勾选策略用）：
@@ -228,6 +444,11 @@ fn layer_excluded(doc: &CadDocument, layer: &str) -> bool {
 
 /// 图层类别与几何判读的吻合加成：吻合 +0.12，明确冲突 -0.06，
 /// 未分类（Other）不变。多图层（双线分属两层）取最优者并以其为 layer。
+/// 另两条评审步骤4规则在此统一生效：
+/// - 任一来源图层是家具/楼梯等非结构图层且无图层吻合时 −0.35，
+///   把这类平行线/矩形压到默认勾选阈值以下（候选保留供核对）；
+/// - 柱候选无柱图层吻合时封顶 0.55：未知图层矩形与家具不可区分，
+///   默认不勾选；柱图层上的柱经 +0.12 加成正常高置信。
 /// 返回 (调整后置信度, 选定图层, 是否加成)。
 fn apply_layer_boost(conf: f64, kind: GeoKind, layers: &[&str]) -> (f64, String, bool) {
     let mut best: Option<(f64, &str, bool)> = None;
@@ -246,7 +467,13 @@ fn apply_layer_boost(conf: f64, kind: GeoKind, layers: &[&str]) -> (f64, String,
             best = Some((score, layer, boosted));
         }
     }
-    let (score, layer, boosted) = best.unwrap_or((conf, "", false));
+    let (mut score, layer, boosted) = best.unwrap_or((conf, "", false));
+    if !boosted && layers.iter().any(|l| is_nonstructural_layer(l)) {
+        score -= 0.35;
+    }
+    if kind == GeoKind::Column && !boosted {
+        score = score.min(0.55);
+    }
     (score.clamp(0.30, 0.98), layer.to_string(), boosted)
 }
 
@@ -286,7 +513,26 @@ fn make_candidate(
         layer,
         block_instance: None,
         is_block_name_candidate: false,
+        endpoints: None,
+        spec_code: None,
+        spec_width_mm: None,
+        spec_height_mm: None,
     }
+}
+
+/// 沿方向 dir（单位向量）以 center 为中点、长 length 的两端（米制）：
+/// 矩形环墙中心线 / 闭合环墙与门窗洞口两端用。
+fn axis_endpoints(center: Pt, dir: Pt, length: f64) -> (Pt, Pt) {
+    (
+        (
+            center.0 - dir.0 * length / 2.0,
+            center.1 - dir.1 * length / 2.0,
+        ),
+        (
+            center.0 + dir.0 * length / 2.0,
+            center.1 + dir.1 * length / 2.0,
+        ),
+    )
 }
 
 // ---------- 线段提取与平行线对 ----------
@@ -536,6 +782,17 @@ impl PairInfo {
         ];
         (center, bounds_of(&corners))
     }
+    /// 重叠段中心线两端（米制）：墙中心线端点 / 双线窗洞口两端。
+    fn centerline_endpoints(&self) -> (Pt, Pt) {
+        let c_mid = (self.c_i + self.c_j) / 2.0;
+        let pt = |t: f64| {
+            (
+                self.dir.0 * t + self.normal.0 * c_mid,
+                self.dir.1 * t + self.normal.1 * c_mid,
+            )
+        };
+        (pt(self.t0), pt(self.t1))
+    }
     fn alignment(&self) -> f64 {
         (self.start_i - self.start_j)
             .abs()
@@ -662,6 +919,19 @@ fn detect_windows(
                 &layers,
                 scale,
             )
+            // 洞口两端：平行线中心线两端（以窗宽 length 为准，
+            // 与 length_m 一致，供墙网络挂载/扣洞口）
+            .with_endpoints_m(
+                (
+                    center.0 - dir.0 * length / 2.0,
+                    center.1 - dir.1 * length / 2.0,
+                ),
+                (
+                    center.0 + dir.0 * length / 2.0,
+                    center.1 + dir.1 * length / 2.0,
+                ),
+                scale,
+            )
             .with_block_instance(same_block_instance(
                 comp.iter().map(|&i| segs[i].block_instance),
             )),
@@ -680,14 +950,129 @@ fn detect_windows(
     (out, window_pairs)
 }
 
+/// 方向向量符号规范化（首个非零分量为正），使同一线段在不同线对中
+/// 的投影坐标可比（占用区间比较用）。
+fn canonical_dir(dir: Pt) -> Pt {
+    if dir.0 < -1e-9 || (dir.0.abs() <= 1e-9 && dir.1 < 0.0) {
+        (-dir.0, -dir.1)
+    } else {
+        dir
+    }
+}
+
 /// 墙（平行双线）与门窗图层上的双线窗。`skip_pairs` 为已判窗簇内的线对。
+///
+/// 评审步骤4配对规则：
+/// - 两线之间还有别的平行线（法向位置严格居中、与重叠区间重叠
+///   ≥0.6m 且 ≥ 重叠长 50%；窗簇线与门窗图层线不算阻断线）时，
+///   外侧对不配对——它不是一面墙的两个面；
+/// - ≥3 条等距平行线（相邻间距差 ≤40mm、逐对重叠达墙标准）判
+///   楼梯踏步/填充，相邻对也不判墙；双线同属墙图层时豁免（两面
+///   平行真墙净距恰等于墙厚等情形以图层为准）；
+/// - 候选按置信度（配对质量）贪心接受，同一线段的同一区间只能被
+///   一个候选占用（区间重叠 >50mm 即冲突），不重叠区间可复用
+///   （长墙线被洞口打断成多段对侧线时仍可逐段配对）；
+/// - 置信度 = 0.38 + 0.18×重叠比 + 0.10×min(重叠长/3m,1)
+///   + 墙厚调整（常用 ±15mm 内 +0.12，容差外 −0.20），再经图层
+///   加成/非结构图层扣分。真墙（常用墙厚、长重叠）≥0.78，家具/
+///   楼梯图层平行线与非常用墙厚均 <0.60 默认不勾选。
 fn detect_walls_and_pair_windows(
     segs: &[Seg],
     pairs: &[PairInfo],
     skip_pairs: &HashSet<(usize, usize)>,
     scale: f64,
 ) -> Vec<GeoCandidate> {
-    let mut out = Vec::new();
+    // 窗簇成员线：不作为墙配对的阻断线（窗线本就在墙厚范围内）
+    let window_segs: HashSet<usize> = skip_pairs.iter().flat_map(|&(i, j)| [i, j]).collect();
+    // 线段 -> 涉及它的线对下标（阻断线/等距邻居查询用，避免全表扫描）
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, p) in pairs.iter().enumerate() {
+        adj.entry(p.i).or_default().push(idx);
+        adj.entry(p.j).or_default().push(idx);
+    }
+    // 等距邻居：间距在墙厚范围、重叠达墙标准的线对，记录带符号法向偏移
+    // （方向规范化后偏移符号与线对方向无关）
+    let mut neighbors: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
+    for p in pairs {
+        if skip_pairs.contains(&(p.i, p.j)) {
+            continue;
+        }
+        let min_len = segs[p.i].len.min(segs[p.j].len);
+        if !(0.10..=0.40).contains(&p.spacing) || p.overlap < 0.6 || p.overlap < 0.5 * min_len {
+            continue;
+        }
+        let dir = canonical_dir(p.dir);
+        let normal = (-dir.1, dir.0);
+        let offset = dot(sub(segs[p.j].mid, segs[p.i].mid), normal);
+        neighbors.entry(p.i).or_default().push((p.j, offset));
+        neighbors.entry(p.j).or_default().push((p.i, -offset));
+    }
+    // 等距线组长度：沿候选对的步距向两侧逐级走（每步间距差 ≤40mm）
+    let equidistant_run_len = |p: &PairInfo| -> usize {
+        let dir = canonical_dir(p.dir);
+        let normal = (-dir.1, dir.0);
+        let step = dot(sub(segs[p.j].mid, segs[p.i].mid), normal);
+        let walk = |from: usize, want: f64| -> usize {
+            let mut count = 0;
+            let mut cur = from;
+            let mut seen: HashSet<usize> = HashSet::from([p.i, p.j]);
+            loop {
+                let next = neighbors
+                    .get(&cur)
+                    .into_iter()
+                    .flatten()
+                    .find(|&&(n, off)| !seen.contains(&n) && (off - want).abs() <= 0.04);
+                match next {
+                    Some(&(n, _)) => {
+                        seen.insert(n);
+                        cur = n;
+                        count += 1;
+                    }
+                    None => return count,
+                }
+            }
+        };
+        2 + walk(p.j, step) + walk(p.i, -step)
+    };
+    // 两线之间是否有阻断平行线（见函数头规则）
+    let has_between_line = |p: &PairInfo| -> bool {
+        let (c_lo, c_hi) = (p.c_i.min(p.c_j), p.c_i.max(p.c_j));
+        adj.get(&p.i).into_iter().flatten().any(|&idx| {
+            let q = &pairs[idx];
+            let k = if q.i == p.i { q.j } else { q.i };
+            if k == p.j || window_segs.contains(&k) {
+                return false;
+            }
+            if classify_layer_category(&segs[k].layer) == ComponentCategory::DoorWindow {
+                return false;
+            }
+            let c = dot(segs[k].mid, p.normal);
+            if c <= c_lo + 0.02 || c >= c_hi - 0.02 {
+                return false;
+            }
+            let (ta, tb) = (dot(segs[k].a, p.dir), dot(segs[k].b, p.dir));
+            let overlap = ta.max(tb).min(p.t1) - ta.min(tb).max(p.t0);
+            overlap >= 0.6 && overlap >= 0.5 * p.overlap
+        })
+    };
+
+    struct Entry {
+        cand: GeoCandidate,
+        i: usize,
+        j: usize,
+        interval_i: (f64, f64),
+        interval_j: (f64, f64),
+        overlap: f64,
+    }
+    // 候选重叠段在各线段自身规范化方向上的投影区间（占用比较用）
+    let seg_interval = |p: &PairInfo, seg: usize, c: f64| -> (f64, f64) {
+        let dir = canonical_dir(segs[seg].dir);
+        let pt = |t: f64| (p.dir.0 * t + p.normal.0 * c, p.dir.1 * t + p.normal.1 * c);
+        let (s0, s1) = (dot(pt(p.t0), dir), dot(pt(p.t1), dir));
+        (s0.min(s1), s0.max(s1))
+    };
+
+    let mut entries: Vec<Entry> = Vec::new();
     for p in pairs {
         if skip_pairs.contains(&(p.i, p.j)) {
             continue;
@@ -707,8 +1092,8 @@ fn detect_walls_and_pair_windows(
             && p.alignment() <= 0.15
         {
             let (center, bounds) = p.center_and_bounds();
-            out.push(
-                make_candidate(
+            entries.push(Entry {
+                cand: make_candidate(
                     GeoKind::Window,
                     0.68,
                     center,
@@ -720,25 +1105,43 @@ fn detect_walls_and_pair_windows(
                     &layers,
                     scale,
                 )
+                .with_endpoints_m(
+                    p.centerline_endpoints().0,
+                    p.centerline_endpoints().1,
+                    scale,
+                )
                 .with_block_instance(same_block_instance(
                     [si.block_instance, sj.block_instance].into_iter(),
                 )),
-            );
+                i: p.i,
+                j: p.j,
+                interval_i: seg_interval(p, p.i, p.c_i),
+                interval_j: seg_interval(p, p.j, p.c_j),
+                overlap: p.overlap,
+            });
             continue;
         }
         // 墙：间距 0.10–0.40m，重叠 ≥0.6m 且 ≥ 短线长 50%
         if !(0.10..=0.40).contains(&p.spacing) || p.overlap < 0.6 || p.overlap < 0.5 * min_len {
             continue;
         }
+        if has_between_line(p) {
+            continue;
+        }
+        let both_on_wall_layer = layers
+            .iter()
+            .all(|l| classify_layer_category(l) == ComponentCategory::Wall);
+        if !both_on_wall_layer && equidistant_run_len(p) >= 3 {
+            continue; // 等距平行线组：楼梯踏步/填充，不判墙
+        }
         let (center, bounds) = p.center_and_bounds();
         let overlap_ratio = (p.overlap / min_len).min(1.0);
-        let spacing_typical = (1.0 - (p.spacing - 0.22).abs() / 0.22).clamp(0.0, 1.0);
-        let conf = 0.58
+        let conf = 0.38
             + 0.18 * overlap_ratio
             + 0.10 * (p.overlap / 3.0).min(1.0)
-            + 0.08 * spacing_typical;
-        out.push(
-            make_candidate(
+            + wall_thickness_adj(p.spacing);
+        entries.push(Entry {
+            cand: make_candidate(
                 GeoKind::Wall,
                 conf,
                 center,
@@ -754,10 +1157,54 @@ fn detect_walls_and_pair_windows(
                 &layers,
                 scale,
             )
+            // 墙中心线两端（重叠段中心线）
+            .with_endpoints_m(
+                p.centerline_endpoints().0,
+                p.centerline_endpoints().1,
+                scale,
+            )
             .with_block_instance(same_block_instance(
                 [si.block_instance, sj.block_instance].into_iter(),
             )),
-        );
+            i: p.i,
+            j: p.j,
+            interval_i: seg_interval(p, p.i, p.c_i),
+            interval_j: seg_interval(p, p.j, p.c_j),
+            overlap: p.overlap,
+        });
+    }
+
+    // 贪心占用：按置信度（配对质量）降序、重叠长降序接受；
+    // 同一线段区间被占用后，后续候选不得再用该区间（重叠 >50mm 冲突）
+    entries.sort_by(|a, b| {
+        b.cand
+            .confidence
+            .partial_cmp(&a.cand.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                b.overlap
+                    .partial_cmp(&a.overlap)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    let mut occupied: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
+    let mut out = Vec::new();
+    for e in entries {
+        let conflict = [(e.i, e.interval_i), (e.j, e.interval_j)]
+            .iter()
+            .any(|(seg, iv)| {
+                occupied
+                    .get(seg)
+                    .into_iter()
+                    .flatten()
+                    .any(|&(s, t)| iv.1.min(t) - iv.0.max(s) > 0.05)
+            });
+        if conflict {
+            continue;
+        }
+        occupied.entry(e.i).or_default().push(e.interval_i);
+        occupied.entry(e.j).or_default().push(e.interval_j);
+        out.push(e.cand);
     }
     out
 }
@@ -833,6 +1280,14 @@ fn detect_columns_from_lines(
         let on_column_layer = [si.layer.as_str(), sj.layer.as_str()]
             .iter()
             .any(|l| classify_layer_category(l) == ComponentCategory::Column);
+        // 家具/楼梯等非结构图层上的矩形（如 1.2×0.6 桌子）不判柱
+        if !on_column_layer
+            && [si.layer.as_str(), sj.layer.as_str()]
+                .iter()
+                .any(|l| is_nonstructural_layer(l))
+        {
+            continue;
+        }
         // 细长矩形（短边≤0.4、长边≥0.9、长宽比≥3）更像墙肢/窗框，交给墙/窗判读
         if !on_column_layer && short <= 0.4 && long >= 0.9 && long / short >= 3.0 {
             continue;
@@ -935,12 +1390,15 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                     continue;
                 }
                 let d = 2.0 * r * scale;
-                // 圆柱：直径 0.2–1.5m；明确是梁/门窗图层的圆不判柱
+                // 圆柱：直径 0.2–1.5m；明确是梁/门窗图层的圆不判柱；
+                // 家具/楼梯等非结构图层上的圆（圆桌等）也不判柱
                 if !(0.2..=1.5).contains(&d)
                     || matches!(
                         classify_layer_category(layer),
                         ComponentCategory::Beam | ComponentCategory::DoorWindow
                     )
+                    || (is_nonstructural_layer(layer)
+                        && classify_layer_category(layer) != ComponentCategory::Column)
                 {
                     continue;
                 }
@@ -988,6 +1446,9 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                     ring.iter().map(|p| p.1).sum::<f64>() / ring.len() as f64,
                 );
                 let on_column_layer = classify_layer_category(layer) == ComponentCategory::Column;
+                // 家具/楼梯等非结构图层上的矩形不判柱（细长环判墙时
+                // 经非结构扣分默认不勾选，见 apply_layer_boost）
+                let nonstructural = is_nonstructural_layer(layer) && !on_column_layer;
                 if ring.len() == 4 {
                     let sides: Vec<f64> =
                         (0..4).map(|i| dist(ring[i], ring[(i + 1) % 4])).collect();
@@ -1026,10 +1487,21 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                             .with_block_instance(*block_instance),
                         );
                     } else if thin_wall && rightish {
+                        // 中心线方向取长边方向（a 边为 ring[0]->ring[1]，
+                        // b 边为 ring[1]->ring[2]）
+                        let long_vec = if a >= b {
+                            sub(ring[1], ring[0])
+                        } else {
+                            sub(ring[2], ring[1])
+                        };
+                        let ll = dot(long_vec, long_vec).sqrt().max(1e-9);
+                        let (ep_a, ep_b) =
+                            axis_endpoints(center, (long_vec.0 / ll, long_vec.1 / ll), long);
                         out.push(
                             make_candidate(
                                 GeoKind::Wall,
-                                0.82,
+                                // 常用墙厚 0.84；非常用墙厚压到默认勾选线下
+                                0.72 + wall_thickness_adj(short),
                                 center,
                                 bounds,
                                 long,
@@ -1039,9 +1511,11 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                                 &[layer.as_str()],
                                 scale,
                             )
+                            .with_endpoints_m(ep_a, ep_b, scale)
                             .with_block_instance(*block_instance),
                         );
-                    } else if (0.2..=1.5).contains(&a) && (0.2..=1.5).contains(&b) {
+                    } else if !nonstructural && (0.2..=1.5).contains(&a) && (0.2..=1.5).contains(&b)
+                    {
                         out.push(
                             make_candidate(
                                 GeoKind::Column,
@@ -1083,7 +1557,11 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                             )
                             .with_block_instance(*block_instance),
                         );
-                    } else if (0.2..=1.5).contains(&w) && (0.2..=1.5).contains(&h) && fill >= 0.85 {
+                    } else if !nonstructural
+                        && (0.2..=1.5).contains(&w)
+                        && (0.2..=1.5).contains(&h)
+                        && fill >= 0.85
+                    {
                         out.push(
                             make_candidate(
                                 GeoKind::Column,
@@ -1163,6 +1641,12 @@ fn detect_doors(
             let ang = (start_deg + sweep * k as f64 / steps as f64).to_radians();
             pts.push((hinge.0 + rm * ang.cos(), hinge.1 + rm * ang.sin()));
         }
+        // 洞口两端：铰点到扇端（门扇远离铰点的一端）
+        let leaf_tip = if dist(leaf.a, hinge) >= dist(leaf.b, hinge) {
+            leaf.a
+        } else {
+            leaf.b
+        };
         let sweep_quality = 1.0 - ((sweep - 90.0).abs() / 45.0).min(1.0);
         let leaf_quality = 1.0 - ((leaf.len - rm).abs() / rm).min(1.0);
         let conf = 0.68 + 0.12 * sweep_quality + 0.10 * leaf_quality;
@@ -1179,6 +1663,7 @@ fn detect_doors(
                 &[layer.as_str(), leaf.layer.as_str()],
                 scale,
             )
+            .with_endpoints_m(hinge, leaf_tip, scale)
             .with_block_instance(*block_instance),
         );
     }
@@ -1208,6 +1693,9 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                 continue;
             }
             let (long, short) = (w.max(h), w.min(h));
+            // 闭合环长轴方向（bounds 推断，仅轴向环可靠；斜环 bounds
+            // 两边接近时端点仅作近似定位，墙网络延伸容差可吸收）
+            let axis_dir = if w >= h { (1.0, 0.0) } else { (0.0, 1.0) };
             let area = region.area_raw * scale * scale;
             let fill = area / (w * h);
             let mut center_m = (region.center.0 * scale, region.center.1 * scale);
@@ -1223,6 +1711,8 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
             }
             let cat = classify_layer_category(&region.layer);
             let layer = region.layer.as_str();
+            // 家具/楼梯等非结构图层上的闭合环不判柱
+            let nonstructural = is_nonstructural_layer(layer) && cat != ComponentCategory::Column;
             if cat == ComponentCategory::Column
                 && (0.15..=2.0).contains(&w)
                 && (0.15..=2.0).contains(&h)
@@ -1249,7 +1739,8 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                     out.push(
                         make_candidate(
                             GeoKind::Wall,
-                            0.70,
+                            // 常用墙厚 0.70；非常用墙厚压到默认勾选线下
+                            0.58 + wall_thickness_adj(short),
                             center_m,
                             bounds_m,
                             long,
@@ -1259,10 +1750,19 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                             &[layer],
                             scale,
                         )
+                        .with_endpoints_m(
+                            axis_endpoints(center_m, axis_dir, long).0,
+                            axis_endpoints(center_m, axis_dir, long).1,
+                            scale,
+                        )
                         .with_block_instance(region.block_instance),
                     );
                 }
-            } else if (0.2..=1.5).contains(&w) && (0.2..=1.5).contains(&h) && fill >= 0.75 {
+            } else if !nonstructural
+                && (0.2..=1.5).contains(&w)
+                && (0.2..=1.5).contains(&h)
+                && fill >= 0.75
+            {
                 out.push(
                     make_candidate(
                         GeoKind::Column,
@@ -1304,6 +1804,11 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                             &[layer],
                             scale,
                         )
+                        .with_endpoints_m(
+                            axis_endpoints(center_m, axis_dir, long).0,
+                            axis_endpoints(center_m, axis_dir, long).1,
+                            scale,
+                        )
                         .with_block_instance(region.block_instance),
                     );
                 }
@@ -1315,7 +1820,21 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
 
 /// 图块名命名惯例判读：M0921/FM1021→门、C1515→窗（中文 CAD 门窗
 /// 编号：字母+宽高数字），KZ1/GZ2→柱。返回 None 表示名称无明确信息。
-fn block_name_kind(name: &str) -> Option<GeoKind> {
+pub(crate) fn block_name_kind(name: &str) -> Option<GeoKind> {
+    // 规格编号优先：M0921/FM1021→门、C1515/TC1515→窗
+    // （前缀末字母 M=门、C=窗，见 parse_door_window_spec）
+    if let Some((code, _, _)) = parse_door_window_spec(name) {
+        let prefix: String = code
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        // MC/MLC 门连窗按门计（与 gcsp-core 口径一致）
+        return if prefix.ends_with('M') || prefix == "MC" || prefix == "MLC" {
+            Some(GeoKind::Door)
+        } else {
+            Some(GeoKind::Window)
+        };
+    }
     let up = name.to_ascii_uppercase();
     if name.contains('窗') || up.contains("WINDOW") {
         return Some(GeoKind::Window);
@@ -1342,7 +1861,9 @@ fn block_name_kind(name: &str) -> Option<GeoKind> {
         {
             return Some(GeoKind::Column);
         }
-        if t.starts_with("FM") && digit_at(2) {
+        // FM=防火门：FM1021 已由规格编号判读；FM乙 等无尺寸编号
+        // 仍判门，但规格宽高不猜（spec_* 为 None）
+        if t.starts_with("FM") {
             return Some(GeoKind::Door);
         }
         // M/C + 至少两位数字（M0921、C1515）；MC 门窗合称不判
@@ -1359,7 +1880,8 @@ fn block_name_kind(name: &str) -> Option<GeoKind> {
 
 /// 图块实例补充候选（低置信、无几何证据）：块名可辨门/窗/柱
 /// （含 M0921、KZ1 命名惯例），或门窗/柱图层上名称含糊但图层可分时
-/// 生成；名义尺寸从名称数字解析（如 DOOR_900 → 0.9m、M0921 → 0.921m），
+/// 生成；门窗规格编号解析宽高（M0921 → 900×2100mm，length_m 取规格宽），
+/// 无编号时名义尺寸从名称数字解析（如 DOOR_900 → 0.9m），
 /// 解析不到用默认值。候选带 `block_instance` 且
 /// `is_block_name_candidate=true`：同实例同类已有几何候选（块内弧/
 /// 闭合矩形展开识别）时在去重阶段被抑制，同一实例只计一次。
@@ -1371,6 +1893,13 @@ fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
         }
         let layer_cat = classify_layer_category(&block.layer);
         let kind = match block_name_kind(&block.name) {
+            // 家具/楼梯等非结构图层上的图块不判柱
+            Some(GeoKind::Column)
+                if is_nonstructural_layer(&block.layer)
+                    && layer_cat != ComponentCategory::Column =>
+            {
+                continue;
+            }
             Some(kind) => kind,
             None if layer_cat == ComponentCategory::DoorWindow => {
                 if block.layer.contains('窗') && !block.layer.contains('门') {
@@ -1404,11 +1933,22 @@ fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
                 num.clear();
             }
         }
-        let size = nominal.unwrap_or(match kind {
-            GeoKind::Door => 0.9,
-            GeoKind::Column => 0.5,
-            _ => 1.5,
-        });
+        // 规格编号（仅门/窗）：宽为 length_m，宽高填 spec_*；
+        // FM乙 等不可解析者 spec 为 None，尺寸走名义/默认
+        let spec = if matches!(kind, GeoKind::Door | GeoKind::Window) {
+            parse_door_window_spec(&block.name)
+        } else {
+            None
+        };
+        let size = spec
+            .as_ref()
+            .map(|(_, width_mm, _)| width_mm / 1000.0)
+            .or(nominal)
+            .unwrap_or(match kind {
+                GeoKind::Door => 0.9,
+                GeoKind::Column => 0.5,
+                _ => 1.5,
+            });
         let center_m = (block.x * scale, block.y * scale);
         let half = size / 2.0;
         let (width_m, area_m2) = if kind == GeoKind::Column {
@@ -1430,9 +1970,21 @@ fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
                 size,
                 width_m,
                 area_m2,
-                format!("{}·图块 {} 宽{size:.2}m", kind.label(), block.name),
+                match &spec {
+                    Some((code, width_mm, height_mm)) => format!(
+                        "{}·图块 {} {code} {width_mm:.0}×{height_mm:.0}mm",
+                        kind.label(),
+                        block.name
+                    ),
+                    None => format!("{}·图块 {} 宽{size:.2}m", kind.label(), block.name),
+                },
                 &[block.layer.as_str()],
                 scale,
+            )
+            .with_spec(
+                spec.as_ref().map(|(code, _, _)| code.clone()),
+                spec.as_ref().map(|(_, width_mm, _)| *width_mm),
+                spec.as_ref().map(|(_, _, height_mm)| *height_mm),
             )
             .with_block_instance(Some(block_index))
             .as_block_name_candidate(),
@@ -1686,6 +2238,20 @@ fn merge_collinear_walls(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandida
             // 合并段同属一个图块实例时保留来源，否则为跨实例合并
             block_instance: same_block_instance(idxs.iter().map(|&i| walls[i].block_instance)),
             is_block_name_candidate: false,
+            // 合并后中心线两端：并集跨度两端（横向取加权中心线）
+            endpoints: Some(match axis {
+                WallAxis::Horizontal => (
+                    (along_min / scale, lateral / scale),
+                    (along_max / scale, lateral / scale),
+                ),
+                WallAxis::Vertical => (
+                    (lateral / scale, along_min / scale),
+                    (lateral / scale, along_max / scale),
+                ),
+            }),
+            spec_code: None,
+            spec_width_mm: None,
+            spec_height_mm: None,
         });
     }
     out
@@ -1719,13 +2285,25 @@ fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> 
     });
     let mut kept: Vec<GeoCandidate> = Vec::new();
     for cand in sorted {
-        let dup = kept.iter().any(|k| {
+        let dup_at = kept.iter().position(|k| {
             k.kind == cand.kind
                 && (dist(k.center, cand.center) * scale < 0.3
                     || bounds_iou(k.bounds, cand.bounds) > 0.5)
         });
-        if !dup {
-            kept.push(cand);
+        match dup_at {
+            None => kept.push(cand),
+            Some(i) => {
+                // 被抑制的重复候选若带规格/端点而保留者没有，转移过去
+                // （如图块名候选的 M0921 规格转给几何门候选）
+                if kept[i].spec_code.is_none() && cand.spec_code.is_some() {
+                    kept[i].spec_code = cand.spec_code;
+                    kept[i].spec_width_mm = cand.spec_width_mm;
+                    kept[i].spec_height_mm = cand.spec_height_mm;
+                }
+                if kept[i].endpoints.is_none() {
+                    kept[i].endpoints = cand.endpoints;
+                }
+            }
         }
     }
     kept
@@ -1734,11 +2312,7 @@ fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> 
 /// 几何构件识别入口：识别墙/柱/门/窗候选并与图层分类合并去重。
 /// 结果按类别（墙、柱、门、窗）再按中心坐标排序，顺序确定。
 pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
-    let scale = if doc.scale.is_finite() && doc.scale > 0.0 {
-        doc.scale
-    } else {
-        0.001 // 比例异常时按 mm 图纸兜底，与旧工程文件默认值一致
-    };
+    let scale = doc_scale(doc);
     let segs = extract_segments(doc, scale);
     let pairs = parallel_pairs(&segs);
     let endpoints = EndpointIndex::new(&segs);
@@ -1756,6 +2330,21 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
     cands.extend(detect_doors(doc, &segs, &endpoints, scale));
     cands.extend(detect_from_closed_regions(doc, scale));
     cands.extend(detect_from_blocks(doc, scale));
+
+    // 图块展开几何识别出的门/窗：从来源图块名补规格编号
+    // （M0921 块内弧识别为门时同样带 900×2100 规格，供按规格
+    // 计数樘数与扣洞口高）；图块名候选已自带规格，不覆盖。
+    for cand in cands.iter_mut() {
+        if cand.spec_code.is_none()
+            && matches!(cand.kind, GeoKind::Door | GeoKind::Window)
+            && let Some(block) = cand.block_instance.and_then(|i| doc.block_instances.get(i))
+            && let Some((code, width_mm, height_mm)) = parse_door_window_spec(&block.name)
+        {
+            cand.spec_code = Some(code);
+            cand.spec_width_mm = Some(width_mm);
+            cand.spec_height_mm = Some(height_mm);
+        }
+    }
 
     let cands: Vec<GeoCandidate> = cands
         .into_iter()
@@ -2143,6 +2732,10 @@ mod tests {
             layer: "0".into(),
             block_instance: None,
             is_block_name_candidate: false,
+            endpoints: None,
+            spec_code: None,
+            spec_width_mm: None,
+            spec_height_mm: None,
         }
     }
 
@@ -2270,6 +2863,10 @@ mod tests {
             layer: "0".into(),
             block_instance: None,
             is_block_name_candidate: false,
+            endpoints: None,
+            spec_code: None,
+            spec_width_mm: None,
+            spec_height_mm: None,
         }
     }
 
@@ -2363,6 +2960,365 @@ mod tests {
             0.001,
         );
         assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    // ---------- 评审步骤4：墙配对/置信度/柱图层规则 ----------
+
+    #[test]
+    fn stair_equidistant_lines_not_walls() {
+        // 10 级楼梯踏步线：11 条平行线、间距 300mm（恰为常用墙厚，
+        // 排除靠墙厚蒙混）、长 1100mm，未知图层。等距线组不判墙，
+        // 外侧对也被中间线阻断，墙长不应被楼梯污染。
+        let prims: Vec<_> = (0..=10)
+            .map(|k| line("0", 0.0, k as f64 * 300.0, 1100.0, k as f64 * 300.0))
+            .collect();
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        assert!(of_kind(&cands, GeoKind::Wall).is_empty(), "{cands:?}");
+        // 楼梯图层同理
+        let prims: Vec<_> = (0..=10)
+            .map(|k| line("楼梯", 0.0, k as f64 * 280.0, 1100.0, k as f64 * 280.0))
+            .collect();
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        assert!(
+            of_kind(&cands, GeoKind::Wall)
+                .iter()
+                .all(|w| w.confidence < DEFAULT_CHECK_CONFIDENCE),
+            "{cands:?}"
+        );
+    }
+
+    #[test]
+    fn between_line_blocks_outer_pair() {
+        // 三条等距长线（间距 120mm）：相邻对属等距线组、外侧对
+        // （间距 240mm）被中间线阻断，均不判墙
+        let prims: Vec<_> = [0.0, 120.0, 240.0]
+            .iter()
+            .map(|&y| line("0", 0.0, y, 3600.0, y))
+            .collect();
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        assert!(of_kind(&cands, GeoKind::Wall).is_empty(), "{cands:?}");
+    }
+
+    #[test]
+    fn furniture_parallel_lines_not_default_checked() {
+        // 家具图层平行双线（间距 240mm 常用墙厚、长 1800mm）：
+        // 候选保留供核对，但置信度在默认勾选线下
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("家具", 0.0, 0.0, 1800.0, 0.0),
+                line("家具", 0.0, 240.0, 1800.0, 240.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            walls[0].confidence < DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            walls[0].confidence
+        );
+    }
+
+    #[test]
+    fn segment_interval_single_use_greedy() {
+        // 中间线 A 两侧各有一条平行线：A-B 间距 240 长重叠、
+        // A-C 间距 180 短重叠，两候选争用 A 的同一区间，
+        // 贪心只保留质量高者（A-B），不重复配对
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("0", 0.0, 0.0, 3600.0, 0.0),       // A
+                line("0", 0.0, 240.0, 3600.0, 240.0),   // B
+                line("0", 0.0, -180.0, 2000.0, -180.0), // C
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            (walls[0].width_m - 0.24).abs() < 1e-6,
+            "{}",
+            walls[0].width_m
+        );
+        // 不重叠区间可复用：长线 A 对侧两段碎线逐段配对后合并为长墙
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("0", 0.0, 0.0, 7200.0, 0.0),
+                line("0", 0.0, 240.0, 3600.0, 240.0),
+                line("0", 3600.0, 240.0, 7200.0, 240.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            (walls[0].length_m - 7.2).abs() < 1e-6,
+            "{}",
+            walls[0].length_m
+        );
+    }
+
+    #[test]
+    fn non_common_thickness_not_default_checked() {
+        // 常用墙厚容差 ±15mm：255mm 在容差内，150mm 在容差外
+        assert!(is_common_wall_thickness(0.255));
+        assert!(is_common_wall_thickness(0.240));
+        assert!(!is_common_wall_thickness(0.150));
+        assert!(!is_common_wall_thickness(0.330));
+        // 150mm 厚、长 3600mm、即使在墙图层上也不默认勾选（候选保留）
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("A-WALL", 0.0, 0.0, 3600.0, 0.0),
+                line("A-WALL", 0.0, 150.0, 3600.0, 150.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            walls[0].confidence < DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            walls[0].confidence
+        );
+    }
+
+    #[test]
+    fn furniture_rectangle_not_column_unknown_layer_not_checked() {
+        // 家具图层 1.2×0.6 桌子（闭合多段线）：不判柱
+        let table = |layer: &str| CadPrimitive::Polyline {
+            layer: layer.into(),
+            pts: vec![(0.0, 0.0), (1200.0, 0.0), (1200.0, 600.0), (0.0, 600.0)],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        };
+        let cands =
+            detect_geometry_candidates(&make_doc(0.001, vec![table("家具")], vec![], vec![]));
+        assert!(of_kind(&cands, GeoKind::Column).is_empty(), "{cands:?}");
+        // 家具图层四条直线围成的矩形：同样不判柱
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("A-FURN", 0.0, 0.0, 1200.0, 0.0),
+                line("A-FURN", 1200.0, 0.0, 1200.0, 600.0),
+                line("A-FURN", 1200.0, 600.0, 0.0, 600.0),
+                line("A-FURN", 0.0, 600.0, 0.0, 0.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        assert!(of_kind(&cands, GeoKind::Column).is_empty(), "{cands:?}");
+        // 未知图层 400×400 矩形：判柱候选但默认不勾选
+        let square = |layer: &str| CadPrimitive::Polyline {
+            layer: layer.into(),
+            pts: vec![(0.0, 0.0), (400.0, 0.0), (400.0, 400.0), (0.0, 400.0)],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        };
+        let cands = detect_geometry_candidates(&make_doc(0.001, vec![square("0")], vec![], vec![]));
+        let cols = of_kind(&cands, GeoKind::Column);
+        assert_eq!(cols.len(), 1, "{cands:?}");
+        assert!(
+            cols[0].confidence < DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            cols[0].confidence
+        );
+        // 柱图层上的同尺寸矩形：正常高置信、默认勾选
+        let cands =
+            detect_geometry_candidates(&make_doc(0.001, vec![square("S-COLUMN")], vec![], vec![]));
+        let cols = of_kind(&cands, GeoKind::Column);
+        assert_eq!(cols.len(), 1, "{cands:?}");
+        assert!(
+            cols[0].confidence >= DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            cols[0].confidence
+        );
+    }
+
+    #[test]
+    fn true_wall_still_high_confidence() {
+        // 真墙：240mm 常用墙厚、长 3600mm 全重叠。墙图层高置信，
+        // 未知图层（"0"）也过默认勾选线
+        for (layer, min_conf) in [("A-WALL", 0.8), ("0", DEFAULT_CHECK_CONFIDENCE)] {
+            let doc = make_doc(
+                0.001,
+                vec![
+                    line(layer, 0.0, 0.0, 3600.0, 0.0),
+                    line(layer, 0.0, 240.0, 3600.0, 240.0),
+                ],
+                vec![],
+                vec![],
+            );
+            let cands = detect_geometry_candidates(&doc);
+            let walls = of_kind(&cands, GeoKind::Wall);
+            assert_eq!(walls.len(), 1, "{layer} {cands:?}");
+            assert!(
+                walls[0].confidence >= min_conf,
+                "{layer} {}",
+                walls[0].confidence
+            );
+        }
+    }
+
+    #[test]
+    fn spec_code_parsing() {
+        // 字母 + 2 位宽分米 + 2 位高分米
+        assert_eq!(
+            parse_door_window_spec("M0921"),
+            Some(("M0921".to_string(), 900.0, 2100.0))
+        );
+        assert_eq!(
+            parse_door_window_spec("C1515"),
+            Some(("C1515".to_string(), 1500.0, 1500.0))
+        );
+        assert_eq!(
+            parse_door_window_spec("M1021"),
+            Some(("M1021".to_string(), 1000.0, 2100.0))
+        );
+        assert_eq!(
+            parse_door_window_spec("C0915"),
+            Some(("C0915".to_string(), 900.0, 1500.0))
+        );
+        assert_eq!(
+            parse_door_window_spec("FM1021"),
+            Some(("FM1021".to_string(), 1000.0, 2100.0))
+        );
+        // 编号嵌在块名中也可解析（后缀等级/前缀分隔）
+        assert_eq!(
+            parse_door_window_spec("M0921乙").map(|(c, _, _)| c),
+            Some("M0921".to_string())
+        );
+        assert_eq!(
+            parse_door_window_spec("A-C1815").map(|(c, w, h)| (c, w, h)),
+            Some(("C1815".to_string(), 1800.0, 1500.0))
+        );
+        // 只取可解析者：FM乙 无尺寸不猜、KZ1 是柱编号、DOOR_900 非编号制
+        assert_eq!(parse_door_window_spec("FM乙"), None);
+        assert_eq!(parse_door_window_spec("KZ1"), None);
+        assert_eq!(parse_door_window_spec("DOOR_900"), None);
+        assert_eq!(parse_door_window_spec("M092"), None);
+        // 分隔符归一、门连窗、非门窗缩写不认
+        assert_eq!(
+            parse_door_window_spec("FM-1021"),
+            Some(("FM1021".to_string(), 1000.0, 2100.0))
+        );
+        assert_eq!(
+            parse_door_window_spec("MC1521"),
+            Some(("MC1521".to_string(), 1500.0, 2100.0))
+        );
+        assert_eq!(block_name_kind("MC1521"), Some(GeoKind::Door));
+        assert_eq!(parse_door_window_spec("AM0921"), None);
+        // 图块候选带规格：length_m 取规格宽 0.9（不是把 0921 读成 0.921）
+        let blocks = vec![
+            BlockInstance {
+                layer: "门窗".into(),
+                name: "M0921".into(),
+                x: 0.0,
+                y: 0.0,
+                parent_instance: None,
+                depth: 1,
+            },
+            BlockInstance {
+                layer: "门窗".into(),
+                name: "C1515".into(),
+                x: 5000.0,
+                y: 0.0,
+                parent_instance: None,
+                depth: 1,
+            },
+            BlockInstance {
+                layer: "门窗".into(),
+                name: "FM乙".into(),
+                x: 10000.0,
+                y: 0.0,
+                parent_instance: None,
+                depth: 1,
+            },
+        ];
+        let cands = detect_geometry_candidates(&make_doc(0.001, vec![], vec![], blocks));
+        let doors = of_kind(&cands, GeoKind::Door);
+        assert_eq!(doors.len(), 2, "{cands:?}");
+        let m = doors
+            .iter()
+            .find(|d| d.spec_code.as_deref() == Some("M0921"))
+            .expect("M0921 门候选");
+        assert_eq!(m.spec_width_mm, Some(900.0));
+        assert_eq!(m.spec_height_mm, Some(2100.0));
+        assert!((m.length_m - 0.9).abs() < 1e-9, "{}", m.length_m);
+        // FM乙 判门但无规格
+        assert!(doors.iter().any(|d| d.spec_code.is_none()), "{cands:?}");
+        let wins = of_kind(&cands, GeoKind::Window);
+        assert_eq!(wins.len(), 1, "{cands:?}");
+        assert_eq!(wins[0].spec_code.as_deref(), Some("C1515"));
+        assert_eq!(wins[0].spec_width_mm, Some(1500.0));
+        assert_eq!(wins[0].spec_height_mm, Some(1500.0));
+    }
+
+    #[test]
+    fn endpoints_filled_for_wall_door_window() {
+        // 墙：中心线两端（原始坐标）
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("0", 0.0, 0.0, 3600.0, 0.0),
+                line("0", 0.0, 240.0, 3600.0, 240.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls[0].endpoints, Some(((0.0, 120.0), (3600.0, 120.0))));
+        // 门：铰点到扇端
+        let doc = make_doc(
+            0.001,
+            vec![
+                CadPrimitive::Arc {
+                    layer: "0".into(),
+                    cx: 0.0,
+                    cy: 0.0,
+                    r: 900.0,
+                    start_deg: 0.0,
+                    end_deg: 90.0,
+                    color_idx: 7,
+                    block_instance: None,
+                },
+                line("0", 0.0, 0.0, 900.0, 0.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let doors = of_kind(&cands, GeoKind::Door);
+        assert_eq!(doors[0].endpoints, Some(((0.0, 0.0), (900.0, 0.0))));
+        // 窗：平行线中心线两端
+        let prims: Vec<_> = [0.0, 80.0, 160.0, 240.0]
+            .iter()
+            .map(|&y| line("0", 0.0, y, 1500.0, y))
+            .collect();
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let wins = of_kind(&cands, GeoKind::Window);
+        assert_eq!(wins[0].endpoints, Some(((0.0, 120.0), (1500.0, 120.0))));
+        // 旧 JSON 无新字段可反序列化（serde default）
+        let old = r#"{"kind":"Wall","confidence":0.9,"center":[0,0],
+            "bounds":[0,0,3600,240],"length_m":3.6,"area_m2":0.864,
+            "width_m":0.24,"label":"墙","layer":"0"}"#;
+        let cand: GeoCandidate = serde_json::from_str(old).expect("旧候选 JSON");
+        assert_eq!(cand.endpoints, None);
+        assert_eq!(cand.spec_code, None);
     }
 
     #[test]

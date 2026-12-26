@@ -26,7 +26,8 @@ pub use diff::{
 pub use door_window::{
     DoorWindowInput, DoorWindowKind, DoorWindowOptions, DoorWindowSpec, DoorWindowSpecGroup,
     build_door_window_rows, group_door_window_specs,
-    input_from_measurement as door_window_input_from_measurement,
+    input_from_measurement as door_window_input_from_measurement, parse_door_window_code,
+    parse_door_window_schedule,
 };
 pub use feedback::{
     CandidateFeedback, CandidateKind, DEFAULT_CHECK_THRESHOLD, FeedbackStats, FeedbackStore,
@@ -1046,6 +1047,22 @@ pub struct ProjectDoc {
     /// 旧文件无此字段时默认空表，见 diff 模块
     #[serde(default)]
     pub diff_records: Vec<DiffRecord>,
+    /// 图层/图块指认（评审步骤4：墙/柱/门窗/家具/忽略，用户一次确认后
+    /// 识别只在指认图层配对）；kind 为中文类别名，旧文件默认空
+    #[serde(default)]
+    pub layer_assignments: Vec<LayerAssignmentRecord>,
+}
+
+/// 一条图层/图块指认记录（随工程保存，跨图纸复用同名图层指认）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct LayerAssignmentRecord {
+    pub name: String,
+    #[serde(default)]
+    pub is_block: bool,
+    /// 墙/柱/门窗/梁/家具/忽略/其他
+    pub kind: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 impl ProjectDoc {
@@ -1162,6 +1179,7 @@ impl Default for ProjectDoc {
             custom_templates: Vec::new(),
             parameters: default_parameters(),
             diff_records: Vec::new(),
+            layer_assignments: Vec::new(),
             rows: vec![
                 CalcRow::group(0, Specialty::Civil, "土建工程"),
                 CalcRow::group(1, Specialty::Civil, "基础与砌体工程"),

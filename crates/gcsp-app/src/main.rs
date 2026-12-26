@@ -4,13 +4,14 @@ mod ocr;
 mod tray;
 
 use gcsp_cad::{
-    BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
-    ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerSemantic,
-    LayerStat, RebarAnnotation, RebarKind, UncertainItem, UnitSource, block_indices_near,
-    build_demo_drawing, category_summaries, classify_layer_category, closed_region_refs,
-    count_blocks, detect_geometry_candidates, layer_bounds, load_cad_file, load_cad_file_typed,
-    measure_closed_area_at, measure_distance, nearest_closed_region, pad_bounds,
-    parse_rebar_annotations, rebar_unit_weight_kg_per_m, region_global_number,
+    AssignKind, BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
+    ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerAssignment,
+    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, UncertainItem, UnitSource,
+    block_indices_near, build_demo_drawing, build_wall_network, category_summaries,
+    classify_layer_category, closed_region_refs, count_blocks, detect_geometry_candidates_assigned,
+    detect_room_faces, layer_bounds, load_cad_file, load_cad_file_typed, measure_closed_area_at,
+    measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
+    preselect_assignments, rebar_unit_weight_kg_per_m, region_global_number,
     render_cad_preview_png_with_blocks, scale_sanity_warnings, screen_to_world, snap_point,
     uncertain_items, view_transform,
 };
@@ -21,11 +22,11 @@ use gcsp_core::templates::{
 use gcsp_core::{
     AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput, AutoTakeoffInput,
     AutoTakeoffParams, AutoWallInput, CalcRow, CustomTemplate, DoorWindowKind, EvalRowOutput,
-    Issue, MappingRule, MeasureKind, MeasurementDiff, MeasurementRecord, ProjectDoc,
-    ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing, Specialty,
+    Issue, LayerAssignmentRecord, MappingRule, MeasureKind, MeasurementDiff, MeasurementRecord,
+    ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing, Specialty,
     SummaryDimension, SummaryEntry, WallDeductionOptions, apply_auto_takeoff,
     apply_measurement_diff, build_room_rows, build_wall_deduction_formula, builtin_constants,
-    check_project, evaluate_tree, summarize, validate_mapping,
+    check_project, evaluate_tree, parse_door_window_schedule, summarize, validate_mapping,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -385,6 +386,11 @@ enum AppMsg {
     SetAllGeoChecked(bool),
     ConfirmGenerateGeoRows,
     CloseGeoPanel,
+    /// beta.16 图层指认：打开预选清单 / 点类别按钮循环切换 / 一次确认存映射
+    OpenLayerAssign,
+    CycleAssignKind(usize),
+    ConfirmLayerAssign,
+    CloseLayerAssign,
     /// 几何列表点「定位」：画布缩放至候选 bounds 并红色高亮
     LocateGeoCandidate(usize),
     /// 计算书表格分页（窗口化构建）
@@ -1184,6 +1190,9 @@ struct GcspApp {
     geo_scanned_for: Option<String>,
     /// 几何列表定位选中的候选下标（画布红色标记，与平法互清）
     geo_selected: Option<usize>,
+    /// beta.16 图层/图块指认清单（预选+用户修正，确认后存 doc.layer_assignments）
+    layer_assignments: Vec<LayerAssignment>,
+    show_layer_assign: bool,
     /// beta.8 计算书表格当前页（窗口化，只构建本页行）
     table_page: usize,
     /// beta.9 拖拽预览线目标值 (分隔条模式, 左宽, 右宽, 目录占比, 详情高)：
@@ -1526,6 +1535,7 @@ impl GcspApp {
             custom_templates: Vec::new(),
             parameters: self.doc.parameters.clone(),
             diff_records: Vec::new(),
+            layer_assignments: Vec::new(),
         };
         let evals = evaluate_tree(&tmp_doc);
         let mut lines = Vec::new();
@@ -2627,13 +2637,33 @@ impl GcspApp {
     /// detect_geometry_candidates，凭形状识别墙/柱/门/窗，不依赖图层名），
     /// 结果存入状态供右侧列表勾选；默认勾选阈值基准 60%，按历史勾选
     /// 反馈（geo_feedback）逐类型微调（50%–75%），低置信需人工判断。
+    /// 当前有效图层指认：界面清单优先，其次工程已存指认（跨图纸复用）。
+    fn effective_assignments(&self) -> Vec<LayerAssignment> {
+        if self.layer_assignments.iter().any(|a| a.confirmed) {
+            return self.layer_assignments.clone();
+        }
+        self.doc
+            .layer_assignments
+            .iter()
+            .map(|r| LayerAssignment {
+                name: r.name.clone(),
+                is_block: r.is_block,
+                kind: AssignKind::from_label(&r.kind),
+                confirmed: r.confirmed,
+            })
+            .collect()
+    }
+
     fn scan_geometry(&mut self) {
         let d_id: String = self.active_drawing_id();
         let Some(cad) = &self.cad_doc else {
             self.status_text = "请先导入图纸，再进行几何识别".into();
             return;
         };
-        let mut cands: Vec<GeoCandidate> = detect_geometry_candidates(cad);
+        // beta.16 图层指认：已确认指认时只在指认图层/图块配对识别；
+        // 未指认时与普通几何识别一致（cad 层保证）
+        let assignments: Vec<LayerAssignment> = self.effective_assignments();
+        let mut cands: Vec<GeoCandidate> = detect_geometry_candidates_assigned(cad, &assignments);
         // beta.10 按置信度降序，列表按高/中/低分组展示，真实图先核对高置信
         cands.sort_by(|a: &GeoCandidate, b: &GeoCandidate| {
             b.confidence
@@ -2726,32 +2756,121 @@ impl GcspApp {
             },
             ..Default::default()
         };
-        for c in selected {
-            match c.kind {
-                GeoKind::Wall => {
-                    let mut w = AutoWallInput::new(c.length_m, c.width_m);
-                    w.layer = c.layer.clone();
-                    w.source_label = c.label.clone();
-                    input.walls.push(w);
-                }
-                GeoKind::Column => {
-                    let mut col = AutoColumnInput::new(c.area_m2, 1);
-                    col.layer = c.layer.clone();
-                    col.source_label = c.label.clone();
-                    input.columns.push(col);
-                }
-                GeoKind::Door | GeoKind::Window => {
-                    let (kind, hname, hdef) = if c.kind == GeoKind::Door {
-                        (DoorWindowKind::Door, "门高", 2.1)
+        // beta.16 墙中心线网络：交点延伸/跨洞连通/洞口挂墙段/墙柱重叠，
+        // 墙长只来自中心线（评审步骤4）；无端点墙段由网络 fallback 计入
+        let walls_sel: Vec<GeoCandidate> = selected
+            .iter()
+            .filter(|c| c.kind == GeoKind::Wall)
+            .cloned()
+            .collect();
+        let openings_sel: Vec<GeoCandidate> = selected
+            .iter()
+            .filter(|c| matches!(c.kind, GeoKind::Door | GeoKind::Window))
+            .cloned()
+            .collect();
+        let columns_sel: Vec<GeoCandidate> = selected
+            .iter()
+            .filter(|c| c.kind == GeoKind::Column)
+            .cloned()
+            .collect();
+        let storey_h: f64 = pv("层高", 3.0);
+        let network = build_wall_network(&cad, &walls_sel, &openings_sel, &columns_sel, storey_h);
+        if network.segments.is_empty() {
+            for c in &walls_sel {
+                let mut w = AutoWallInput::new(c.length_m, c.width_m);
+                w.layer = c.layer.clone();
+                w.source_label = c.label.clone();
+                input.walls.push(w);
+            }
+        } else {
+            let mut col_overlap_left: f64 = network.column_overlap_deduction_m3;
+            for seg in &network.segments {
+                let mut w = AutoWallInput::new(seg.length_m, seg.thickness_m);
+                w.layer = seg.layer.clone();
+                w.source_label = format!(
+                    "墙中心线段 长{:.2}m 厚{:.2}m{}",
+                    seg.length_m,
+                    seg.thickness_m,
+                    if seg.openings.is_empty() {
+                        String::new()
                     } else {
-                        (DoorWindowKind::Window, "窗高", 1.5)
-                    };
-                    let mut dw = AutoDoorWindowInput::new(kind, c.length_m, pv(hname, hdef), 1);
-                    dw.layer = c.layer.clone();
-                    dw.source_label = c.label.clone();
-                    input.door_windows.push(dw);
+                        format!(" 挂洞口{}个", seg.openings.len())
+                    }
+                );
+                // 洞口扣减体积=Σ洞宽×洞高×墙厚（跨洞连通后扣，不双扣）
+                w.opening_deduction_m3 = seg
+                    .openings
+                    .iter()
+                    .map(|o| o.width_m * o.height_m * seg.thickness_m)
+                    .sum();
+                if col_overlap_left > 0.0 {
+                    w.column_overlap_deduction_m3 = col_overlap_left;
+                    col_overlap_left = 0.0;
+                }
+                input.walls.push(w);
+            }
+            // 无端点 fallback 墙长（网络计入 by_thickness 但无 segment）
+            let seg_len: f64 = network.segments.iter().map(|x| x.length_m).sum();
+            let extra: f64 = network.total_centerline_m - seg_len;
+            if extra > 0.01 {
+                let mut w = AutoWallInput::new(extra, pv("墙厚", 0.24));
+                w.source_label = "无端点墙候选中心线长（fallback）".into();
+                input.walls.push(w);
+            }
+        }
+        for c in &columns_sel {
+            let mut col = AutoColumnInput::new(c.area_m2, 1);
+            col.layer = c.layer.clone();
+            col.source_label = c.label.clone();
+            input.columns.push(col);
+        }
+        // 门窗：编号规格优先，门窗表文字尺寸覆盖编号推算（评审步骤5）
+        let schedule = parse_door_window_schedule(
+            &cad.text_items
+                .iter()
+                .map(|t| t.text.clone())
+                .collect::<Vec<String>>(),
+        );
+        for c in &openings_sel {
+            let (kind, hname, hdef) = if c.kind == GeoKind::Door {
+                (DoorWindowKind::Door, "门高", 2.1)
+            } else {
+                (DoorWindowKind::Window, "窗高", 1.5)
+            };
+            let mut width_m: f64 = c
+                .spec_width_mm
+                .map(|v| v / 1000.0)
+                .filter(|v| *v > 0.0)
+                .unwrap_or(c.length_m);
+            let mut height_m: f64 = c
+                .spec_height_mm
+                .map(|v| v / 1000.0)
+                .filter(|v| *v > 0.0)
+                .unwrap_or_else(|| pv(hname, hdef));
+            if let Some(code) = &c.spec_code {
+                if let Some((_, sw, sh)) = schedule
+                    .iter()
+                    .find(|(cat, _, _)| {
+                        (kind == DoorWindowKind::Door && cat == "门")
+                            || (kind == DoorWindowKind::Window && cat == "窗")
+                    })
+                    .filter(|_| {
+                        cad.text_items
+                            .iter()
+                            .any(|t| t.text.to_uppercase().contains(&code.to_uppercase()))
+                    })
+                {
+                    width_m = sw / 1000.0;
+                    height_m = sh / 1000.0;
                 }
             }
+            let mut dw = AutoDoorWindowInput::new(kind, width_m, height_m, 1);
+            dw.layer = c.layer.clone();
+            dw.source_label = c.label.clone();
+            if let Some(code) = &c.spec_code {
+                dw = dw.with_spec_code(code.clone());
+            }
+            input.door_windows.push(dw);
         }
         // 梁：几何识别暂不判梁，取梁图层汇总长（梁线多为双线，
         // 总长/2 近似中心线，宽高参数占位请按实际改，状态栏明示）
@@ -2764,8 +2883,8 @@ impl GcspApp {
                 input.beams.push(b);
             }
         }
-        // 房间：只认房间类图层（ROOM/房间/地面）的闭合环，
-        // 家具/图例的「其他」闭合环不再凭空生成地面踢脚墙面行
+        // beta.16 房间：墙线围合求面（净面积/净周长/文字命名/踢脚扣实际
+        // 门宽，评审步骤6）；求面为空时回退房间类图层闭合环
         let door_w_total: f64 = input
             .door_windows
             .iter()
@@ -2777,23 +2896,34 @@ impl GcspApp {
             .iter()
             .map(|d: &AutoDoorWindowInput| d.width_m * d.height_m * d.count as f64)
             .sum();
-        let mut room_n = 0usize;
-        for (lname, stat) in &cad.layers {
-            let up = lname.to_uppercase();
-            if !(up.contains("ROOM") || lname.contains("房间") || lname.contains("地面")) {
-                continue;
-            }
-            for reg in &stat.closed_regions {
-                room_n += 1;
-                let mut r = AutoRoomInput::new(
-                    format!("房间{room_n}"),
-                    reg.area_raw * scale * scale,
-                    reg.perimeter_raw * scale,
-                );
-                r.door_width_total_m = door_w_total;
+        let faces = detect_room_faces(&cad, &walls_sel, &openings_sel);
+        if !faces.is_empty() {
+            for f in &faces {
+                let mut r = AutoRoomInput::new(f.name.clone(), f.net_area_m2, f.net_perimeter_m);
+                r.door_width_total_m = f.door_width_total_m;
                 r.opening_area_m2 = opening_total;
-                r.layer = lname.clone();
+                r.layer = "墙线围合".into();
                 input.rooms.push(r);
+            }
+        } else {
+            let mut room_n = 0usize;
+            for (lname, stat) in &cad.layers {
+                let up = lname.to_uppercase();
+                if !(up.contains("ROOM") || lname.contains("房间") || lname.contains("地面")) {
+                    continue;
+                }
+                for reg in &stat.closed_regions {
+                    room_n += 1;
+                    let mut r = AutoRoomInput::new(
+                        format!("房间{room_n}"),
+                        reg.area_raw * scale * scale,
+                        reg.perimeter_raw * scale,
+                    );
+                    r.door_width_total_m = door_w_total;
+                    r.opening_area_m2 = opening_total;
+                    r.layer = lname.clone();
+                    input.rooms.push(r);
+                }
             }
         }
         if input.walls.is_empty()
@@ -3067,6 +3197,8 @@ impl Component for GcspApp {
             geo_feedback_marks: Vec::new(),
             geo_scanned_for: None,
             geo_selected: None,
+            layer_assignments: Vec::new(),
+            show_layer_assign: false,
             table_page: 0,
             drag_preview: None,
             client_size_dip: (0.0, 0.0),
@@ -4643,6 +4775,61 @@ impl Component for GcspApp {
                 self.geo_scanned_for = None;
                 self.geo_selected = None;
                 self.rerender_cad_preview();
+            }
+            AppMsg::OpenLayerAssign => {
+                if let Some(cad) = &self.cad_doc {
+                    let mut list = preselect_assignments(cad);
+                    // 已存指认覆盖预选（同名同类以用户确认过的为准）
+                    for rec in &self.doc.layer_assignments {
+                        if let Some(a) = list
+                            .iter_mut()
+                            .find(|a| a.name == rec.name && a.is_block == rec.is_block)
+                        {
+                            a.kind = AssignKind::from_label(&rec.kind);
+                            a.confirmed = rec.confirmed;
+                        }
+                    }
+                    self.layer_assignments = list;
+                    self.show_layer_assign = true;
+                    self.status_text =
+                        "图层指认：按名称预选墙/柱/门窗/梁/家具/忽略，点类别按钮修正，确认后识别只在指认图层配对".into();
+                } else {
+                    self.status_text = "请先导入图纸，再进行图层指认".into();
+                }
+            }
+            AppMsg::CycleAssignKind(i) => {
+                if let Some(a) = self.layer_assignments.get_mut(i) {
+                    let all = AssignKind::all();
+                    let pos = all.iter().position(|k| *k == a.kind).unwrap_or(0);
+                    a.kind = all[(pos + 1) % all.len()];
+                    a.confirmed = false;
+                }
+            }
+            AppMsg::ConfirmLayerAssign => {
+                for a in &mut self.layer_assignments {
+                    a.confirmed = true;
+                }
+                self.doc.layer_assignments = self
+                    .layer_assignments
+                    .iter()
+                    .map(|a| LayerAssignmentRecord {
+                        name: a.name.clone(),
+                        is_block: a.is_block,
+                        kind: a.kind.label().to_string(),
+                        confirmed: true,
+                    })
+                    .collect();
+                self.is_dirty = true;
+                self.show_layer_assign = false;
+                self.status_text = format!(
+                    "图层指认已确认并存入工程（{} 条）；重新几何识别将只在指认图层配对，家具/忽略层排除",
+                    self.doc.layer_assignments.len()
+                );
+                self.scan_geometry();
+                self.rerender_cad_preview();
+            }
+            AppMsg::CloseLayerAssign => {
+                self.show_layer_assign = false;
             }
             AppMsg::ImportCadLayerLength(lname) => {
                 let scale = self.cad_scale_len();
@@ -7295,6 +7482,9 @@ impl Component for GcspApp {
                                 let mut btns: Vec<View> = vec![
                                     TextBlock::new().text("工具:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
                                 ];
+                                btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg))
+                                    .content(btn_txt("图层指认", pal.text_acc))
+                                    .on_click(context.message(AppMsg::OpenLayerAssign)).into());
                                 for tool in [CadTool::Pick, CadTool::MeasureLength, CadTool::MeasureArea, CadTool::MeasurePolygon, CadTool::BlockExclude] {
                                     let active = self.cad_tool == tool;
                                     btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
@@ -7468,6 +7658,41 @@ impl Component for GcspApp {
                     let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((canvas_click,))).grid_column(0);
 
                     let mut extract_items: Vec<View> = Vec::new();
+                    // ---- beta.16 图层指认（预选清单，点类别修正，一次确认存映射） ----
+                    if self.show_layer_assign {
+                        let mut items: Vec<View> = vec![
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                TextBlock::new().text(format!("图层指认（{} 条，点类别按钮循环修正）", self.layer_assignments.len()))
+                                    .foreground(fg_acc.clone()).font_size(12.5).vertical_alignment(VerticalAlignment::Center),
+                                Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("确认指认", pal.text_acc))
+                                    .on_click(context.message(AppMsg::ConfirmLayerAssign)),
+                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("关闭", pal.text_pri))
+                                    .on_click(context.message(AppMsg::CloseLayerAssign)),
+                            )).into(),
+                            TextBlock::new()
+                                .text("确认后识别只在指认图层/图块配对：墙只来自墙体层、柱只来自柱子层、门窗只来自门窗层，家具/忽略层排除；指认存入工程随 .gcsp 保存")
+                                .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into(),
+                        ];
+                        for (ai, a) in self.layer_assignments.iter().take(120).enumerate() {
+                            items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                Button::new().background(Brush::Solid(pal.btn_active_bg))
+                                    .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                    .content(btn_txt_small(a.kind.label(), pal.text_acc))
+                                    .on_click(context.message(AppMsg::CycleAssignKind(ai))),
+                                TextBlock::new()
+                                    .text(format!("{}[{}]{}", if a.is_block { "图块 " } else { "图层 " }, a.name, if a.confirmed { "（已确认）" } else { "" }))
+                                    .foreground(fg_pri.clone()).font_size(11.5)
+                                    .text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
+                            )).into());
+                        }
+                        if self.layer_assignments.len() > 120 {
+                            items.push(TextBlock::new()
+                                .text(format!("（共 {} 条，只显示前 120 条；其余按预选确认）", self.layer_assignments.len()))
+                                .foreground(fg_mut.clone()).font_size(11.0).into());
+                        }
+                        extract_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                            StackPanel::new().spacing(4.0).children(items)).into());
+                    }
                     // ---- beta.9 几何识别结果（扫描后置顶展示，勾选后确认生成） ----
                     if self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
                         let n_checked = self.geo_checked.iter().filter(|&&c| c).count();
