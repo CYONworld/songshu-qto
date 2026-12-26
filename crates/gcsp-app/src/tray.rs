@@ -473,6 +473,8 @@ pub struct DragTickResult {
     /// 不可见）。app 据此派生窄屏布局（1366x768@125% 约 1093x614 DIP）。
     pub client_w_dip: f64,
     pub client_h_dip: f64,
+    /// beta.21 滚轮停稳到期唤醒（app 全量渲染）
+    pub settle_due: bool,
 }
 
 pub fn sample_edge_drag() -> DragTickResult {
@@ -486,6 +488,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             middle_pan: None,
             client_w_dip: 0.0,
             client_h_dip: 0.0,
+            settle_due: false,
         };
     }
     unsafe {
@@ -500,6 +503,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 middle_pan: None,
                 client_w_dip: 0.0,
                 client_h_dip: 0.0,
+                settle_due: false,
             };
         }
         let mut pt = POINT { x: 0, y: 0 };
@@ -632,6 +636,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                     middle_pan,
                     client_w_dip: cw,
                     client_h_dip: ch,
+                    settle_due: false,
                 };
             }
             return DragTickResult {
@@ -642,6 +647,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 middle_pan,
                 client_w_dip: cw,
                 client_h_dip: ch,
+                settle_due: false,
             };
         }
         if hit != 0 {
@@ -660,6 +666,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             middle_pan,
             client_w_dip: cw,
             client_h_dip: ch,
+            settle_due: false,
         }
     }
 }
