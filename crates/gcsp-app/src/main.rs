@@ -2397,7 +2397,11 @@ impl GcspApp {
             pan_x_frac: self.cad_pan_x,
             pan_y_frac: self.cad_pan_y,
             highlight_layer: self.cad_highlight_layer.clone(),
-            focus_bounds: self.cad_focus_bounds,
+            focus_bounds: self.cad_focus_bounds.or_else(|| {
+                self.active_scope
+                    .and_then(|i| self.sheet_scopes.get(i))
+                    .map(|sc| sc.bounds)
+            }),
             selected_region: self.cad_selected_region.clone(),
             // 悬停环（cad 层 hover_region）：app 指针移动节流拾取后传入，
             // 徽章类别色+琥珀框；与 selected 独立，不覆盖用户选中。
@@ -4717,6 +4721,9 @@ impl Component for GcspApp {
                             self.update(AppMsg::AddItemRow, context);
                         }
                     }
+                    // beta.24 框架无编程聚焦 API：合成 Tab 让系统把焦点
+                    // 移到下一可聚焦格，尽量自动落格连续录入
+                    crate::tray::send_tab_key();
                 } else {
                     // Tab 下一格：字段序循环，状态栏提示当前格
                     const FIELDS: [&str; 7] = [
@@ -5077,6 +5084,8 @@ impl Component for GcspApp {
                 self.diag_expanded = false;
                 self.settings.show_wizard = false;
                 self.refresh_cad_caches();
+                // beta.24 导入即自动分幅选平面图幅并定位放大填满画布
+                self.auto_select_plan_scope();
                 self.rerender_cad_preview();
             }
             AppMsg::CadLoaded(Err(e)) => {

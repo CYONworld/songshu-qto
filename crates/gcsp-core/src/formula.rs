@@ -982,9 +982,18 @@ pub fn apply_completion(input: &str, cursor: usize, chosen: &str) -> (String, us
     let start = fragment_start(input, cursor);
     let mut out = String::with_capacity(input.len() - (cursor - start) + chosen.len());
     out.push_str(&input[..start]);
+    // beta.24 内置函数补全带左括号，避免只剩函数名被公式检查报
+    // 未知变量/参数缺少（如 PRISMOID）
+    let is_fn = BUILTIN_FUNCTIONS
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(chosen));
     out.push_str(chosen);
+    let added_paren = is_fn && !input[cursor..].starts_with('(');
+    if added_paren {
+        out.push('(');
+    }
     out.push_str(&input[cursor..]);
-    (out, start + chosen.len())
+    (out, start + chosen.len() + usize::from(added_paren))
 }
 
 #[cfg(test)]
@@ -1088,8 +1097,8 @@ mod completion_tests {
     #[test]
     fn apply_replaces_fragment_and_moves_cursor() {
         let (out, cur) = apply_completion("2*pri+1", 5, "PRISMOID");
-        assert_eq!(out, "2*PRISMOID+1");
-        assert_eq!(cur, "2*PRISMOID".len());
+        assert_eq!(out, "2*PRISMOID(+1");
+        assert_eq!(cur, "2*PRISMOID(".len());
 
         // 中文片段。
         let input = "墙*2";
@@ -1101,12 +1110,12 @@ mod completion_tests {
     #[test]
     fn apply_without_fragment_inserts_at_cursor() {
         let (out, cur) = apply_completion("2*", 2, "MAX");
-        assert_eq!(out, "2*MAX");
-        assert_eq!(cur, 5);
+        assert_eq!(out, "2*MAX(");
+        assert_eq!(cur, 6);
         // 越界光标钳制到末尾。
         let (out, cur) = apply_completion("2*", 999, "MAX");
-        assert_eq!(out, "2*MAX");
-        assert_eq!(cur, 5);
+        assert_eq!(out, "2*MAX(");
+        assert_eq!(cur, 6);
     }
 
     #[test]

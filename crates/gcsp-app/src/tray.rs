@@ -12,7 +12,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VK_LBUTTON, VK_MBUTTON, VK_TAB,
+};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     SetWindowSubclass, Shell_NotifyIconW,
@@ -823,5 +826,35 @@ pub fn install_tray_hook_on_ui() {
                 TRAY_INSTALLED.store(true, Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// beta.24 合成 Tab 按键：计算书回车下一行后让系统自然移焦到下一格
+/// （windows-reactor 0.101 无编程聚焦 API）。仅本进程前台时发送。
+pub fn send_tab_key() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let main = MAIN_HWND_RAW.load(Ordering::Relaxed);
+        if main != 0 && fg as isize != main {
+            return;
+        }
+        let mk = |flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_TAB,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [mk(0), mk(KEYEVENTF_KEYUP)];
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
     }
 }
