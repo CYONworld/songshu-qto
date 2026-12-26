@@ -18,7 +18,12 @@
 //!   门窗编号、标高等不作房名），无则「房间N」；
 //! - `door_width_total_m` 为落在该面边界附近（≤0.45m）的门宽
 //!   合计（规格宽优先），踢脚线按净周长扣实际门宽用；内墙门
-//!   同时计入两侧房间（两侧踢脚都扣）。
+//!   同时计入两侧房间（两侧踢脚都扣）；
+//! - `opening_area_m2` 为落在该面边界附近（≤0.45m）的门窗洞口
+//!   面积合计（宽取规格宽优先、否则几何长；高取规格高优先、
+//!   否则门 2.1m/窗 1.5m 默认），墙面抹灰/涂料按间扣洞口用；
+//!   只计与该间相邻的门窗（不扣全图洞口），内墙门窗同时计入
+//!   两侧房间（两侧墙面都扣）。
 //!
 //! 已知局限：面内有独立柱/墙岛（洞）时净面积未扣岛面积；
 //! 墙线不闭合（缺墙/开口过大）的空间求不出面。
@@ -45,6 +50,9 @@ pub struct RoomFace {
     pub net_perimeter_m: f64,
     /// 该面边界上门宽合计（m，踢脚扣减用）
     pub door_width_total_m: f64,
+    /// 该面边界上门窗洞口面积合计（m²，墙面扣洞口用；口径见模块文档）
+    #[serde(default)]
+    pub opening_area_m2: f64,
     /// 面形心（图纸原始坐标）
     pub center: (f64, f64),
     /// 面范围 (min_x, min_y, max_x, max_y)（图纸原始坐标）
@@ -55,16 +63,19 @@ pub struct RoomFace {
 const BRIDGE_MAX_GAP_M: f64 = 3.0;
 /// 过小面剔除阈值（净面积 m²）：柱井/管道井碎面不作房间。
 const MIN_ROOM_NET_AREA_M2: f64 = 1.0;
-/// 门落在面边界上的判定距离（米，门铰/插入点到中心线边）。
-const DOOR_ON_BOUNDARY_TOL_M: f64 = 0.45;
+/// 门窗落在面边界上的判定距离（米，门铰/插入点到中心线边）。
+const OPENING_ON_BOUNDARY_TOL_M: f64 = 0.45;
 
 /// 房间围合求面。`walls` 为墙候选（无 endpoints 者按 bounds
-/// 长轴推导中心线，斜墙推导不出则跳过），`doors` 为门候选
-/// （只用于门宽合计；围合桥接不依赖门候选，窗洞同样桥接）。
+/// 长轴推导中心线，斜墙推导不出则跳过），`openings` 为门窗候选
+/// （门用于门宽合计，门窗都用于洞口面积合计；围合桥接不依赖
+/// 门窗候选，窗洞同样桥接）。签名类型与旧版 `doors` 相同，
+/// 仅语义扩为门窗：调用方应传门+窗候选（只传门则洞口面积
+/// 只含门）。
 pub fn detect_room_faces(
     doc: &CadDocument,
     walls: &[GeoCandidate],
-    doors: &[GeoCandidate],
+    openings: &[GeoCandidate],
 ) -> Vec<RoomFace> {
     let scale = doc_scale(doc);
     let (segs, _fallback) = wall_center_segments(walls, scale, true);
@@ -89,7 +100,10 @@ pub fn detect_room_faces(
     // ---- 半边遍历求面（面在左手侧，逆时针为正面积内面）----
     let faces = traverse_faces(&edges);
 
-    let door_cands: Vec<&GeoCandidate> = doors.iter().filter(|c| c.kind == GeoKind::Door).collect();
+    let opening_cands: Vec<&GeoCandidate> = openings
+        .iter()
+        .filter(|c| matches!(c.kind, GeoKind::Door | GeoKind::Window))
+        .collect();
 
     let mut rooms: Vec<RoomFace> = Vec::new();
     for face in faces {
@@ -119,9 +133,12 @@ pub fn detect_room_faces(
         let center_m = polygon_centroid(poly);
         let bounds_m = bounds_of(poly);
 
-        // 门宽合计：门参考点（center/端点中点）距面边界 ≤0.45m
+        // 门宽/洞口面积合计：门窗参考点（center/端点中点）距面
+        // 边界 ≤0.45m 才计入该间；内墙门窗距两侧面边界都近，
+        // 故同时计入两侧房间，外墙门窗只计相邻一间
         let mut door_width_total_m = 0.0;
-        for d in &door_cands {
+        let mut opening_area_m2 = 0.0;
+        for d in &opening_cands {
             let width = match d.spec_width_mm {
                 Some(w) if w.is_finite() && w > 0.0 => w / 1000.0,
                 _ => d.length_m,
@@ -129,6 +146,11 @@ pub fn detect_room_faces(
             if !width.is_finite() || width <= 0.0 {
                 continue;
             }
+            let height = match d.spec_height_mm {
+                Some(h) if h.is_finite() && h > 0.0 => h / 1000.0,
+                _ if d.kind == GeoKind::Door => 2.1,
+                _ => 1.5,
+            };
             let mut refs = vec![(d.center.0 * scale, d.center.1 * scale)];
             if let Some((a, b)) = d.endpoints {
                 refs.push(((a.0 + b.0) / 2.0 * scale, (a.1 + b.1) / 2.0 * scale));
@@ -136,11 +158,14 @@ pub fn detect_room_faces(
             let near = refs.iter().any(|&p| {
                 (0..poly.len()).any(|i| {
                     point_segment_closest(p, poly[i], poly[(i + 1) % poly.len()]).0
-                        <= DOOR_ON_BOUNDARY_TOL_M
+                        <= OPENING_ON_BOUNDARY_TOL_M
                 })
             });
             if near {
-                door_width_total_m += width;
+                if d.kind == GeoKind::Door {
+                    door_width_total_m += width;
+                }
+                opening_area_m2 += width * height;
             }
         }
 
@@ -150,6 +175,7 @@ pub fn detect_room_faces(
             net_area_m2: net_area,
             net_perimeter_m: net_perimeter,
             door_width_total_m,
+            opening_area_m2,
             center: (center_m.0 / scale, center_m.1 / scale),
             bounds: (
                 bounds_m.0 / scale,
@@ -741,7 +767,7 @@ mod tests {
             net.opening_deduction_m3
         );
 
-        let rooms = detect_room_faces(&doc, &walls, &doors);
+        let rooms = detect_room_faces(&doc, &walls, &openings);
         assert_eq!(rooms.len(), 2, "{rooms:?}");
         let total_net: f64 = rooms.iter().map(|r| r.net_area_m2).sum();
         let expect_area = (8.0 - 0.24) * (6.0 - 0.24) - 0.24 * (6.0 - 0.24);
@@ -769,6 +795,20 @@ mod tests {
                 r.door_width_total_m
             );
         }
+        // 洞口面积按间：客厅 = 南窗 1.5×1.5 + 内墙门 0.9×2.1 = 4.14，
+        // 卧室只有内墙门 1.89（窗不扣到卧室，内墙门两侧都扣）
+        let living = rooms.iter().find(|r| r.name == "客厅").unwrap();
+        let bedroom = rooms.iter().find(|r| r.name == "卧室").unwrap();
+        assert!(
+            (living.opening_area_m2 - 4.14).abs() < 1e-6,
+            "客厅洞口 {}",
+            living.opening_area_m2
+        );
+        assert!(
+            (bedroom.opening_area_m2 - 1.89).abs() < 1e-6,
+            "卧室洞口 {}",
+            bedroom.opening_area_m2
+        );
     }
 
     #[test]
@@ -812,5 +852,89 @@ mod tests {
             rooms[0].net_area_m2
         );
         assert_eq!(rooms[0].door_width_total_m, 0.0);
+        assert_eq!(rooms[0].opening_area_m2, 0.0);
+    }
+
+    #[test]
+    fn opening_area_per_room_not_whole_drawing() {
+        // 两间房各有自己的门窗 + 一道内墙门：洞口面积只计与该间
+        // 相邻者，不得把全图洞口扣到每一间；内墙门两侧都计。
+        // 左间：南门 0.9（无规格，高默认 2.1）=1.89
+        //       南窗规格 1.2×1.2（几何长 1.5，规格优先）=1.44
+        //       内墙门 0.9×2.1=1.89，合计 5.22
+        // 右间：南门规格 1.0×2.1（几何长 0.9，规格优先）=2.10
+        //       北窗 1.8（无规格，高默认 1.5）=2.70
+        //       内墙门 1.89，合计 6.69
+        // 全图洞口（内墙门只计一次）=10.02，两间都不得等于它。
+        let doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        let wall = |a: Pt, b: Pt| GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: 0.9,
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            bounds: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+            length_m: dist(a, b) / 1000.0,
+            width_m: 0.24,
+            label: "墙".into(),
+            layer: "墙体".into(),
+            endpoints: Some((a, b)),
+            ..Default::default()
+        };
+        let walls = vec![
+            wall((0.0, 0.0), (8000.0, 0.0)),
+            wall((8000.0, 0.0), (8000.0, 6000.0)),
+            wall((8000.0, 6000.0), (0.0, 6000.0)),
+            wall((0.0, 6000.0), (0.0, 0.0)),
+            wall((4000.0, 0.0), (4000.0, 6000.0)),
+        ];
+        let opening =
+            |kind: GeoKind, center: Pt, length_m: f64, spec: Option<(f64, f64)>| -> GeoCandidate {
+                GeoCandidate {
+                    kind,
+                    confidence: 0.9,
+                    center,
+                    bounds: (center.0, center.1, center.0, center.1),
+                    length_m,
+                    label: "门窗".into(),
+                    layer: "门窗".into(),
+                    spec_width_mm: spec.map(|(w, _)| w),
+                    spec_height_mm: spec.map(|(_, h)| h),
+                    ..Default::default()
+                }
+            };
+        let openings = vec![
+            opening(GeoKind::Door, (1000.0, 0.0), 0.9, None),
+            opening(GeoKind::Window, (2500.0, 0.0), 1.5, Some((1200.0, 1200.0))),
+            opening(GeoKind::Door, (5500.0, 0.0), 0.9, Some((1000.0, 2100.0))),
+            opening(GeoKind::Window, (6500.0, 6000.0), 1.8, None),
+            opening(GeoKind::Door, (4000.0, 3000.0), 0.9, None),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &openings);
+        assert_eq!(rooms.len(), 2, "{rooms:?}");
+        let left = rooms.iter().find(|r| r.center.0 < 4000.0).unwrap();
+        let right = rooms.iter().find(|r| r.center.0 > 4000.0).unwrap();
+        assert!(
+            (left.opening_area_m2 - 5.22).abs() < 1e-6,
+            "左间洞口 {} != 5.22",
+            left.opening_area_m2
+        );
+        assert!(
+            (right.opening_area_m2 - 6.69).abs() < 1e-6,
+            "右间洞口 {} != 6.69",
+            right.opening_area_m2
+        );
+        // 门宽只计门（窗不进踢脚扣减）：左 0.9+0.9，右规格 1.0+0.9
+        assert!(
+            (left.door_width_total_m - 1.8).abs() < 1e-6,
+            "{}",
+            left.door_width_total_m
+        );
+        assert!(
+            (right.door_width_total_m - 1.9).abs() < 1e-6,
+            "{}",
+            right.door_width_total_m
+        );
     }
 }

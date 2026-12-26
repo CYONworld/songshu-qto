@@ -254,6 +254,8 @@ enum CadKeyAction {
     PanRight,
     PanUp,
     PanDown,
+    /// Esc：取消当前工具/清除选中（评审 beta.17）
+    Cancel,
 }
 
 #[derive(Clone)]
@@ -357,10 +359,11 @@ enum AppMsg {
     FocusCadLayer(String),
     FocusCadRegion(String, usize),
     CadCanvasClicked(f64, f64),
-    CadPointerPressed(f64, f64),
-    CadPointerMoved(f64, f64, bool),
+    /// (x, y, 中键按下, 画布左上角客户区DIP x, y)
+    CadPointerPressed(f64, f64, bool, f64, f64),
+    /// (x, y, 左键按下, 中键按下, 画布左上角 x, y)
+    CadPointerMoved(f64, f64, bool, bool, f64, f64),
     CadPointerReleased(f64, f64),
-    CadDoubleTapped,
     CadKey(CadKeyAction),
     SetCadCategoryFilter(Option<ComponentCategory>),
     CadShowFullBounds,
@@ -493,14 +496,43 @@ fn msg_wiz3(s: Rc<str>) -> AppMsg {
 fn msg_wiz4(s: Rc<str>) -> AppMsg {
     AppMsg::EditWizardField(4, s.to_string())
 }
+
+/// 虚拟键码 -> 画布快捷键（WH_GETMESSAGE 钩子路径与画布焦点路径共用）
+fn cad_key_action_from_vk(vk: i32) -> Option<CadKeyAction> {
+    match vk {
+        0x46 => Some(CadKeyAction::FitBody),       // F
+        0x25 => Some(CadKeyAction::PanLeft),       // ←
+        0x27 => Some(CadKeyAction::PanRight),      // →
+        0x26 => Some(CadKeyAction::PanUp),         // ↑
+        0x28 => Some(CadKeyAction::PanDown),       // ↓
+        0xBB | 0x6B => Some(CadKeyAction::ZoomIn), // =/+ 与小键盘+
+        0xBD | 0x6D => Some(CadKeyAction::ZoomOut),
+        0x30 | 0x60 => Some(CadKeyAction::Reset), // 0
+        0x1B => Some(CadKeyAction::Cancel),       // Esc
+        _ => None,
+    }
+}
 fn msg_canvas_click(info: PointerEventInfo) -> AppMsg {
     AppMsg::CadCanvasClicked(info.x, info.y)
 }
 fn msg_canvas_pressed(info: PointerEventInfo) -> AppMsg {
-    AppMsg::CadPointerPressed(info.x, info.y)
+    AppMsg::CadPointerPressed(
+        info.x,
+        info.y,
+        info.is_middle_button_pressed,
+        info.window_x - info.x,
+        info.window_y - info.y,
+    )
 }
 fn msg_canvas_moved(info: PointerEventInfo) -> AppMsg {
-    AppMsg::CadPointerMoved(info.x, info.y, info.is_left_button_pressed)
+    AppMsg::CadPointerMoved(
+        info.x,
+        info.y,
+        info.is_left_button_pressed,
+        info.is_middle_button_pressed,
+        info.window_x - info.x,
+        info.window_y - info.y,
+    )
 }
 fn msg_canvas_released(info: PointerEventInfo) -> AppMsg {
     AppMsg::CadPointerReleased(info.x, info.y)
@@ -1171,6 +1203,12 @@ struct GcspApp {
     cad_render_pending: bool,
     /// 画布内最近指针位置 (DIP, 时刻)：滚轮以光标为中心缩放用
     cad_hover: Option<(f64, f64, Instant)>,
+    /// 中键拖拽平移状态 (上次x, 上次y)；左键留给拾取（评审 beta.17）
+    cad_middle_drag: Option<(f64, f64)>,
+    /// 画布左上角客户区 DIP（指针事件动态记录，滚轮光标换算用）
+    cad_canvas_origin: Option<(f64, f64)>,
+    /// 上次中键按下时刻：中键双击适应窗口判定
+    cad_last_middle_press: Option<Instant>,
     // beta.3 测量工具状态
     cad_tool: CadTool,
     cad_measure_first: Option<(f64, f64)>,
@@ -1360,7 +1398,13 @@ impl GcspApp {
                 if tick.client_w_dip > 0.0 {
                     prev_client = Some((tick.client_w_dip, tick.client_h_dip));
                 }
-                if finished || layout_due || tick.wheel.is_some() || hover_changed || size_changed {
+                if finished
+                    || layout_due
+                    || tick.wheel.is_some()
+                    || tick.key.is_some()
+                    || hover_changed
+                    || size_changed
+                {
                     return AppMsg::DragPollTick(tick);
                 }
                 if dragging && last_sent.is_none() {
@@ -1743,6 +1787,45 @@ impl GcspApp {
             Some(v) if v.is_finite() => name.to_string(),
             _ => default_literal.to_string(),
         }
+    }
+
+    /// beta.19 评审：墙/柱闭合环是平面截面，手动拾取入表生成
+    /// 截面×层高 m³（不再是 m² 闭合面积）。墙备注写明窗下墙/过梁
+    /// 以上部分不在截面内。非墙/柱返回 None 走原路径。
+    fn section_volume_row(
+        &self,
+        lvl: u8,
+        spec: Specialty,
+        layer: &str,
+        meas: &MeasurementRecord,
+        name_hint: &str,
+    ) -> Option<CalcRow> {
+        if meas.kind != MeasureKind::Area {
+            return None;
+        }
+        let (item, note) = match classify_layer_category(layer) {
+            ComponentCategory::Wall => (
+                format!("砌体墙体积({name_hint})"),
+                "墙闭合环为平面截面，体积=截面×层高；注意：墙线在门窗处断开时，窗下墙与过梁以上部分不在此截面面积内，须另行补算；抹灰为 m² 另建行",
+            ),
+            ComponentCategory::Column => (
+                format!("柱混凝土体积({name_hint})"),
+                "柱闭合环为平面截面，体积=截面×层高（柱高按层高，请按实际改）；柱模板为 m² 另建行",
+            ),
+            _ => return None,
+        };
+        let h = self.param_ref("层高", "3.0[层高,请按实际改]");
+        let mut row = CalcRow::item_from_measurement(
+            lvl,
+            spec,
+            item,
+            format!("{}[截面]*{h}[层高]", meas.id),
+            "m³",
+            note,
+            meas,
+        );
+        row.review_status = ReviewStatus::Pending;
+        Some(row)
     }
 
     /// 生成不与现有行 var_name 冲突的变量名（房间地面联动行用）
@@ -2359,7 +2442,7 @@ impl GcspApp {
                 }
                 None => {
                     self.status_text = format!(
-                        "未点中闭合环：点击编号徽章附近选中；{}。按住拖拽平移，双击或 +/- 缩放，0 复位",
+                        "未点中闭合环：点击编号徽章附近选中；{}。中键拖拽平移，滚轮缩放，中键双击适应",
                         self.cad_snap_text
                     );
                 }
@@ -2456,15 +2539,23 @@ impl GcspApp {
 
     /// 滚轮缩放：以光标（画布内最近指针位置，过期则画布中心）为中心，
     /// 缩放前后光标下世界点不变（精准定位）。
-    fn cad_wheel_zoom(&mut self, delta: i32) {
+    /// delta + 光标客户区 DIP 坐标（钩子带来）；换算为画布内坐标后
+    /// 以光标为中心缩放（评审 beta.17：不再丢弃 _cx/_cy）
+    fn cad_wheel_zoom(&mut self, delta: i32, cx: f64, cy: f64) {
         if delta == 0 {
             return;
         }
         let factor = 1.0015f64.powi(delta); // 每格120 -> 约1.20倍
         let cv_w = self.eff_canvas_w();
-        let (sx, sy) = match self.cad_hover {
-            Some((x, y, t)) if t.elapsed() < Duration::from_secs(3) => (x, y),
-            _ => (cv_w * 0.5, cv_w * 0.625 * 0.5),
+        let (sx, sy) = match self.cad_canvas_origin {
+            Some((ox, oy)) => (
+                (cx - ox).clamp(0.0, cv_w),
+                (cy - oy).clamp(0.0, cv_w * 0.625),
+            ),
+            None => match self.cad_hover {
+                Some((x, y, t)) if t.elapsed() < Duration::from_secs(3) => (x, y),
+                _ => (cv_w * 0.5, cv_w * 0.625 * 0.5),
+            },
         };
         let px = sx / cv_w * 960.0;
         let py = sy / (cv_w * 0.625) * 600.0;
@@ -2490,9 +2581,47 @@ impl GcspApp {
         }
         self.rerender_cad_preview();
         self.status_text = format!(
-            "滚轮缩放 {:.0}%（以光标为中心；拖拽平移，+/- 缩放，0 复位，F 主体）",
+            "滚轮缩放 {:.0}%（以光标为中心；中键拖拽平移，中键双击/F 适应，+/- 缩放，Esc 取消）",
             self.cad_zoom * 100.0
         );
+    }
+
+    /// 画布快捷键动作（钩子截获与画布焦点两路共用）
+    fn apply_cad_key(&mut self, action: CadKeyAction) {
+        match action {
+            CadKeyAction::ZoomIn => self.cad_zoom = (self.cad_zoom * 1.3).clamp(0.25, 20.0),
+            CadKeyAction::ZoomOut => self.cad_zoom = (self.cad_zoom / 1.3).clamp(0.25, 20.0),
+            CadKeyAction::Reset | CadKeyAction::FitBody => {
+                self.cad_zoom = 1.0;
+                self.cad_pan_x = 0.0;
+                self.cad_pan_y = 0.0;
+                self.cad_focus_bounds = None;
+            }
+            CadKeyAction::PanLeft => self.cad_pan_x -= 0.12 / self.cad_zoom,
+            CadKeyAction::PanRight => self.cad_pan_x += 0.12 / self.cad_zoom,
+            CadKeyAction::PanUp => self.cad_pan_y += 0.12 / self.cad_zoom,
+            CadKeyAction::PanDown => self.cad_pan_y -= 0.12 / self.cad_zoom,
+            CadKeyAction::Cancel => {
+                // Esc 取消当前工具：回拾取、清待确认/选中/测量中状态
+                self.cad_tool = CadTool::Pick;
+                self.cad_pending = None;
+                self.cad_measure_first = None;
+                self.cad_poly_pts.clear();
+                self.cad_selected_region = None;
+                self.cad_highlight_layer = None;
+                self.cad_drag = None;
+                self.cad_middle_drag = None;
+                self.scope_drag_start = None;
+                self.status_text = "已取消当前工具（Esc），回到拾取".into();
+            }
+        }
+        self.rerender_cad_preview();
+    }
+
+    /// 中键双击/F：适应窗口（主体范围）
+    fn cad_fit_body(&mut self) {
+        self.apply_cad_key(CadKeyAction::FitBody);
+        self.status_text = "已适应窗口（中键双击/F）".into();
     }
 
     /// 钢筋平法识别：扫描当前图纸文字标注（cad 层 parse_rebar_annotations），
@@ -3066,23 +3195,14 @@ impl GcspApp {
         }
         // beta.16 房间：墙线围合求面（净面积/净周长/文字命名/踢脚扣实际
         // 门宽，评审步骤6）；求面为空时回退房间类图层闭合环
-        let door_w_total: f64 = input
-            .door_windows
-            .iter()
-            .filter(|d: &&AutoDoorWindowInput| d.kind == DoorWindowKind::Door)
-            .map(|d: &AutoDoorWindowInput| d.width_m * d.count as f64)
-            .sum();
-        let opening_total: f64 = input
-            .door_windows
-            .iter()
-            .map(|d: &AutoDoorWindowInput| d.width_m * d.height_m * d.count as f64)
-            .sum();
+        // beta.19 评审：房间洞口面积按每间实际相邻门窗算，
+        // 不再每间扣全图门窗（旧 opening_total 扣每一间）
         let faces = detect_room_faces(&cad, &walls_sel, &openings_sel);
         if !faces.is_empty() {
             for f in &faces {
                 let mut r = AutoRoomInput::new(f.name.clone(), f.net_area_m2, f.net_perimeter_m);
                 r.door_width_total_m = f.door_width_total_m;
-                r.opening_area_m2 = opening_total;
+                r.opening_area_m2 = f.opening_area_m2;
                 r.layer = "墙线围合".into();
                 input.rooms.push(r);
             }
@@ -3100,8 +3220,45 @@ impl GcspApp {
                         reg.area_raw * scale * scale,
                         reg.perimeter_raw * scale,
                     );
-                    r.door_width_total_m = door_w_total;
-                    r.opening_area_m2 = opening_total;
+                    // 回退分支同样按间算：门窗参考点距本环 bounds
+                    // 边缘 ≤0.6m 才计入本间（内墙门窗可同时计两侧）
+                    let tol_raw = if scale > 0.0 { 0.6 / scale } else { 0.0 };
+                    let (mut dw, mut oa) = (0.0f64, 0.0f64);
+                    for o in &openings_sel {
+                        let (ox, oy) = o.center;
+                        let dx = (reg.bounds.0 - ox).max(ox - reg.bounds.2).max(0.0);
+                        let dy = (reg.bounds.1 - oy).max(oy - reg.bounds.3).max(0.0);
+                        let inside = ox >= reg.bounds.0
+                            && ox <= reg.bounds.2
+                            && oy >= reg.bounds.1
+                            && oy <= reg.bounds.3;
+                        let edge_dist = if inside {
+                            (ox - reg.bounds.0)
+                                .min(reg.bounds.2 - ox)
+                                .min(oy - reg.bounds.1)
+                                .min(reg.bounds.3 - oy)
+                        } else {
+                            (dx * dx + dy * dy).sqrt()
+                        };
+                        if edge_dist <= tol_raw {
+                            let w = o
+                                .spec_width_mm
+                                .map(|v| v / 1000.0)
+                                .filter(|v| *v > 0.0)
+                                .unwrap_or(o.length_m);
+                            let h = o
+                                .spec_height_mm
+                                .map(|v| v / 1000.0)
+                                .filter(|v| *v > 0.0)
+                                .unwrap_or(if o.kind == GeoKind::Door { 2.1 } else { 1.5 });
+                            if o.kind == GeoKind::Door {
+                                dw += w;
+                            }
+                            oa += w * h;
+                        }
+                    }
+                    r.door_width_total_m = dw;
+                    r.opening_area_m2 = oa;
                     r.layer = lname.clone();
                     input.rooms.push(r);
                 }
@@ -3363,6 +3520,9 @@ impl Component for GcspApp {
             cad_last_render: None,
             cad_render_pending: false,
             cad_hover: None,
+            cad_middle_drag: None,
+            cad_canvas_origin: None,
+            cad_last_middle_press: None,
             cad_tool: CadTool::Pick,
             cad_measure_first: None,
             cad_pending: None,
@@ -3471,9 +3631,17 @@ impl Component for GcspApp {
                 if tick.client_w_dip > 0.0 {
                     self.client_size_dip = (tick.client_w_dip, tick.client_h_dip);
                 }
-                if let Some((delta, _cx, _cy)) = tick.wheel {
+                if let Some((delta, cx, cy)) = tick.wheel {
                     if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
-                        self.cad_wheel_zoom(delta);
+                        self.cad_wheel_zoom(delta, cx, cy);
+                    }
+                }
+                // beta.19：光标在画布内时钩子截获的键盘快捷键（不用先点画布）
+                if let Some(vk) = tick.key {
+                    if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
+                        if let Some(action) = cad_key_action_from_vk(vk) {
+                            self.apply_cad_key(action);
+                        }
                     }
                 }
                 Self::schedule_drag_poll(
@@ -4714,8 +4882,26 @@ impl Component for GcspApp {
             AppMsg::CadCanvasClicked(sx, sy) => {
                 self.pick_cad_at(sx, sy);
             }
-            AppMsg::CadPointerPressed(sx, sy) => {
+            AppMsg::CadPointerPressed(sx, sy, middle, ox, oy) => {
                 self.cad_hover = Some((sx, sy, Instant::now()));
+                self.cad_canvas_origin = Some((ox, oy));
+                tray::note_canvas_origin(ox, oy);
+                if middle {
+                    // 中键：双击适应窗口，单按拖拽平移（左键留给拾取）
+                    let now = Instant::now();
+                    let double = self
+                        .cad_last_middle_press
+                        .map(|t| now.duration_since(t) < Duration::from_millis(400))
+                        .unwrap_or(false);
+                    self.cad_last_middle_press = Some(now);
+                    if double {
+                        self.cad_middle_drag = None;
+                        self.cad_fit_body();
+                    } else {
+                        self.cad_middle_drag = Some((sx, sy));
+                    }
+                    return;
+                }
                 self.cad_drag = Some((sx, sy, sx, sy, false));
                 if self.cad_tool == CadTool::ScopeSelect {
                     let cv_w = self.eff_canvas_w();
@@ -4732,8 +4918,21 @@ impl Component for GcspApp {
                     });
                 }
             }
-            AppMsg::CadPointerMoved(sx, sy, left_pressed) => {
+            AppMsg::CadPointerMoved(sx, sy, left_pressed, middle_pressed, ox, oy) => {
                 self.cad_hover = Some((sx, sy, Instant::now()));
+                self.cad_canvas_origin = Some((ox, oy));
+                tray::note_canvas_origin(ox, oy);
+                // 中键拖拽平移（评审 beta.17）
+                if middle_pressed {
+                    if let Some((lx, ly)) = self.cad_middle_drag {
+                        self.cad_drag_pan(sx - lx, sy - ly);
+                        self.rerender_cad_preview();
+                    }
+                    self.cad_middle_drag = Some((sx, sy));
+                    return;
+                } else if self.cad_middle_drag.take().is_some() {
+                    self.rerender_cad_preview(); // 中键松手补全量渲染
+                }
                 // 闭合环徽章悬停：拾取/点选面积工具下节流 80ms 计算悬停环，
                 // 仅悬停环变化时更新状态并重绘（工具栏同步显示环号）。
                 // 拖拽平移中不算悬停，避免与平移抢状态。
@@ -4825,6 +5024,10 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::CadPointerReleased(sx, sy) => {
+                if self.cad_middle_drag.take().is_some() {
+                    self.rerender_cad_preview();
+                    return;
+                }
                 let was_drag = self.cad_drag.take().map(|d| d.4).unwrap_or(false);
                 if self.cad_tool == CadTool::ScopeSelect {
                     if let (Some(a), Some(cad)) =
@@ -4872,38 +5075,8 @@ impl Component for GcspApp {
                     self.pick_cad_at(sx, sy);
                 }
             }
-            AppMsg::CadDoubleTapped => {
-                self.cad_zoom = (self.cad_zoom * 1.6).clamp(0.25, 20.0);
-                self.rerender_cad_preview();
-                self.status_text = format!(
-                    "已放大到 {:.0}%（双击继续放大，- 缩小，0 复位）",
-                    self.cad_zoom * 100.0
-                );
-            }
             AppMsg::CadKey(action) => {
-                match action {
-                    CadKeyAction::ZoomIn => self.cad_zoom = (self.cad_zoom * 1.3).clamp(0.25, 20.0),
-                    CadKeyAction::ZoomOut => {
-                        self.cad_zoom = (self.cad_zoom / 1.3).clamp(0.25, 20.0)
-                    }
-                    CadKeyAction::Reset => {
-                        self.cad_zoom = 1.0;
-                        self.cad_pan_x = 0.0;
-                        self.cad_pan_y = 0.0;
-                        self.cad_focus_bounds = None;
-                    }
-                    CadKeyAction::FitBody => {
-                        self.cad_zoom = 1.0;
-                        self.cad_pan_x = 0.0;
-                        self.cad_pan_y = 0.0;
-                        self.cad_focus_bounds = None;
-                    }
-                    CadKeyAction::PanLeft => self.cad_pan_x -= 0.12 / self.cad_zoom,
-                    CadKeyAction::PanRight => self.cad_pan_x += 0.12 / self.cad_zoom,
-                    CadKeyAction::PanUp => self.cad_pan_y += 0.12 / self.cad_zoom,
-                    CadKeyAction::PanDown => self.cad_pan_y -= 0.12 / self.cad_zoom,
-                }
-                self.rerender_cad_preview();
+                self.apply_cad_key(action);
             }
             AppMsg::SetCadCategoryFilter(cat) => {
                 self.cad_category_filter = cat;
@@ -5194,6 +5367,13 @@ impl Component for GcspApp {
                 self.show_layer_assign = false;
             }
             AppMsg::ImportCadLayerLength(lname) => {
+                // beta.19：墙层禁止图层总长入表（双线约两倍）
+                if classify_layer_category(&lname) == ComponentCategory::Wall {
+                    self.status_text =
+                        "墙层不提供「+长度」：双线墙图层总长约为中心线两倍，请用自动算量/映射墙规则（中心线网络）"
+                            .into();
+                    return;
+                }
                 let scale = self.cad_scale_len();
                 let d_id = self.active_drawing_id();
                 if let Some((len_m, cnt)) = self
@@ -5329,21 +5509,25 @@ impl Component for GcspApp {
                         );
                         pos = first_pos;
                     } else {
-                        self.doc.rows.insert(
-                            pos,
-                            CalcRow::item_from_measurement(
-                                lvl,
-                                spec,
-                                format!(
-                                    "{}闭合面积({lname}#{gno})",
-                                    classify_layer_category(&lname).label()
-                                ),
-                                format!("{m_area_id}[{}]", meas_area.label),
-                                "m²",
-                                "图纸关联-可定位",
-                                &meas_area,
-                            ),
-                        );
+                        // beta.19：墙/柱闭合环 +面积 入表为截面×层高 m³
+                        let hint = format!("{lname}#{gno}");
+                        let row = self
+                            .section_volume_row(lvl, spec, &lname, &meas_area, &hint)
+                            .unwrap_or_else(|| {
+                                CalcRow::item_from_measurement(
+                                    lvl,
+                                    spec,
+                                    format!(
+                                        "{}闭合面积({lname}#{gno})",
+                                        classify_layer_category(&lname).label()
+                                    ),
+                                    format!("{m_area_id}[{}]", meas_area.label),
+                                    "m²",
+                                    "图纸关联-可定位",
+                                    &meas_area,
+                                )
+                            });
+                        self.doc.rows.insert(pos, row);
                     }
                     self.selected_row_idx = Some(pos);
                     self.recalc_cache();
@@ -5585,46 +5769,76 @@ impl Component for GcspApp {
                         );
                     } else {
                         let (pos, lvl, spec) = self.target_insert_pos_and_level();
-                        // 有匹配映射模板时按映射生成行（构件/清单项/公式模板）
-                        let row = match self
-                            .doc
-                            .find_mapping(&p.layer, p.block_name.as_deref())
-                            .cloned()
+                        // beta.19：墙/柱闭合环截面×层高 m³ 优先（手动拾取
+                        // 不再出 m² 砌体）；其余有匹配映射时按映射生成
+                        let mut map_err: Option<String> = None;
+                        let row = match self.section_volume_row(lvl, spec, &p.layer, &meas, &p.name)
                         {
-                            Some(rule) => {
-                                let mut row = rule.build_row(lvl, &meas);
-                                // 门窗樘数映射套到面积/长度量测时 {COUNT} 会渲染为 0：
-                                // 改为 1 樘占位并注明规格请按实际改，不生成面积结算
-                                if rule.unit.trim() == "樘" && meas.kind != MeasureKind::Count {
-                                    row.formula = "1[樘,规格请按实际改]".into();
-                                    row.unit = "樘".into();
-                                    row.note = format!(
-                                        "{}；门窗按规格以樘计量（如 900×2100），量测面积仅供墙体扣减不作结算",
-                                        row.note
-                                    );
+                            Some(row) => row,
+                            None => match self
+                                .doc
+                                .find_mapping(&p.layer, p.block_name.as_deref())
+                                .cloned()
+                            {
+                                Some(rule) => {
+                                    let mut row = match rule.build_row(lvl, &meas) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            // 占位类型不匹配：报错并回退量测行，不生成 0 行
+                                            map_err = Some(e);
+                                            CalcRow::item_from_measurement(
+                                                lvl,
+                                                spec,
+                                                p.name.clone(),
+                                                format!("{}[{}]", meas.id, meas.label),
+                                                p.unit.clone(),
+                                                "图纸关联-可定位（映射未应用，见状态栏）",
+                                                &meas,
+                                            )
+                                        }
+                                    };
+                                    // 门窗樘数映射套到面积/长度量测时 {COUNT} 会渲染为 0：
+                                    // 改为 1 樘占位并注明规格请按实际改，不生成面积结算
+                                    if rule.unit.trim() == "樘" && meas.kind != MeasureKind::Count
+                                    {
+                                        row.formula = "1[樘,规格请按实际改]".into();
+                                        row.unit = "樘".into();
+                                        row.note = format!(
+                                            "{}；门窗按规格以樘计量（如 900×2100），量测面积仅供墙体扣减不作结算",
+                                            row.note
+                                        );
+                                    }
+                                    row
                                 }
-                                row
-                            }
-                            None => CalcRow::item_from_measurement(
-                                lvl,
-                                spec,
-                                p.name.clone(),
-                                format!("{}[{}]", meas.id, meas.label),
-                                p.unit.clone(),
-                                "图纸关联-可定位",
-                                &meas,
-                            ),
+                                None => CalcRow::item_from_measurement(
+                                    lvl,
+                                    spec,
+                                    p.name.clone(),
+                                    format!("{}[{}]", meas.id, meas.label),
+                                    p.unit.clone(),
+                                    "图纸关联-可定位",
+                                    &meas,
+                                ),
+                            },
                         };
                         self.doc.rows.insert(pos, row);
                         self.selected_row_idx = Some(pos);
                         self.recalc_cache();
                         self.load_row_into_draft(pos);
-                        self.status_text = format!(
-                            "已确认入表并建立来源追溯: {} = {} {}（状态：待核对）",
-                            meas.label,
-                            fmt_qty(meas.raw_value, self.doc.total_decimals),
-                            meas.unit
-                        );
+                        self.status_text = match &map_err {
+                            Some(e) => format!(
+                                "映射未应用：{e}；已按量测本身入表 {} = {} {}",
+                                meas.label,
+                                fmt_qty(meas.raw_value, self.doc.total_decimals),
+                                meas.unit
+                            ),
+                            None => format!(
+                                "已确认入表并建立来源追溯: {} = {} {}（状态：待核对）",
+                                meas.label,
+                                fmt_qty(meas.raw_value, self.doc.total_decimals),
+                                meas.unit
+                            ),
+                        };
                     }
                 } else {
                     self.status_text = "暂无待确认量测：先用拾取/测长/点选面积在图纸上取量".into();
@@ -5759,6 +5973,7 @@ impl Component for GcspApp {
                 self.push_undo();
                 let (mut pos, lvl, _) = self.target_insert_pos_and_level();
                 let (mut made, mut skipped) = (0usize, 0usize);
+                let mut map_errors: Vec<String> = Vec::new();
                 for rule in &mappings {
                     for (lname, stat) in &cad.layers {
                         if stat.semantic != LayerSemantic::Quantifiable {
@@ -5795,9 +6010,14 @@ impl Component for GcspApp {
                                 {
                                     skipped += 1;
                                 } else {
-                                    self.doc.rows.insert(pos, rule.build_row(lvl, &meas));
-                                    pos += 1;
-                                    made += 1;
+                                    match rule.build_row(lvl, &meas) {
+                                        Ok(row) => {
+                                            self.doc.rows.insert(pos, row);
+                                            pos += 1;
+                                            made += 1;
+                                        }
+                                        Err(e) => map_errors.push(e),
+                                    }
                                 }
                             }
                             continue;
@@ -5853,7 +6073,13 @@ impl Component for GcspApp {
                                 {
                                     skipped += 1;
                                 } else {
-                                    let mut row = rule.build_row(lvl, &meas);
+                                    let mut row = match rule.build_row(lvl, &meas) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            map_errors.push(e);
+                                            continue;
+                                        }
+                                    };
                                     row.name = format!("{kind} {spec_txt}");
                                     row.unit = "樘".into();
                                     row.note = format!(
@@ -5870,6 +6096,113 @@ impl Component for GcspApp {
                                     pos += 1;
                                     made += 1;
                                 }
+                            }
+                            continue;
+                        }
+                        // beta.19 评审：墙规则调墙中心线网络（不再把闭合环
+                        // 面积套进 {LEN} 生成 0，也不取图层双线总长）
+                        if classify_layer_category(lname) == ComponentCategory::Wall
+                            || rule.category.contains('墙')
+                        {
+                            let (scoped, _scope) =
+                                self.scoped_cad().unwrap_or_else(|| (cad.clone(), None));
+                            let assignments = self.effective_assignments();
+                            let cands = detect_geometry_candidates_assigned(&scoped, &assignments);
+                            let walls: Vec<GeoCandidate> = cands
+                                .iter()
+                                .filter(|c| {
+                                    c.kind == GeoKind::Wall
+                                        && &c.layer == lname
+                                        && (c.confidence >= 0.60
+                                            || (classify_layer_category(&c.layer)
+                                                == ComponentCategory::Wall
+                                                && c.confidence >= 0.50))
+                                })
+                                .cloned()
+                                .collect();
+                            let openings: Vec<GeoCandidate> = cands
+                                .iter()
+                                .filter(|c| matches!(c.kind, GeoKind::Door | GeoKind::Window))
+                                .cloned()
+                                .collect();
+                            let columns: Vec<GeoCandidate> = cands
+                                .iter()
+                                .filter(|c| c.kind == GeoKind::Column)
+                                .cloned()
+                                .collect();
+                            let storey_h = self
+                                .doc
+                                .parameter_value("层高")
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or(3.0);
+                            let network =
+                                build_wall_network(&scoped, &walls, &openings, &columns, storey_h);
+                            if network.by_thickness.is_empty() {
+                                map_errors.push(format!(
+                                    "映射[{lname}]墙中心线网络无墙段（未识别到双线墙），未生成砌体行"
+                                ));
+                            }
+                            let mut deduct_left =
+                                network.opening_deduction_m3 + network.column_overlap_deduction_m3;
+                            for (thick, len) in &network.by_thickness {
+                                if made >= 200 {
+                                    break;
+                                }
+                                let label = format!(
+                                    "{d_id} / {lname} / 墙中心线长{:.0}厚（映射）",
+                                    thick * 1000.0
+                                );
+                                let (meas, existed) = self.upsert_measurement(
+                                    &d_id,
+                                    lname,
+                                    MeasureKind::Length,
+                                    *len,
+                                    "m",
+                                    label,
+                                );
+                                if existed
+                                    && self.doc.rows.iter().any(|r| {
+                                        r.source_measurement_id.as_deref() == Some(meas.id.as_str())
+                                    })
+                                {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                let h = self.param_ref("层高", "3.0[层高,请按实际改]");
+                                let deduct = if deduct_left > 1e-9 {
+                                    let d = deduct_left;
+                                    deduct_left = 0.0;
+                                    format!("-{d:.3}[扣洞口/柱重叠]")
+                                } else {
+                                    String::new()
+                                };
+                                let mut row = CalcRow::item_from_measurement(
+                                    lvl,
+                                    rule.specialty,
+                                    if rule.item_name.trim().is_empty() {
+                                        format!("砌体墙体积（{:.0}厚）", thick * 1000.0)
+                                    } else {
+                                        format!(
+                                            "{}（{:.0}厚）",
+                                            rule.item_name.trim(),
+                                            thick * 1000.0
+                                        )
+                                    },
+                                    format!(
+                                        "{}[墙中心线长]*{h}[层高]*{thick}[墙厚实测]{deduct}",
+                                        meas.id
+                                    ),
+                                    "m³",
+                                    format!(
+                                        "{}；映射墙规则走中心线网络（交点延伸/跨洞连通，扣洞口与柱重叠），墙长非图层双线总长",
+                                        rule.note
+                                    ),
+                                    &meas,
+                                );
+                                row.review_status = ReviewStatus::Pending;
+                                self.doc.rows.insert(pos, row);
+                                pos += 1;
+                                made += 1;
                             }
                             continue;
                         }
@@ -5895,12 +6228,17 @@ impl Component for GcspApp {
                             {
                                 skipped += 1;
                             } else {
-                                self.doc.rows.insert(pos, rule.build_row(lvl, &meas));
-                                pos += 1;
-                                made += 1;
+                                match rule.build_row(lvl, &meas) {
+                                    Ok(row) => {
+                                        self.doc.rows.insert(pos, row);
+                                        pos += 1;
+                                        made += 1;
+                                    }
+                                    Err(e) => map_errors.push(e),
+                                }
                             }
                         }
-                        // 无闭合环时按图层线长生成
+                        // 无闭合环时按图层线长生成（墙层已在上方走中心线网络）
                         if stat.closed_regions.is_empty()
                             && stat.total_length_raw * scale > 1e-4
                             && made < 200
@@ -5921,9 +6259,14 @@ impl Component for GcspApp {
                             {
                                 skipped += 1;
                             } else {
-                                self.doc.rows.insert(pos, rule.build_row(lvl, &meas));
-                                pos += 1;
-                                made += 1;
+                                match rule.build_row(lvl, &meas) {
+                                    Ok(row) => {
+                                        self.doc.rows.insert(pos, row);
+                                        pos += 1;
+                                        made += 1;
+                                    }
+                                    Err(e) => map_errors.push(e),
+                                }
                             }
                         }
                     }
@@ -5935,7 +6278,21 @@ impl Component for GcspApp {
                 }
                 self.recalc_cache();
                 self.status_text = format!(
-                    "按映射批量生成 {made} 行（跳过已存在来源 {skipped} 条，上限 200 行/次，状态：待核对）"
+                    "按映射批量生成 {made} 行（跳过已存在来源 {skipped} 条，上限 200 行/次，状态：待核对）{}",
+                    if map_errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "；{} 条未生成：{}",
+                            map_errors.len(),
+                            map_errors
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("；")
+                        )
+                    }
                 );
             }
             AppMsg::EditMappingField(mi, field, val) => {
@@ -6225,10 +6582,11 @@ impl Component for GcspApp {
         let eff_canvas_w = self.eff_canvas_w();
         tray::set_effective_wizard_visible(eff_show_wizard);
         // 发布滚轮画布区域（近似左缘=边距8+左侧栏+分隔8+内衬6），供子类化判断光标是否在画布列
+        // beta.19：只发布激活与尺寸，画布左上角由指针事件动态记录
         tray::set_wheel_canvas(
             self.tab == WorkspaceTab::Cad && self.cad_doc.is_some(),
-            8.0 + self.eff_left_w() + 8.0 + 6.0,
-            eff_canvas_w + 12.0,
+            eff_canvas_w,
+            eff_canvas_w * 0.625,
         );
         let pal = ThemePalette::for_mode(self.settings.is_dark);
         // 主题色同步（修深色切换整屏变暗文字不可见）：同一帧把窗口
@@ -8008,7 +8366,7 @@ impl Component for GcspApp {
                                     .on_click(context.message(AppMsg::ToggleReviewColoring)).into());
                                 btns
                             }),
-                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、拖拽平移、双击放大、点击徽章选中闭合环；点画布后快捷键 +/- 缩放、0 复位、F 主体、方向键平移。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
                         )),
                     ).grid_row(0);
 
@@ -8020,8 +8378,9 @@ impl Component for GcspApp {
                             Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into(),
                         }
                     } else { TextBlock::new().text("正在渲染图纸...").foreground(fg_mut.clone()).into() };
-                    // 画布交互：拖拽平移 / 点击拾取（5DIP 阈值区分）/ 双击放大 / 快捷键。
-                    // 滚轮缩放经 tray 子类化截获 WM_MOUSEWHEEL（画布区域内消费），快捷键需先点画布获焦。
+                    // 画布交互：左键拾取（5DIP 阈值区分拖拽）/ 中键拖拽平移 /
+                    // 中键双击适应。滚轮与键盘经 tray WH_GETMESSAGE 线程钩子
+                    // 截获（光标在画布内生效，不用先点画布）；左键双击放大已去掉。
                     let key_cb = context.callback(|a: CadKeyAction| AppMsg::CadKey(a));
                     let canvas_click = Border::new()
                         .width(cv_w).height(cv_h)
@@ -8034,7 +8393,6 @@ impl Component for GcspApp {
                         .on_pointer_pressed(context.callback(msg_canvas_pressed))
                         .on_pointer_moved(context.callback(msg_canvas_moved))
                         .on_pointer_released(context.callback(msg_canvas_released))
-                        .on_double_tapped(context.message(AppMsg::CadDoubleTapped))
                         .on_preview_key_down(RoutedCallback::new(move |info: KeyEventInfo| {
                             let action = match info.key {
                                 VirtualKey::F => Some(CadKeyAction::FitBody),
@@ -8046,6 +8404,7 @@ impl Component for GcspApp {
                                 VirtualKey(0xBB) | VirtualKey(0x6B) => Some(CadKeyAction::ZoomIn),
                                 VirtualKey(0xBD) | VirtualKey(0x6D) => Some(CadKeyAction::ZoomOut),
                                 VirtualKey(0x30) | VirtualKey(0x60) => Some(CadKeyAction::Reset),
+                                VirtualKey(0x1B) => Some(CadKeyAction::Cancel),
                                 _ => None,
                             };
                             match action {
@@ -8481,7 +8840,9 @@ impl Component for GcspApp {
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt(if is_q { "忽略" } else { "启用" }, pal.text_mut)).on_click(context.message(AppMsg::ToggleCadLayerSemantic(lname.clone()))).grid_column(2).into(),
                         ];
                         header_btns.push(Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadLayer(lname.clone()))).grid_column(3).into());
-                        if is_q && len_m > 1e-4 {
+                        // beta.19：墙层去掉「+长度」（双线墙图层总长约两倍，
+                        // 墙长只来自中心线网络/自动算量）
+                        if is_q && len_m > 1e-4 && cat != ComponentCategory::Wall {
                             header_btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("+长度({}m)", fmt_qty(len_m, d)), pal.text_acc)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).grid_column(4).into());
                         }
                         if is_q {

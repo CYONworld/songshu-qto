@@ -17,12 +17,13 @@ use windows_sys::Win32::UI::Shell::{
     SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GCLP_HBRBACKGROUND,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowTextW, IDC_SIZENS, IDC_SIZEWE,
-    IDI_APPLICATION, IsWindowVisible, LoadCursorW, LoadIconW, MF_STRING, PostMessageW, SW_HIDE,
-    SW_RESTORE, SetClassLongPtrW, SetCursor, SetForegroundWindow, ShowWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_RBUTTONUP,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, EnumThreadWindows,
+    GCLP_HBRBACKGROUND, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowTextW,
+    IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindowVisible, LoadCursorW, LoadIconW, MF_STRING,
+    MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_RESTORE, SetClassLongPtrW, SetCursor,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WH_GETMESSAGE, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
@@ -37,23 +38,137 @@ static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static DRAG_MODE: AtomicU8 = AtomicU8::new(0);
 static PREV_LBTN: AtomicBool = AtomicBool::new(false);
 
-// 滚轮缩放：子类化截获 WM_MOUSEWHEEL（比 WH_MOUSE_LL 低级钩子安全：
-// 只处理本窗口消息，不装全局钩子、不影响其他应用）。仅当 app 声明
-// 画布激活且光标落在画布近似区域内才消费，否则放行给 DefSubclassProc，
-// 右侧列表/计算书的正常滚动不受影响。事件经原子队列由后台轮询送回 UI。
+// beta.19 滚轮/键盘：WH_GETMESSAGE 线程钩子（只挂界面线程，子窗口
+// 消息也能截到；WinUI 3 鼠标输入发给内部子窗口，顶层子类化收不到，
+// 这是旧滚轮无效的根因，评审 beta.17）。截 WM_POINTERWHEEL/
+// WM_MOUSEWHEEL 与 WM_KEYDOWN，仅当画布激活且光标在画布矩形内才
+// 消费（消息改 WM_NULL，右栏不跟着滚、按键不落到按钮）；否则放行。
+// 事件经原子队列由后台轮询送回 UI。
+const WM_POINTERWHEEL: u32 = 0x024E;
 static WHEEL_CANVAS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static WHEEL_CANVAS_X0_X10: AtomicI32 = AtomicI32::new(0);
-static WHEEL_CANVAS_W_X10: AtomicI32 = AtomicI32::new(8000);
+// 画布矩形（客户区 DIP）：由 app 在指针移动时用 window_x-x/window_y-y
+// 动态记录左上角，不再写死 ly>=140 的近似区域
+static CANVAS_X0_X10: AtomicI32 = AtomicI32::new(0);
+static CANVAS_Y0_X10: AtomicI32 = AtomicI32::new(0);
+static CANVAS_W_X10: AtomicI32 = AtomicI32::new(8000);
+static CANVAS_H_X10: AtomicI32 = AtomicI32::new(5000);
+static CANVAS_RECT_KNOWN: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA_ACC: AtomicI32 = AtomicI32::new(0);
 static WHEEL_CURSOR_X10: AtomicI32 = AtomicI32::new(0);
 static WHEEL_CURSOR_Y10: AtomicI32 = AtomicI32::new(0);
 static WHEEL_SEQ: AtomicU64 = AtomicU64::new(0);
+// 键盘队列：光标在画布内时的 WM_KEYDOWN 虚拟键码（单槽+序号，
+// 轮询 60ms 内连按只保留最后一次，缩放/平移连按由系统重复消息补）
+static KEY_PENDING: AtomicI32 = AtomicI32::new(0);
+static INPUT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// app 每帧发布画布状态：是否在图纸页、画布左缘近似位置与宽度（DIP）
-pub fn set_wheel_canvas(active: bool, canvas_x0_dip: f64, canvas_w_dip: f64) {
+/// app 每帧发布画布是否激活与尺寸（DIP）；左上角由指针事件动态记录
+pub fn set_wheel_canvas(active: bool, canvas_w_dip: f64, canvas_h_dip: f64) {
     WHEEL_CANVAS_ACTIVE.store(active, Ordering::Relaxed);
-    WHEEL_CANVAS_X0_X10.store((canvas_x0_dip * 10.0) as i32, Ordering::Relaxed);
-    WHEEL_CANVAS_W_X10.store((canvas_w_dip * 10.0) as i32, Ordering::Relaxed);
+    CANVAS_W_X10.store((canvas_w_dip * 10.0) as i32, Ordering::Relaxed);
+    CANVAS_H_X10.store((canvas_h_dip * 10.0) as i32, Ordering::Relaxed);
+}
+
+/// 指针在画布上移动时记录画布左上角（客户区 DIP）：
+/// window_x - x、window_y - y（评审 beta.17 配套改法）
+pub fn note_canvas_origin(x0_dip: f64, y0_dip: f64) {
+    CANVAS_X0_X10.store((x0_dip * 10.0) as i32, Ordering::Relaxed);
+    CANVAS_Y0_X10.store((y0_dip * 10.0) as i32, Ordering::Relaxed);
+    CANVAS_RECT_KNOWN.store(true, Ordering::Relaxed);
+}
+
+/// 光标（客户区 DIP）是否落在已记录的画布矩形内
+fn cursor_in_canvas(lx: f64, ly: f64) -> bool {
+    if !CANVAS_RECT_KNOWN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let x0 = CANVAS_X0_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let y0 = CANVAS_Y0_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let w = CANVAS_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    let h = CANVAS_H_X10.load(Ordering::Relaxed) as f64 / 10.0;
+    lx >= x0 && lx <= x0 + w && ly >= y0 && ly <= y0 + h
+}
+
+/// 当前光标客户区 DIP 坐标（主窗口为前台时），否则 None
+fn cursor_client_dip() -> Option<(f64, f64)> {
+    let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            return None;
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        if ScreenToClient(hwnd, &mut pt) == 0 {
+            return None;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
+        Some((pt.x as f64 / scale, pt.y as f64 / scale))
+    }
+}
+
+/// 处理一条滚轮消息：光标在画布内则累积 delta+光标位置并返回 true（消费）
+fn push_wheel(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
+    if delta == 0 {
+        return false;
+    }
+    // lparam 为屏幕坐标；换算到主窗口客户区 DIP 与画布矩形比对
+    let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut pt = POINT {
+        x: (lparam & 0xffff) as u16 as i16 as i32,
+        y: ((lparam >> 16) & 0xffff) as u16 as i16 as i32,
+    };
+    unsafe {
+        if GetForegroundWindow() != hwnd || ScreenToClient(hwnd, &mut pt) == 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
+        let (lx, ly) = (pt.x as f64 / scale, pt.y as f64 / scale);
+        if !cursor_in_canvas(lx, ly) {
+            return false;
+        }
+        WHEEL_DELTA_ACC.fetch_add(delta, Ordering::SeqCst);
+        WHEEL_CURSOR_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
+        WHEEL_CURSOR_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
+        WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+/// WH_GETMESSAGE 线程钩子：截子窗口的滚轮/键盘消息（评审 beta.17）
+unsafe extern "system" fn input_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp as u32 == PM_REMOVE && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+        let msg = unsafe { &mut *(lp as *mut MSG) };
+        if (msg.message == WM_POINTERWHEEL || msg.message == WM_MOUSEWHEEL)
+            && push_wheel(msg.wParam, msg.lParam)
+        {
+            msg.message = WM_NULL; // 已处理，右栏不跟着滚
+        } else if msg.message == WM_KEYDOWN {
+            // 仅光标在画布内时接管快捷键，不用先点画布获焦；
+            // 输入框打字时光标通常不在画布上，不受影响
+            if let Some((lx, ly)) = cursor_client_dip() {
+                if cursor_in_canvas(lx, ly) {
+                    KEY_PENDING.store(msg.wParam as i32, Ordering::SeqCst);
+                    msg.message = WM_NULL;
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
+}
+
+/// 取走待处理键盘虚拟键码，无则 None
+pub fn take_key_event() -> Option<i32> {
+    let k = KEY_PENDING.swap(0, Ordering::SeqCst);
+    if k == 0 { None } else { Some(k) }
 }
 
 /// 取走累积的滚轮事件 (总delta, 光标客户区DIP坐标)，无则 None
@@ -263,6 +378,8 @@ pub struct DragTickResult {
     pub changed: Option<(f64, f64, f64, f64, bool)>,
     /// 累积滚轮事件 (delta, 光标客户区DIP x, y)
     pub wheel: Option<(i32, f64, f64)>,
+    /// 光标在画布内时的键盘虚拟键码（WH_GETMESSAGE 钩子截获）
+    pub key: Option<i32>,
     /// 窗口客户区尺寸（DIP，已除 DPI 缩放）；0=尚未取得（窗口未就绪/
     /// 不可见）。app 据此派生窄屏布局（1366x768@125% 约 1093x614 DIP）。
     pub client_w_dip: f64,
@@ -276,6 +393,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             active_mode: 0,
             changed: None,
             wheel: take_wheel_event(),
+            key: take_key_event(),
             client_w_dip: 0.0,
             client_h_dip: 0.0,
         };
@@ -288,6 +406,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 active_mode: 0,
                 changed: None,
                 wheel: take_wheel_event(),
+                key: take_key_event(),
                 client_w_dip: 0.0,
                 client_h_dip: 0.0,
             };
@@ -395,6 +514,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                     active_mode: 0,
                     changed: Some((nlw, nrw, npct, ndh, true)),
                     wheel: take_wheel_event(),
+                    key: take_key_event(),
                     client_w_dip: cw,
                     client_h_dip: ch,
                 };
@@ -403,6 +523,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 active_mode: mode,
                 changed: Some((nlw, nrw, npct, ndh, false)),
                 wheel: take_wheel_event(),
+                key: take_key_event(),
                 client_w_dip: cw,
                 client_h_dip: ch,
             };
@@ -419,6 +540,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             active_mode: hit,
             changed: None,
             wheel: take_wheel_event(),
+            key: take_key_event(),
             client_w_dip: cw,
             client_h_dip: ch,
         }
@@ -513,35 +635,6 @@ unsafe extern "system" fn tray_subclass_proc(
             return 0;
         }
     }
-    if umsg == WM_MOUSEWHEEL && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
-        // wparam 高字为有符号滚轮 delta（每格 120）；lparam 为屏幕坐标
-        let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
-        let mut pt = POINT {
-            x: (lparam & 0xffff) as u16 as i16 as i32,
-            y: ((lparam >> 16) & 0xffff) as u16 as i16 as i32,
-        };
-        unsafe {
-            if GetForegroundWindow() == hwnd && ScreenToClient(hwnd, &mut pt) != 0 {
-                let dpi = GetDpiForWindow(hwnd);
-                let scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
-                let (lx, ly) = (pt.x as f64 / scale, pt.y as f64 / scale);
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let ch = (rc.bottom - rc.top) as f64 / scale;
-                let x0 = WHEEL_CANVAS_X0_X10.load(Ordering::Relaxed) as f64 / 10.0;
-                let cw = WHEEL_CANVAS_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
-                // 画布近似区域：x 在画布列内、y 在工具栏之下状态栏之上；
-                // 精确缩放中心由 app 用画布内最近指针位置反算
-                if lx >= x0 && lx <= x0 + cw && ly >= 140.0 && ly <= ch - 36.0 {
-                    WHEEL_DELTA_ACC.fetch_add(delta, Ordering::SeqCst);
-                    WHEEL_CURSOR_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
-                    WHEEL_CURSOR_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
-                    WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
-                    return 0; // 消费：画布缩放，不再滚动页面
-                }
-            }
-        }
-    }
     unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
 }
 
@@ -581,6 +674,19 @@ pub fn install_tray_hook_on_ui() {
             MAIN_HWND_RAW.store(target as isize, Ordering::SeqCst);
             add_tray_icon(target);
             TRAY_INSTALLED.store(true, Ordering::Relaxed);
+            // beta.19：WH_GETMESSAGE 只挂界面线程，截 WinUI 子窗口的
+            // WM_POINTERWHEEL/WM_MOUSEWHEEL/WM_KEYDOWN（顶层子类化收不到）
+            if !INPUT_HOOK_INSTALLED.load(Ordering::Relaxed) {
+                let hook = SetWindowsHookExW(
+                    WH_GETMESSAGE,
+                    Some(input_hook),
+                    std::ptr::null_mut(),
+                    GetCurrentThreadId(),
+                );
+                if !hook.is_null() {
+                    INPUT_HOOK_INSTALLED.store(true, Ordering::Relaxed);
+                }
+            }
         }
     }
 }

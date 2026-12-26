@@ -11,8 +11,8 @@
 //! - 下文所有尺寸阈值均为米制等效值（图纸 mm 时即 100–400mm 等）。
 //!
 //! 识别规则（评审步骤4核心规则）：
-//! - 墙：平行双线，间距 0.10–0.40m，投影重叠长度 ≥ 0.6m 且 ≥ 短线长的 50%；
-//!   闭合矩形环（长边 ≥ 0.6m、短边 0.10–0.40m 的细长环）也判墙。
+//! - 墙：平行双线，间距 0.099–0.401m（名义墙厚 100–400mm，含 1mm 浮点/绘图容差），投影重叠长度 ≥ 0.6m 且 ≥ 短线长的 50%；
+//!   闭合矩形环（长边 ≥ 0.6m、短边 0.099–0.401m 的细长环）也判墙。
 //!   两线之间还有别的平行线（且重叠充分）时外侧对不配对；≥3 条等距
 //!   平行线判楼梯踏步/填充不判墙（双线同属墙图层时豁免）；同一线段
 //!   的同一区间只能被一个墙/双线窗候选使用（按置信度贪心占用，
@@ -1009,7 +1009,7 @@ fn detect_walls_and_pair_windows(
             continue;
         }
         let min_len = segs[p.i].len.min(segs[p.j].len);
-        if !(0.10..=0.40).contains(&p.spacing) || p.overlap < 0.6 || p.overlap < 0.5 * min_len {
+        if !(0.099..=0.401).contains(&p.spacing) || p.overlap < 0.6 || p.overlap < 0.5 * min_len {
             continue;
         }
         let dir = canonical_dir(p.dir);
@@ -1132,7 +1132,8 @@ fn detect_walls_and_pair_windows(
             });
             continue;
         }
-        // 墙：间距 0.10–0.40m，重叠 ≥0.6m 且 ≥ 短线长 50%；
+        // 墙：间距 0.099–0.401m（名义 100–400mm 墙厚含 1mm 容差，
+        // 如 3950/4050mm 双线换算间距 0.099999…m 不得漏判），重叠 ≥0.6m 且 ≥ 短线长 50%；
         // beta.18 双线同在墙图层时放宽到重叠 ≥0.4m 且 ≥ 短线长 40%
         // （天正墙轮廓在转角/洞口处被打断成碎段，严格阈值漏墙）
         let both_on_wall_layer = layers
@@ -1143,7 +1144,7 @@ fn detect_walls_and_pair_windows(
         } else {
             (0.6, 0.5)
         };
-        if !(0.10..=0.40).contains(&p.spacing)
+        if !(0.099..=0.401).contains(&p.spacing)
             || p.overlap < min_overlap
             || p.overlap < min_ratio * min_len
         {
@@ -1488,7 +1489,9 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                         let cos = dot(v1, v2) / (dot(v1, v1).sqrt() * dot(v2, v2).sqrt()).max(1e-9);
                         cos.abs() < 0.26 // 内角 75°–105°
                     });
-                    let thin_wall = (0.10..=0.40).contains(&short)
+                    // 短边即墙厚，与双线配对同口径含 1mm 容差（名义
+                    // 100/400mm 环的浮点短边可略越界，同步放宽防漏判）
+                    let thin_wall = (0.099..=0.401).contains(&short)
                         && long >= 0.6
                         && (long > 1.5 || (long >= 0.9 && long / short >= 3.0));
                     if on_column_layer && (0.15..=2.0).contains(&a) && (0.15..=2.0).contains(&b) {
@@ -2493,6 +2496,101 @@ mod tests {
         assert!((w.center.0 - 1800.0).abs() < 1e-6 && (w.center.1 - 120.0).abs() < 1e-6);
         assert_eq!(w.bounds, (0.0, 0.0, 3600.0, 240.0));
         assert!(w.confidence > 0.7, "{}", w.confidence);
+    }
+
+    #[test]
+    fn golden_inner_wall_100mm_recognized_and_volume() {
+        // beta.19 金样变体：外墙中心线 8×6m、墙厚 240，内墙居中
+        // 墙厚 100（双线 x=3950/4050mm，换算间距 0.099999…m，
+        // 旧下限 0.10 会漏判内墙），层高 3.0，南墙一窗 1500、
+        // 内墙一门 900（结构同 room_face 金样）。
+        // 毛体积 = 外墙 28×3.0×0.24 + 内墙 5.76×3.0×0.10
+        //        = 20.16 + 1.728 = 21.888 ≈ 21.89m³；
+        // 扣洞口 = 窗 1.5×1.5×0.24 + 门 0.9×2.1×0.10 = 0.729m³，
+        // 净墙体积 = 21.888 − 0.729 = 21.159m³。
+        let mut prims = Vec::new();
+        for y in [-120.0, 120.0] {
+            prims.push(line("墙体", 0.0, y, 1000.0, y));
+            prims.push(line("墙体", 2500.0, y, 8000.0, y));
+        }
+        for y in [-80.0, 0.0, 80.0] {
+            prims.push(line("门窗", 1000.0, y, 2500.0, y));
+        }
+        prims.push(line("门窗", 1000.0, -120.0, 1000.0, 120.0));
+        prims.push(line("门窗", 2500.0, -120.0, 2500.0, 120.0));
+        for y in [5880.0, 6120.0] {
+            prims.push(line("墙体", 0.0, y, 8000.0, y));
+        }
+        for x in [-120.0, 120.0] {
+            prims.push(line("墙体", x, 0.0, x, 6000.0));
+        }
+        for x in [7880.0, 8120.0] {
+            prims.push(line("墙体", x, 0.0, x, 6000.0));
+        }
+        // 内墙厚 100：x=3950/4050，门洞 y=2550..3450
+        for x in [3950.0, 4050.0] {
+            prims.push(line("墙体", x, 120.0, x, 2550.0));
+            prims.push(line("墙体", x, 3450.0, x, 5880.0));
+        }
+        prims.push(CadPrimitive::Arc {
+            layer: "门窗".into(),
+            cx: 4000.0,
+            cy: 2550.0,
+            r: 900.0,
+            start_deg: 0.0,
+            end_deg: 90.0,
+            color_idx: 7,
+            block_instance: None,
+        });
+        prims.push(line("门窗", 4000.0, 2550.0, 4900.0, 2550.0));
+
+        let doc = make_doc(
+            0.001,
+            prims,
+            vec![("墙体", vec![]), ("门窗", vec![])],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls: Vec<_> = of_kind(&cands, GeoKind::Wall)
+            .into_iter()
+            .cloned()
+            .collect();
+        let openings: Vec<_> = cands
+            .iter()
+            .filter(|c| matches!(c.kind, GeoKind::Door | GeoKind::Window))
+            .cloned()
+            .collect();
+        assert_eq!(of_kind(&cands, GeoKind::Door).len(), 1, "{cands:?}");
+        assert_eq!(of_kind(&cands, GeoKind::Window).len(), 1, "{cands:?}");
+        // 100 厚内墙必须被识别（两段门洞两侧墙段）
+        assert!(
+            walls.iter().any(|w| (w.width_m - 0.10).abs() < 0.005),
+            "100 内墙未识别: {cands:?}"
+        );
+
+        let net = crate::wall_network::build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert!(
+            (net.total_centerline_m - 33.76).abs() < 0.01,
+            "中心线合计 {} != 33.76，by_thickness={:?}",
+            net.total_centerline_m,
+            net.by_thickness
+        );
+        let gross: f64 = net.by_thickness.iter().map(|(t, l)| t * l * 3.0).sum();
+        assert!(
+            (gross - 21.888).abs() < 0.01,
+            "毛体积 {gross} != 21.888（≈21.89），by_thickness={:?}",
+            net.by_thickness
+        );
+        assert!(
+            (net.opening_deduction_m3 - 0.729).abs() < 1e-6,
+            "洞口扣减 {} != 0.729",
+            net.opening_deduction_m3
+        );
+        let volume = gross - net.opening_deduction_m3 - net.column_overlap_deduction_m3;
+        assert!(
+            (volume - 21.159).abs() < 0.01,
+            "净墙体积 {volume} != 21.159"
+        );
     }
 
     #[test]

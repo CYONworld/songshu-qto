@@ -312,22 +312,43 @@ impl MappingRule {
     }
 
     /// 按量测类型渲染：与量测 kind 对应的占位（及 `{value}`/`{id}`）替换为
-    /// 量测变量 id，其余 LEN/AREA/COUNT 占位替换为 "0"（该量测无此量）。
-    pub fn render_formula_for(&self, meas: &MeasurementRecord) -> String {
+    /// 量测变量 id。beta.19 评审：占位符类型与量测不匹配（如墙闭合环
+    /// 面积量测套 {LEN}）直接报错，不再替换成 0 生成假行。
+    pub fn render_formula_for(&self, meas: &MeasurementRecord) -> Result<String, String> {
         let t = self.formula_template.trim();
         if t.is_empty() {
-            return meas.id.clone();
+            return Ok(meas.id.clone());
         }
-        formula::replace_placeholders(t, |name| match mapping_placeholder_kind(name) {
-            Some(MappingPlaceholder::Value) => Some(meas.id.clone()),
-            Some(kind) if kind.matches(meas.kind) => Some(meas.id.clone()),
-            Some(_) => Some("0".to_string()),
-            None => None,
-        })
+        let mut mismatch: Option<String> = None;
+        let rendered = formula::replace_placeholders(t, |name| {
+            match mapping_placeholder_kind(name) {
+                Some(MappingPlaceholder::Value) => Some(meas.id.clone()),
+                Some(kind) if kind.matches(meas.kind) => Some(meas.id.clone()),
+                Some(kind) => {
+                    if mismatch.is_none() {
+                        mismatch = Some(format!(
+                            "映射[{}]占位符 {{{}}} 需要{}量测，但来源「{}」是{}量测，未生成（不以 0 代替）",
+                            self.layer_pattern,
+                            name,
+                            kind.label(),
+                            meas.label,
+                            meas.kind.label(),
+                        ));
+                    }
+                    Some("0".to_string())
+                }
+                None => None,
+            }
+        });
+        match mismatch {
+            Some(e) => Err(e),
+            None => Ok(rendered),
+        }
     }
 
     /// 按本映射 + 一条量测生成计算行（带来源追溯，状态待核对）。
-    pub fn build_row(&self, level: u8, meas: &MeasurementRecord) -> CalcRow {
+    /// 占位符类型不匹配时 Err，调用方须提示用户、不建行。
+    pub fn build_row(&self, level: u8, meas: &MeasurementRecord) -> Result<CalcRow, String> {
         let name = if !self.item_name.trim().is_empty() {
             self.item_name.trim().to_string()
         } else if !self.category.trim().is_empty() {
@@ -344,13 +365,13 @@ impl MappingRule {
             level,
             self.specialty,
             name,
-            self.render_formula_for(meas),
+            self.render_formula_for(meas)?,
             unit,
             self.note.clone(),
             meas,
         );
         row.review_status = ReviewStatus::Pending;
-        row
+        Ok(row)
     }
 
     /// 以聚合量（总长/总面积/数量）代入公式模板，见 [`apply_mapping_formula`]。
@@ -374,6 +395,15 @@ enum MappingPlaceholder {
 }
 
 impl MappingPlaceholder {
+    fn label(&self) -> &'static str {
+        match self {
+            MappingPlaceholder::Len => "长度",
+            MappingPlaceholder::Area => "面积",
+            MappingPlaceholder::Count => "数量",
+            MappingPlaceholder::Value => "主量测值",
+        }
+    }
+
     fn matches(&self, kind: MeasureKind) -> bool {
         matches!(
             (self, kind),
@@ -1688,10 +1718,22 @@ mod tests {
             unit: "m²".into(),
             label: "墙面".into(),
         };
-        let row = rule.build_row(2, &meas);
+        let row = rule.build_row(2, &meas).unwrap();
         assert_eq!(row.formula, "D01_M001*0.24[墙厚]");
         assert_eq!(row.source_measurement_id.as_deref(), Some("D01_M001"));
         assert_eq!(row.review_status, ReviewStatus::Pending);
+        // beta.19 评审实测：墙闭合环面积量测套 {LEN}[墙长] 曾生成
+        // 0[墙长]*层高*墙厚=0 的假行；现必须报错不建行
+        let wall_rule = MappingRule {
+            layer_pattern: "WALL".into(),
+            category: "墙".into(),
+            item_name: "墙体砌筑体积".into(),
+            unit: "m³".into(),
+            formula_template: "{LEN}[墙长]*3.0[层高]*0.24[墙厚]".into(),
+            ..Default::default()
+        };
+        let err = wall_rule.build_row(2, &meas).unwrap_err();
+        assert!(err.contains("LEN") && err.contains("面积"), "{err}");
     }
 
     #[test]
@@ -1828,9 +1870,10 @@ mod tests {
             unit: "樘".into(),
             label: "门".into(),
         };
-        // 渲染层仍按占位替换（COUNT 引用量测 id，AREA 无此量为 0），
-        // 但校验层拒绝樘公式混加面积：洞口面积只作扣减量测
-        assert_eq!(rule.build_row(1, &meas).formula, "D01_M009[樘]+0[面积]");
+        // beta.19：占位类型不匹配（COUNT 量测套 {AREA}）直接报错不替 0；
+        // 校验层同样拒绝樘公式混加面积：洞口面积只作扣减量测
+        let err = rule.build_row(1, &meas).unwrap_err();
+        assert!(err.contains("AREA") && err.contains("不以 0 代替"), "{err}");
         assert!(validate_mapping(&rule).unwrap_err().contains("不得混加"));
         // 修正为纯 {COUNT} 后校验通过，公式只引用个数量测
         let fixed = MappingRule {
@@ -1838,8 +1881,8 @@ mod tests {
             ..rule.clone()
         };
         validate_mapping(&fixed).unwrap();
-        assert_eq!(fixed.build_row(1, &meas).formula, "D01_M009[樘数]");
-        assert_eq!(fixed.build_row(1, &meas).unit, "樘");
+        assert_eq!(fixed.build_row(1, &meas).unwrap().formula, "D01_M009[樘数]");
+        assert_eq!(fixed.build_row(1, &meas).unwrap().unit, "樘");
     }
 
     #[test]
