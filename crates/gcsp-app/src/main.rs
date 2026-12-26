@@ -6,14 +6,15 @@ mod tray;
 use gcsp_cad::{
     AssignKind, BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
     ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerAssignment,
-    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, UncertainItem, UnitSource,
-    block_indices_near, build_demo_drawing, build_wall_network, category_summaries,
-    classify_layer_category, closed_region_refs, count_blocks, detect_geometry_candidates_assigned,
-    detect_room_faces, layer_bounds, load_cad_file, load_cad_file_typed, measure_closed_area_at,
+    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetScope, SheetScopeSource,
+    UncertainItem, UnitSource, block_indices_near, build_demo_drawing, build_wall_network,
+    category_summaries, classify_layer_category, closed_region_refs, count_blocks,
+    detect_geometry_candidates_assigned, detect_room_faces, detect_sheet_frames,
+    filter_doc_to_scope, layer_bounds, load_cad_file, load_cad_file_typed, measure_closed_area_at,
     measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
     preselect_assignments, rebar_unit_weight_kg_per_m, region_global_number,
     render_cad_preview_png_with_blocks, scale_sanity_warnings, screen_to_world, snap_point,
-    uncertain_items, view_transform,
+    uncertain_items, unclaimed_wall_primitives, view_transform,
 };
 use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::templates::{
@@ -23,10 +24,11 @@ use gcsp_core::{
     AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput, AutoTakeoffInput,
     AutoTakeoffParams, AutoWallInput, CalcRow, CustomTemplate, DoorWindowKind, EvalRowOutput,
     Issue, LayerAssignmentRecord, MappingRule, MeasureKind, MeasurementDiff, MeasurementRecord,
-    ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing, Specialty,
-    SummaryDimension, SummaryEntry, WallDeductionOptions, apply_auto_takeoff,
-    apply_measurement_diff, build_room_rows, build_wall_deduction_formula, builtin_constants,
-    check_project, evaluate_tree, parse_door_window_schedule, summarize, validate_mapping,
+    ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing,
+    SheetScopeRecord, Specialty, SummaryDimension, SummaryEntry, WallDeductionOptions,
+    apply_auto_takeoff, apply_measurement_diff, build_room_rows, build_wall_deduction_formula,
+    builtin_constants, check_project, evaluate_tree, parse_door_window_schedule, summarize,
+    validate_mapping,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -205,6 +207,8 @@ enum CadTool {
     /// （扫描 PDF 手动量测/无闭合环时用，不依赖识别结果）
     MeasurePolygon,
     BlockExclude,
+    /// beta.17 分幅框选：在画布拖拽框出算量范围（评审步骤7）
+    ScopeSelect,
 }
 
 impl CadTool {
@@ -215,6 +219,7 @@ impl CadTool {
             CadTool::MeasureArea => "点选面积",
             CadTool::MeasurePolygon => "描面积",
             CadTool::BlockExclude => "图块排除",
+            CadTool::ScopeSelect => "分幅框选",
         }
     }
 }
@@ -444,6 +449,15 @@ enum AppMsg {
     LocateSummaryDrawing(usize),
     /// 汇总页分页：上一页(-1)/下一页(+1)，每页只构建 60 行 View
     SummaryPageDelta(i32),
+    // beta.17 评审步骤7：分幅框选 + 复核着色
+    /// 按图框自动分幅（无图框时空间聚类）
+    DetectSheetScopes,
+    /// 选定分幅下标（None=整图算量）
+    SelectSheetScope(Option<usize>),
+    /// 编辑当前分幅楼层/层高 (字段 0=楼层 1=层高m, 文本)
+    EditScopeField(u8, String),
+    /// 复核着色开关（类别着色+未认领墙线标红 / 原始颜色）
+    ToggleReviewColoring,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -514,6 +528,12 @@ fn msg_calib_meters(s: Rc<str>) -> AppMsg {
 }
 fn msg_manual_scale(s: Rc<str>) -> AppMsg {
     AppMsg::EditManualScale(s.to_string())
+}
+fn msg_scope_floor(s: Rc<str>) -> AppMsg {
+    AppMsg::EditScopeField(0, s.to_string())
+}
+fn msg_scope_height(s: Rc<str>) -> AppMsg {
+    AppMsg::EditScopeField(1, s.to_string())
 }
 fn msg_mapping_new(s: Rc<str>) -> AppMsg {
     AppMsg::EditMappingField(usize::MAX, 0, s.to_string())
@@ -1218,6 +1238,18 @@ struct GcspApp {
     manual_scale_input: String,
     /// 描面积已点顶点（图纸世界坐标），完成/清空后置空
     cad_poly_pts: Vec<(f64, f64)>,
+    /// beta.17 分幅清单（图框自动分幅/聚类/框选）+ 当前选定分幅；
+    /// 选定后几何识别与自动算量只算该范围，楼层/层高按分幅指定。
+    /// 这是当前图纸的分幅工作副本：变更即同步回 doc 对应图纸的
+    /// sheet_scopes/active_sheet_scope 随 .gcsp 保存，切图纸/重开恢复
+    sheet_scopes: Vec<SheetScope>,
+    active_scope: Option<usize>,
+    scope_floor_input: String,
+    scope_height_input: String,
+    /// 分幅框选拖拽起点（世界坐标）
+    scope_drag_start: Option<(f64, f64)>,
+    /// beta.17 复核着色开关（默认开：类别着色+未认领墙线标红）
+    review_coloring: bool,
 }
 
 impl GcspApp {
@@ -1413,6 +1445,77 @@ impl GcspApp {
                 }
             }
         }
+        // 分幅随所属图纸一并落盘（保存/另存/自动草稿都经此路径）
+        self.sync_sheet_scopes_into_doc();
+    }
+
+    /// beta.17 分幅持久化：把当前图纸的分幅工作副本写回 doc 中
+    /// 对应图纸，随保存 .gcsp 落盘。分幅变更（自动分幅/框选/
+    /// 选幅/改楼层层高）后立即调用，切图纸时旧图纸分幅不丢失。
+    fn sync_sheet_scopes_into_doc(&mut self) {
+        if let Some(slot) = self
+            .active_drawing_idx
+            .and_then(|idx| self.doc.drawings.get_mut(idx))
+        {
+            slot.sheet_scopes = self
+                .sheet_scopes
+                .iter()
+                .map(|sc| SheetScopeRecord {
+                    name: sc.name.clone(),
+                    bounds: sc.bounds,
+                    floor: sc.floor.clone(),
+                    storey_height_m: sc.storey_height_m,
+                    source: sc.source.label().to_string(),
+                })
+                .collect();
+            slot.active_sheet_scope = self.active_scope.filter(|&i| i < self.sheet_scopes.len());
+        }
+    }
+
+    /// 从 doc 中当前图纸恢复分幅工作副本（切图纸/打开工程/撤销重做
+    /// 后调用）：只取该图纸自己的分幅，不串幅；选定下标越界时
+    /// 回退整图。无当前图纸时清空。
+    fn restore_sheet_scopes_from_doc(&mut self) {
+        let saved = self
+            .active_drawing_idx
+            .and_then(|idx| self.doc.drawings.get(idx));
+        match saved {
+            Some(saved) => {
+                self.sheet_scopes = saved
+                    .sheet_scopes
+                    .iter()
+                    .map(|r| SheetScope {
+                        name: r.name.clone(),
+                        bounds: r.bounds,
+                        floor: r.floor.clone(),
+                        storey_height_m: r.storey_height_m,
+                        source: SheetScopeSource::from_label(&r.source),
+                    })
+                    .collect();
+                self.active_scope = saved
+                    .active_sheet_scope
+                    .filter(|&i| i < self.sheet_scopes.len());
+            }
+            None => {
+                self.sheet_scopes.clear();
+                self.active_scope = None;
+            }
+        }
+        // 楼层/层高输入框跟随选定分幅
+        match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+            Some(sc) => {
+                self.scope_floor_input = sc.floor.clone();
+                self.scope_height_input = sc
+                    .storey_height_m
+                    .map(|v| format!("{v}"))
+                    .unwrap_or_default();
+            }
+            None => {
+                self.scope_floor_input.clear();
+                self.scope_height_input.clear();
+            }
+        }
+        self.scope_drag_start = None;
     }
 
     /// 重算待确认队列/图块计数缓存（仅图纸、单位、语义、排除集变化时调用）
@@ -1484,6 +1587,8 @@ impl GcspApp {
                     self.active_drawing_idx = Some(idx);
                     self.cad_mm_to_m = (cad.scale - 0.001).abs() < 1e-12;
                     self.cad_doc = Some(cad);
+                    // 恢复该图纸自己的分幅清单与选定分幅（切图纸不串幅）
+                    self.restore_sheet_scopes_from_doc();
                     self.cad_focus_bounds = None;
                     self.cad_selected_region = None;
                     self.cad_measure_first = None;
@@ -2009,6 +2114,26 @@ impl GcspApp {
                 pts
             },
             manual_closed: self.cad_tool == CadTool::MeasurePolygon && self.cad_poly_pts.len() >= 3,
+            review_coloring: self.review_coloring,
+            // 复核标红：当前图纸已几何扫描时，未被墙候选认领的墙线标红
+            unclaimed_prims: if self.review_coloring
+                && self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str())
+            {
+                self.cad_doc
+                    .as_ref()
+                    .map(|cad| {
+                        unclaimed_wall_primitives(cad, &self.geo_candidates)
+                            .into_iter()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            },
+            scope_bounds: self
+                .active_scope
+                .and_then(|i| self.sheet_scopes.get(i))
+                .map(|sc| sc.bounds),
             rebar_selected: match self.geo_selected {
                 Some(gi)
                     if self.geo_scanned_for.as_deref()
@@ -2203,6 +2328,9 @@ impl GcspApp {
                         };
                     }
                 }
+            }
+            CadTool::ScopeSelect => {
+                self.status_text = "分幅框选：按住拖拽框住一幅平面，松手成框".into();
             }
             CadTool::Pick => match nearest_closed_region(&cad, wx, wy, pick_tol) {
                 Some(r) => {
@@ -2654,15 +2782,26 @@ impl GcspApp {
             .collect()
     }
 
+    /// beta.17 当前算量范围图纸：选定分幅时裁到该幅（识别/算量
+    /// 只算选定范围），未选定时整图。返回 (图纸, 分幅说明)。
+    fn scoped_cad(&self) -> Option<(CadDocument, Option<SheetScope>)> {
+        let cad = self.cad_doc.as_ref()?;
+        match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+            Some(scope) => Some((filter_doc_to_scope(cad, scope), Some(scope.clone()))),
+            None => Some((cad.clone(), None)),
+        }
+    }
+
     fn scan_geometry(&mut self) {
         let d_id: String = self.active_drawing_id();
-        let Some(cad) = &self.cad_doc else {
+        let Some((cad_owned, scope)) = self.scoped_cad() else {
             self.status_text = "请先导入图纸，再进行几何识别".into();
             return;
         };
         // beta.16 图层指认：已确认指认时只在指认图层/图块配对识别；
         // 未指认时与普通几何识别一致（cad 层保证）
         let assignments: Vec<LayerAssignment> = self.effective_assignments();
+        let cad = &cad_owned;
         let mut cands: Vec<GeoCandidate> = detect_geometry_candidates_assigned(cad, &assignments);
         // beta.10 按置信度降序，列表按高/中/低分组展示，真实图先核对高置信
         cands.sort_by(|a: &GeoCandidate, b: &GeoCandidate| {
@@ -2692,7 +2831,11 @@ impl GcspApp {
             "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或手动量测".into()
         } else {
             format!(
-                "几何识别：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}），请在右侧列表核对勾选、点「定位」查看后确认生成；勾选/取消会记入反馈并微调下次阈值",
+                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
+                match &scope {
+                    Some(sc) => format!("（仅{}「{}」范围）", sc.source.label(), sc.name),
+                    None => String::new(),
+                },
                 {
                     let fb = self.geo_feedback.summary_text();
                     if fb.is_empty() {
@@ -2715,7 +2858,7 @@ impl GcspApp {
     /// 两套标记行由 core 一并清理，两个入口合并防重复计量。
     fn generate_auto_rows(&mut self, selected: &[GeoCandidate]) {
         let d_id: String = self.active_drawing_id();
-        let Some(cad) = self.cad_doc.clone() else {
+        let Some((cad, scope)) = self.scoped_cad() else {
             self.status_text = "请先导入图纸，再自动算量".into();
             return;
         };
@@ -2735,13 +2878,27 @@ impl GcspApp {
         let mut input = AutoTakeoffInput {
             params: AutoTakeoffParams {
                 drawing_id: d_id.clone(),
-                floor: self
-                    .active_drawing_idx
-                    .and_then(|i: usize| self.doc.drawings.get(i))
-                    .map(|d: &SavedCadDrawing| d.floor.trim().to_string())
-                    .unwrap_or_default(),
-                storey_height_m: pv("层高", 3.0),
-                storey_height_expr: pexpr("层高"),
+                // beta.17 分幅指定楼层/层高优先于图纸楼层/工程参数
+                floor: scope
+                    .as_ref()
+                    .map(|sc| sc.floor.trim().to_string())
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| {
+                        self.active_drawing_idx
+                            .and_then(|i: usize| self.doc.drawings.get(i))
+                            .map(|d: &SavedCadDrawing| d.floor.trim().to_string())
+                            .unwrap_or_default()
+                    }),
+                storey_height_m: scope
+                    .as_ref()
+                    .and_then(|sc| sc.storey_height_m)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or_else(|| pv("层高", 3.0)),
+                storey_height_expr: if scope.as_ref().and_then(|sc| sc.storey_height_m).is_some() {
+                    None
+                } else {
+                    pexpr("层高")
+                },
                 default_wall_thickness_m: pv("墙厚", 0.24),
                 default_wall_thickness_expr: pexpr("墙厚"),
                 column_height_m: self
@@ -2773,7 +2930,7 @@ impl GcspApp {
             .filter(|c| c.kind == GeoKind::Column)
             .cloned()
             .collect();
-        let storey_h: f64 = pv("层高", 3.0);
+        let storey_h: f64 = input.params.storey_height_m;
         let network = build_wall_network(&cad, &walls_sel, &openings_sel, &columns_sel, storey_h);
         if network.segments.is_empty() {
             for c in &walls_sel {
@@ -3211,6 +3368,12 @@ impl Component for GcspApp {
             calib_meters_input: String::new(),
             manual_scale_input: String::new(),
             cad_poly_pts: Vec::new(),
+            sheet_scopes: Vec::new(),
+            active_scope: None,
+            scope_floor_input: String::new(),
+            scope_height_input: String::new(),
+            scope_drag_start: None,
+            review_coloring: true,
         };
         app.recalc_cache();
         app.load_row_into_draft(2);
@@ -3431,6 +3594,8 @@ impl Component for GcspApp {
                             self.active_drawing_idx = None;
                         }
                     }
+                    // 分幅工作副本与撤销后的 doc 对齐，避免保存时覆盖回去
+                    self.restore_sheet_scopes_from_doc();
                     self.recalc_cache();
                     if let Some(i) = self.selected_row_idx.filter(|&i| i < self.doc.rows.len()) {
                         self.load_row_into_draft(i);
@@ -3445,6 +3610,7 @@ impl Component for GcspApp {
                     self.undo_stack.push(self.doc.clone());
                     self.doc = next;
                     self.is_dirty = true;
+                    self.restore_sheet_scopes_from_doc();
                     self.recalc_cache();
                     if let Some(i) = self.selected_row_idx.filter(|&i| i < self.doc.rows.len()) {
                         self.load_row_into_draft(i);
@@ -3495,6 +3661,7 @@ impl Component for GcspApp {
                     self.current_file = None;
                     self.active_drawing_idx = None;
                     self.cad_doc = None;
+                    self.restore_sheet_scopes_from_doc();
                     self.cad_highlight_layer = None;
                     self.cad_focus_bounds = None;
                     self.cad_selected_region = None;
@@ -3587,6 +3754,8 @@ impl Component for GcspApp {
                 // 关键 P0：打开 .gcsp 后自动恢复内嵌的 CAD 图纸与来源链接！
                 self.cad_doc = None;
                 self.active_drawing_idx = None;
+                // 先清旧工程分幅，restore_drawing_at 再恢复该图纸分幅
+                self.restore_sheet_scopes_from_doc();
                 self.cad_highlight_layer = None;
                 let drw_cnt = self.doc.drawings.len();
                 let meas_cnt = self.doc.measurements.len();
@@ -3795,6 +3964,100 @@ impl Component for GcspApp {
             AppMsg::TablePageDelta(delta) => {
                 // 纯布局/视图消息：只改页码，不 recalc
                 self.table_page = (self.table_page as i64 + delta as i64).max(0) as usize;
+            }
+            AppMsg::DetectSheetScopes => match &self.cad_doc {
+                None => self.status_text = "请先导入图纸，再自动分幅".into(),
+                Some(cad) => {
+                    let scopes = detect_sheet_frames(cad);
+                    if scopes.is_empty() {
+                        self.status_text = "自动分幅：未检出图框且图元为一簇（整图一幅）；多层平面并排时可用「分幅框选」工具手动框选".into();
+                    } else {
+                        let desc: Vec<String> = scopes
+                            .iter()
+                            .map(|sc| format!("{}({})", sc.name, sc.source.label()))
+                            .collect();
+                        self.sheet_scopes = scopes;
+                        self.active_scope = Some(0);
+                        self.scope_floor_input.clear();
+                        self.scope_height_input.clear();
+                        // 分幅随图纸存入工程，保存 .gcsp 后重开不需重新分幅
+                        self.sync_sheet_scopes_into_doc();
+                        self.is_dirty = true;
+                        self.geo_candidates.clear();
+                        self.geo_scanned_for = None;
+                        self.status_text = format!(
+                            "自动分幅检出 {} 幅：{}；已选定第 1 幅，识别/算量只算该幅，逐幅填楼层/层高后分别算量；分幅随图纸存入工程，保存后重开保留",
+                            self.sheet_scopes.len(),
+                            desc.join("、")
+                        );
+                        self.rerender_cad_preview();
+                    }
+                }
+            },
+            AppMsg::SelectSheetScope(idx) => {
+                self.active_scope = idx.filter(|&i| i < self.sheet_scopes.len());
+                if let Some(sc) = self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+                    self.scope_floor_input = sc.floor.clone();
+                    self.scope_height_input = sc
+                        .storey_height_m
+                        .map(|v| format!("{v}"))
+                        .unwrap_or_default();
+                    self.status_text = format!(
+                        "已选定{}「{}」：识别/算量只算此范围（楼层{}，层高{}）",
+                        sc.source.label(),
+                        sc.name,
+                        if sc.floor.is_empty() {
+                            "未指定"
+                        } else {
+                            &sc.floor
+                        },
+                        sc.storey_height_m
+                            .map(|v| format!("{v}m"))
+                            .unwrap_or_else(|| "沿用工程参数".into())
+                    );
+                } else {
+                    self.scope_floor_input.clear();
+                    self.scope_height_input.clear();
+                    self.status_text = "已取消分幅：识别/算量按整图进行".into();
+                }
+                // 选定分幅（含选整图）随图纸保存，重开恢复到同一幅；
+                // 无分幅时点「整图」不算修改，不标脏
+                if !self.sheet_scopes.is_empty() {
+                    self.sync_sheet_scopes_into_doc();
+                    self.is_dirty = true;
+                }
+                self.geo_candidates.clear();
+                self.geo_scanned_for = None;
+                self.rerender_cad_preview();
+            }
+            AppMsg::EditScopeField(field, val) => {
+                match field {
+                    0 => self.scope_floor_input = val.clone(),
+                    _ => self.scope_height_input = val.clone(),
+                }
+                if let Some(sc) = self.active_scope.and_then(|i| self.sheet_scopes.get_mut(i)) {
+                    if field == 0 {
+                        sc.floor = val.trim().to_string();
+                    } else {
+                        sc.storey_height_m = val
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                    }
+                    // 楼层/层高随分幅存入工程，保存后重开保留
+                    self.sync_sheet_scopes_into_doc();
+                    self.is_dirty = true;
+                }
+            }
+            AppMsg::ToggleReviewColoring => {
+                self.review_coloring = !self.review_coloring;
+                self.status_text = if self.review_coloring {
+                    "复核着色开：构件按类别着色，未被认领的墙层线条标红（先几何识别）".into()
+                } else {
+                    "复核着色关：按图元原始颜色绘制".into()
+                };
+                self.rerender_cad_preview();
             }
             AppMsg::SummaryPageDelta(delta) => {
                 let total = self.cached_summary_entries.len();
@@ -4110,6 +4373,13 @@ impl Component for GcspApp {
                 self.update(AppMsg::CadLoaded(Ok(build_demo_drawing())), context);
             }
             AppMsg::CadLoaded(Ok(cad)) => {
+                // 新图纸分幅为空；旧图纸分幅已在变更时同步回其 doc
+                // 槽位（sync_sheet_scopes_into_doc），清空工作副本不丢失
+                self.sheet_scopes.clear();
+                self.active_scope = None;
+                self.scope_floor_input.clear();
+                self.scope_height_input.clear();
+                self.scope_drag_start = None;
                 self.rebar_annotations.clear();
                 self.rebar_checked.clear();
                 self.rebar_scanned_for = None;
@@ -4136,6 +4406,8 @@ impl Component for GcspApp {
                     discipline: String::new(),
                     sheet_no: String::new(),
                     revision: String::new(),
+                    sheet_scopes: Vec::new(),
+                    active_sheet_scope: None,
                 });
                 self.active_drawing_idx = Some(self.doc.drawings.len() - 1);
                 self.cad_highlight_layer = None;
@@ -4412,6 +4684,20 @@ impl Component for GcspApp {
             AppMsg::CadPointerPressed(sx, sy) => {
                 self.cad_hover = Some((sx, sy, Instant::now()));
                 self.cad_drag = Some((sx, sy, sx, sy, false));
+                if self.cad_tool == CadTool::ScopeSelect {
+                    let cv_w = self.eff_canvas_w();
+                    let opts = self.cad_render_options();
+                    self.scope_drag_start = self.cad_doc.as_ref().map(|cad| {
+                        screen_to_world(
+                            cad,
+                            960,
+                            600,
+                            &opts,
+                            sx / cv_w * 960.0,
+                            sy / (cv_w * 0.625) * 600.0,
+                        )
+                    });
+                }
             }
             AppMsg::CadPointerMoved(sx, sy, left_pressed) => {
                 self.cad_hover = Some((sx, sy, Instant::now()));
@@ -4492,7 +4778,10 @@ impl Component for GcspApp {
                     } else {
                         let total = ((sx - x0).powi(2) + (sy - y0).powi(2)).sqrt();
                         let now_moved = moved || total > 5.0; // 5 DIP 阈值区分点击与拖拽
-                        if now_moved {
+                        if now_moved && self.cad_tool == CadTool::ScopeSelect {
+                            // 分幅框选拖拽不平移，松手成框
+                            self.cad_drag = Some((x0, y0, sx, sy, true));
+                        } else if now_moved {
                             self.cad_drag_pan(sx - lx, sy - ly);
                             self.cad_drag = Some((x0, y0, sx, sy, true));
                             self.rerender_cad_preview(); // 内部节流+快速预览
@@ -4504,7 +4793,47 @@ impl Component for GcspApp {
             }
             AppMsg::CadPointerReleased(sx, sy) => {
                 let was_drag = self.cad_drag.take().map(|d| d.4).unwrap_or(false);
-                if was_drag {
+                if self.cad_tool == CadTool::ScopeSelect {
+                    if let (Some(a), Some(cad)) =
+                        (self.scope_drag_start.take(), self.cad_doc.clone())
+                    {
+                        let cv_w = self.eff_canvas_w();
+                        let opts = self.cad_render_options();
+                        let b = screen_to_world(
+                            &cad,
+                            960,
+                            600,
+                            &opts,
+                            sx / cv_w * 960.0,
+                            sy / (cv_w * 0.625) * 600.0,
+                        );
+                        let bounds = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                        let scale = self.cad_scale_len();
+                        if (bounds.2 - bounds.0) * scale >= 1.0
+                            && (bounds.3 - bounds.1) * scale >= 1.0
+                        {
+                            let name = format!("框选{}", self.sheet_scopes.len() + 1);
+                            self.sheet_scopes
+                                .push(SheetScope::manual(name.clone(), bounds));
+                            self.active_scope = Some(self.sheet_scopes.len() - 1);
+                            self.scope_floor_input.clear();
+                            self.scope_height_input.clear();
+                            // 框选分幅随图纸存入工程，保存后重开保留
+                            self.sync_sheet_scopes_into_doc();
+                            self.is_dirty = true;
+                            self.geo_candidates.clear();
+                            self.geo_scanned_for = None;
+                            self.status_text = format!(
+                                "已框选分幅「{name}」（{:.1}×{:.1}m）：几何识别/自动算量只算此范围；在分幅栏填楼层与层高后算量",
+                                (bounds.2 - bounds.0) * scale,
+                                (bounds.3 - bounds.1) * scale
+                            );
+                        } else {
+                            self.status_text = "分幅框选范围太小（<1m），请拖拽框住一幅平面".into();
+                        }
+                        self.rerender_cad_preview();
+                    }
+                } else if was_drag {
                     self.rerender_cad_preview(); // 松手全量渲染（徽章/抗锯齿恢复）
                 } else {
                     self.pick_cad_at(sx, sy);
@@ -5184,6 +5513,9 @@ impl Component for GcspApp {
                     CadTool::BlockExclude => {
                         "工具：图块排除（点图块实例排除/恢复，计数按有效数入表）".into()
                     }
+                    CadTool::ScopeSelect => {
+                        "工具：分幅框选（拖拽框住一幅平面，识别/算量只算框内）".into()
+                    }
                 };
             }
             AppMsg::ClearPendingMeasure => {
@@ -5769,7 +6101,16 @@ impl Component for GcspApp {
                 self.rerender_cad_preview();
                 self.recalc_cache();
                 self.status_text = format!(
-                    "重导 [{d_id}] 完成：{changed_cnt} 条量测变化（右侧/汇总页看旧/新/差额），{held_cnt} 条因人工覆盖/锁定保留旧值待确认，{unrecomputed} 条未能自动重算保留旧值"
+                    "重导 [{d_id}] 完成：{changed_cnt} 条量测变化（右侧/汇总页看旧/新/差额），{held_cnt} 条因人工覆盖/锁定保留旧值待确认，{unrecomputed} 条未能自动重算保留旧值{}",
+                    // 同图重导沿用原分幅范围；新版图纸坐标若移位须复核/重新分幅
+                    if self.sheet_scopes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "；原 {} 幅分幅沿用旧范围，请复核青框位置，移位时重新自动分幅",
+                            self.sheet_scopes.len()
+                        )
+                    }
                 );
             }
             AppMsg::CadReimportLoaded(Err(e)) => {
@@ -7485,7 +7826,7 @@ impl Component for GcspApp {
                                 btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg))
                                     .content(btn_txt("图层指认", pal.text_acc))
                                     .on_click(context.message(AppMsg::OpenLayerAssign)).into());
-                                for tool in [CadTool::Pick, CadTool::MeasureLength, CadTool::MeasureArea, CadTool::MeasurePolygon, CadTool::BlockExclude] {
+                                for tool in [CadTool::Pick, CadTool::MeasureLength, CadTool::MeasureArea, CadTool::MeasurePolygon, CadTool::BlockExclude, CadTool::ScopeSelect] {
                                     let active = self.cad_tool == tool;
                                     btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
                                         .content(btn_txt(tool.label(), if active { pal.text_acc } else { pal.text_pri }))
@@ -7610,7 +7951,31 @@ impl Component for GcspApp {
                                 }
                                 btns
                             }),
-                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色。操作：滚轮以光标为中心缩放、拖拽平移、双击放大、点击徽章选中闭合环；点画布后快捷键 +/- 缩放、0 复位、F 主体、方向键平移。").foreground(fg_mut.clone()).font_size(11.5),
+                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
+                                // beta.17 分幅栏：自动分幅/选幅/楼层层高/复核着色
+                                let mut btns: Vec<View> = vec![
+                                    TextBlock::new().text("分幅:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
+                                    Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("自动分幅", pal.text_acc)).on_click(context.message(AppMsg::DetectSheetScopes)).into(),
+                                    Button::new().background(Brush::Solid(if self.active_scope.is_none() { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("整图", if self.active_scope.is_none() { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectSheetScope(None))).into(),
+                                ];
+                                for (i, sc) in self.sheet_scopes.iter().enumerate() {
+                                    let active = self.active_scope == Some(i);
+                                    btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
+                                        .content(btn_txt(&format!("{}{}", sc.name, if sc.floor.is_empty() { String::new() } else { format!("({})", sc.floor) }), if active { pal.text_acc } else { pal.text_pri }))
+                                        .on_click(context.message(AppMsg::SelectSheetScope(Some(i)))).into());
+                                }
+                                if self.active_scope.is_some() {
+                                    btns.push(TextBlock::new().text("楼层").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
+                                    btns.push(themed_text_box(&pal).placeholder_text("如1F").text(self.scope_floor_input.as_str()).on_text_changed(context.callback(msg_scope_floor)).width(64.0).into());
+                                    btns.push(TextBlock::new().text("层高m").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
+                                    btns.push(themed_text_box(&pal).placeholder_text("如3.0").text(self.scope_height_input.as_str()).on_text_changed(context.callback(msg_scope_height)).width(64.0).into());
+                                }
+                                btns.push(Button::new().background(Brush::Solid(if self.review_coloring { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .content(btn_txt(if self.review_coloring { "复核着色:开(未认领标红)" } else { "复核着色:关" }, if self.review_coloring { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::ToggleReviewColoring)).into());
+                                btns
+                            }),
+                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、拖拽平移、双击放大、点击徽章选中闭合环；点画布后快捷键 +/- 缩放、0 复位、F 主体、方向键平移。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
                         )),
                     ).grid_row(0);
 

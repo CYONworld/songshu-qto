@@ -14,6 +14,7 @@ mod pdf;
 mod proxy;
 pub mod rebar;
 pub mod room_face;
+pub mod sheet_scope;
 mod tile_cache;
 mod underlay;
 pub mod wall_network;
@@ -34,6 +35,10 @@ pub use pdf::{
 pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
 pub use room_face::{RoomFace, detect_room_faces};
+pub use sheet_scope::{
+    SheetScope, SheetScopeSource, detect_sheet_frames, filter_doc_to_scope,
+    unclaimed_wall_primitives,
+};
 pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};
 
 /// 一条可计量/可绘制图元（图纸原始坐标）。
@@ -2611,7 +2616,7 @@ fn badge_visibility_for(
 }
 
 /// 渲染选项：focus_bounds 有值时画布缩放定位到该范围（闭合环/图层/全图）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CadRenderOptions {
     pub zoom: f64,
     pub pan_x_frac: f64,
@@ -2642,6 +2647,39 @@ pub struct CadRenderOptions {
     pub manual_points: Vec<(f64, f64)>,
     /// 描面积闭合：true 时末点回连首点且多边形半透明填充
     pub manual_closed: bool,
+    /// beta.17 复核着色开关：true=构件按类别着色+未认领墙线标红；
+    /// false=按图元原始 ACI 颜色绘制。默认 true（与既有行为一致）。
+    pub review_coloring: bool,
+    /// 未被任何墙候选认领的墙层图元下标（复核着色标红，见
+    /// sheet_scope::unclaimed_wall_primitives）；空=不标红。
+    pub unclaimed_prims: std::collections::HashSet<usize>,
+    /// 当前分幅范围框（图纸坐标）：画布画青色虚线框示意算量范围。
+    pub scope_bounds: Option<(f64, f64, f64, f64)>,
+}
+
+impl Default for CadRenderOptions {
+    fn default() -> Self {
+        Self {
+            zoom: 0.0,
+            pan_x_frac: 0.0,
+            pan_y_frac: 0.0,
+            highlight_layer: None,
+            focus_bounds: None,
+            selected_region: None,
+            hover_region: None,
+            show_region_badges: false,
+            badge_mode: BadgeMode::Auto,
+            category_filter: None,
+            fast_preview: false,
+            rebar_markers: Vec::new(),
+            rebar_selected: None,
+            manual_points: Vec::new(),
+            manual_closed: false,
+            review_coloring: true,
+            unclaimed_prims: std::collections::HashSet::new(),
+            scope_bounds: None,
+        }
+    }
 }
 
 /// 画布变换：返回 (scale, 世界中心)；渲染与点击反算共用，保证坐标一致
@@ -2722,6 +2760,9 @@ pub fn render_cad_preview_png(
         rebar_selected: None,
         manual_points: Vec::new(),
         manual_closed: false,
+        review_coloring: true,
+        unclaimed_prims: HashSet::new(),
+        scope_bounds: None,
     };
     render_cad_preview_png_ex(doc, out_png, width, height, &opts)
 }
@@ -2999,6 +3040,32 @@ fn render_cad_pixmap(
     }
     // beta.12 手动描量标记（最上层）：顶点圆点 + 连线 + 闭合半透明填充
     draw_manual_points(&mut pixmap, opts, &to_s);
+    // beta.17 分幅范围框：青色粗框示意当前算量范围
+    if let Some(b) = opts.scope_bounds {
+        let (x0, y1) = to_s(b.0, b.1);
+        let (x1, y0) = to_s(b.2, b.3);
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y0);
+        pb.line_to(x1, y1);
+        pb.line_to(x0, y1);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba8(34, 211, 238, 255));
+            paint.anti_alias = true;
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &tiny_skia::Stroke {
+                    width: 2.6,
+                    ..Default::default()
+                },
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
     Ok(pixmap)
 }
 

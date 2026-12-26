@@ -248,6 +248,14 @@ fn style_hash(doc: &CadDocument, opts: &CadRenderOptions) -> u64 {
         Some(cat) => 1 + cat as u64,
     });
     h.mix(opts.fast_preview as u64);
+    h.mix(opts.review_coloring as u64);
+    // 未认领标红集合入哈希：集合变化必须失效块缓存
+    let mut un: Vec<usize> = opts.unclaimed_prims.iter().copied().collect();
+    un.sort_unstable();
+    h.mix(un.len() as u64);
+    for i in un {
+        h.mix(i as u64 + 1);
+    }
     h.finish()
 }
 
@@ -316,8 +324,12 @@ fn prim_style(
     is_hl: bool,
     filtered_out: bool,
     highlight_active: bool,
+    review_coloring: bool,
+    unclaimed: bool,
 ) -> PrimStyle {
-    let (r, g, b, alpha, width) = if is_hl {
+    let (r, g, b, alpha, width) = if unclaimed && review_coloring {
+        (248, 48, 48, 255, 3.2) // 复核标红：未被任何构件认领的墙层线条
+    } else if is_hl {
         (251, 191, 36, 255, 3.6) // 琥珀金高亮所追溯图层
     } else if filtered_out {
         let (r0, g0, b0) = cat.color_rgb();
@@ -325,6 +337,10 @@ fn prim_style(
     } else if highlight_active {
         let (r0, g0, b0) = cat.color_rgb();
         (r0, g0, b0, 110, 1.0)
+    } else if !review_coloring {
+        // 复核着色关：按图元原始 ACI 颜色绘制
+        let (a, bb, c) = aci_to_rgba(color_idx);
+        (a, bb, c, 220, 1.4)
     } else {
         let (r0, g0, b0) = cat.color_rgb();
         match cat {
@@ -536,7 +552,7 @@ fn draw_static_direct(
             (canvas_center.1 - (wy - center.1) * scale) as f32,
         )
     };
-    for prim in &doc.primitives {
+    for (prim_idx, prim) in doc.primitives.iter().enumerate() {
         let (layer, color_idx) = prim_layer_color(prim);
         if !visible_layers.contains(layer) {
             continue;
@@ -553,6 +569,8 @@ fn draw_static_direct(
             is_hl,
             filtered_out,
             highlight_layer.is_some(),
+            opts.review_coloring,
+            opts.unclaimed_prims.contains(&prim_idx),
         );
         draw_primitive(pixmap, prim, &style, opts.fast_preview, &to_s);
     }
@@ -839,7 +857,7 @@ fn render_missing_rect(
             (TILE_PAD as f64 + (top - wy) * tier_scale) as f32,
         )
     };
-    for (prim, bbox) in doc.primitives.iter().zip(state.bboxes.iter()) {
+    for (prim_idx, (prim, bbox)) in doc.primitives.iter().zip(state.bboxes.iter()).enumerate() {
         let Some(bb) = bbox else { continue };
         // 包围盒预裁剪：与矩形范围（含描边余量）不交的图元不建路径。
         // 描边半宽最大 1.4px（基础着色），边距 4px 已覆盖。
@@ -856,7 +874,15 @@ fn render_missing_rect(
             .unwrap_or(ComponentCategory::Other);
         let filtered_out = opts.category_filter.map(|f| f != cat).unwrap_or(false);
         // 基础着色：无高亮（高亮走动态叠加层）
-        let mut style = prim_style(cat, color_idx, false, filtered_out, false);
+        let mut style = prim_style(
+            cat,
+            color_idx,
+            false,
+            filtered_out,
+            false,
+            opts.review_coloring,
+            opts.unclaimed_prims.contains(&prim_idx),
+        );
         // tiny-skia 把线宽 <=1.0 的抗锯齿描边当 hairline 走增量步进光栅化，
         // 其相位取决于线段被离屏边界裁剪的起点：同一条浅斜轴线在相邻块里
         // 会错位约 0.5px、在块边界形成折角（实测）。块内把 hairline 线宽
@@ -968,7 +994,7 @@ fn draw_highlight_overlay(
         .get(highlight_layer)
         .copied()
         .unwrap_or(ComponentCategory::Other);
-    let style = prim_style(cat, 7, true, false, true);
+    let style = prim_style(cat, 7, true, false, true, true, false);
     // 视口世界范围（外扩描边余量）做包围盒裁剪
     let margin = 48.0 / scale;
     let view = (

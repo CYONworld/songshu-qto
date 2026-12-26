@@ -193,6 +193,37 @@ pub struct SavedCadDrawing {
     /// 版本/版次（如 "A" / "第2版"）
     #[serde(default)]
     pub revision: String,
+    /// 本图纸的分幅清单（评审步骤7：图框分幅/聚类/框选，每幅含
+    /// 楼层与层高）；分幅属于具体图纸，随该图纸存入 .gcsp，
+    /// 重开工程/切回该图纸时恢复，不与其他图纸串幅。旧文件默认空。
+    #[serde(default)]
+    pub sheet_scopes: Vec<SheetScopeRecord>,
+    /// 当前选定分幅下标（None=整图算量），随工程保存一并恢复；
+    /// 旧文件默认 None。恢复时须校验下标在 sheet_scopes 范围内。
+    #[serde(default)]
+    pub active_sheet_scope: Option<usize>,
+}
+
+/// 一条分幅记录（随所属图纸存入 .gcsp，见 SavedCadDrawing.sheet_scopes）。
+/// 与 gcsp-cad 的 SheetScope 一一对应；core 不依赖 cad，故 source 存
+/// 中文来源标签（"图框分幅"/"自动聚类"/"框选"，同 LayerAssignmentRecord
+/// 以中文类别名解耦的先例），由 app 层在两者间转换。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SheetScopeRecord {
+    #[serde(default)]
+    pub name: String,
+    /// 图纸原始坐标范围 (min_x, min_y, max_x, max_y)
+    #[serde(default)]
+    pub bounds: (f64, f64, f64, f64),
+    /// 该幅指定楼层（如 "1F"），空=未指定，沿用图纸楼层
+    #[serde(default)]
+    pub floor: String,
+    /// 该幅指定层高（米），None=沿用工程参数层高
+    #[serde(default)]
+    pub storey_height_m: Option<f64>,
+    /// 来源标签："图框分幅" / "自动聚类" / "框选"
+    #[serde(default)]
+    pub source: String,
 }
 
 impl SavedCadDrawing {
@@ -1490,6 +1521,68 @@ mod tests {
         assert_eq!(doc.rows[1].item_feature, "");
         assert_eq!(doc.drawings[0].building, "");
         assert_eq!(doc.drawings[0].meta_label(), "一层平面");
+        // 旧文件无分幅字段：分幅清单为空、未选定分幅（整图），不报错
+        assert!(doc.drawings[0].sheet_scopes.is_empty(), "旧文件分幅默认空");
+        assert_eq!(doc.drawings[0].active_sheet_scope, None);
+    }
+
+    #[test]
+    fn sheet_scopes_roundtrip_per_drawing() {
+        // 分幅随所属图纸保存：两张图纸各带分幅清单与选定下标，
+        // .gcsp 往返后完整恢复且不串幅（名称/bounds/楼层/层高/来源全保留）
+        let mut doc = ProjectDoc::default();
+        doc.drawings.push(SavedCadDrawing {
+            id: "D01".into(),
+            name: "多层平面".into(),
+            sheet_scopes: vec![
+                SheetScopeRecord {
+                    name: "分幅1".into(),
+                    bounds: (500.0, 500.0, 15500.0, 10500.0),
+                    floor: "1F".into(),
+                    storey_height_m: Some(3.6),
+                    source: "图框分幅".into(),
+                },
+                SheetScopeRecord {
+                    name: "框选2".into(),
+                    bounds: (20500.0, 500.0, 35500.0, 10500.0),
+                    floor: "2F".into(),
+                    storey_height_m: None,
+                    source: "框选".into(),
+                },
+            ],
+            active_sheet_scope: Some(1),
+            ..Default::default()
+        });
+        doc.drawings.push(SavedCadDrawing {
+            id: "D02".into(),
+            name: "详图".into(),
+            sheet_scopes: vec![SheetScopeRecord {
+                name: "分幅1".into(),
+                bounds: (0.0, 0.0, 8000.0, 6000.0),
+                floor: String::new(),
+                storey_height_m: Some(3.0),
+                source: "自动聚类".into(),
+            }],
+            active_sheet_scope: None,
+            ..Default::default()
+        });
+        let txt = serde_json::to_string(&doc).unwrap();
+        let back = ProjectDoc::from_json_str(&txt).unwrap();
+        assert_eq!(back.drawings[0].sheet_scopes, doc.drawings[0].sheet_scopes);
+        assert_eq!(back.drawings[0].active_sheet_scope, Some(1));
+        assert_eq!(back.drawings[1].sheet_scopes, doc.drawings[1].sheet_scopes);
+        assert_eq!(back.drawings[1].active_sheet_scope, None);
+        // 分幅记录字段缺省（手工改过的 .gcsp）也能读，缺项取默认
+        let partial = r#"{"schema_version":2,"project_name":"x","expr_decimals":4,
+            "total_decimals":3,"rows":[],"drawings":[{"id":"D01","name":"图",
+            "source_sha256":"","unit_mm_to_m":true,"payload_json":"{}",
+            "sheet_scopes":[{"name":"分幅1","bounds":[0.0,0.0,10.0,20.0]}],
+            "active_sheet_scope":0}]}"#;
+        let doc = ProjectDoc::from_json_str(partial).expect("分幅字段缺省应可加载");
+        assert_eq!(doc.drawings[0].sheet_scopes[0].floor, "");
+        assert_eq!(doc.drawings[0].sheet_scopes[0].storey_height_m, None);
+        assert_eq!(doc.drawings[0].sheet_scopes[0].source, "");
+        assert_eq!(doc.drawings[0].active_sheet_scope, Some(0));
     }
 
     #[test]
@@ -1541,6 +1634,8 @@ mod tests {
             discipline: "建筑".into(),
             sheet_no: "建施-101".into(),
             revision: "A".into(),
+            sheet_scopes: Vec::new(),
+            active_sheet_scope: None,
         });
         let txt = serde_json::to_string(&doc).unwrap();
         let back = ProjectDoc::from_json_str(&txt).unwrap();
