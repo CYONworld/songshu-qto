@@ -54,10 +54,47 @@ enum Token {
 }
 
 pub fn preprocess_formula(raw: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(raw.len());
+    // beta.22 输入容错：全角数字/字母运算符、x 当乘号、首尾等号
+    // （如「２x３＝」「=2*3」）自动转换，不再报错。x/X 仅当左侧是
+    // 数字/右括号/% 且右侧是数字/左括号时才作乘号，变量名含 x
+    // （如 max、x1）不受影响。
+    let chars: Vec<char> = raw.chars().collect();
+    let mut normalized = String::with_capacity(raw.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        let prev = normalized.chars().last();
+        let next = chars.get(i + 1).copied();
+        let mapped = match ch {
+            '０'..='９' => char::from_u32(ch as u32 - '０' as u32 + '0' as u32).unwrap(),
+            '＊' => '*',
+            '／' => '/',
+            '＾' => '^',
+            '％' => '%',
+            '（' => '(',
+            '）' => ')',
+            '＋' => '+',
+            '－' => '-',
+            '＝' => '=',
+            'ｘ' | 'Ｘ' => 'x',
+            'x' | 'X'
+                if prev.is_some_and(|c| c.is_ascii_digit() || c == ')' || c == '%')
+                    && next.is_some_and(|c| {
+                        c.is_ascii_digit() || ('０'..='９').contains(&c) || c == '(' || c == '（'
+                    }) =>
+            {
+                '*'
+            }
+            c => c,
+        };
+        normalized.push(mapped);
+    }
+    let trimmed = normalized
+        .trim()
+        .trim_start_matches('=')
+        .trim_end_matches('=');
+    let mut out = String::with_capacity(trimmed.len());
     let mut comment_end: Option<char> = None;
 
-    for ch in raw.chars() {
+    for ch in trimmed.chars() {
         if let Some(end_ch) = comment_end {
             if ch == end_ch {
                 comment_end = None;
@@ -1070,5 +1107,24 @@ mod completion_tests {
         let (out, cur) = apply_completion("2*", 999, "MAX");
         assert_eq!(out, "2*MAX");
         assert_eq!(cur, 5);
+    }
+
+    #[test]
+    fn tolerant_input_fullwidth_x_and_trailing_eq() {
+        // beta.22：全角数字、x 乘号、尾等号、首等号自动转换
+        for (raw, want) in [
+            ("２x３＝", 6.0),
+            ("2*3=", 6.0),
+            ("=2X3", 6.0),
+            ("（２＋３）x４", 20.0),
+        ] {
+            let ast = parse_formula(raw).unwrap().unwrap();
+            assert_eq!(eval_expr(&ast, &HashMap::new()).unwrap(), want, "{raw}");
+        }
+        // 变量名含 x 不误转
+        let mut vars = HashMap::new();
+        vars.insert("x1".to_string(), 5.0);
+        let ast = parse_formula("x1*2").unwrap().unwrap();
+        assert_eq!(eval_expr(&ast, &vars).unwrap(), 10.0);
     }
 }
