@@ -63,8 +63,10 @@ pub struct RoomRowsResult {
 
 /// 由房间闭合环生成地面/踢脚/墙面三行公式数据：
 /// - 地面：`面积id[房间面积]`（m²）
-/// - 踢脚：`(周长id[房间周长]-门洞宽[扣门洞宽])*踢脚高[踢脚高]`（m²，门洞宽为 0 时不扣）
-/// - 墙面：`周长id[房间周长]*层高[层高]`，有洞口量测时 `-洞口id[扣洞口:…]`（m²）
+/// - 踢脚：`MAX(0,(周长id[房间周长]-门洞宽[扣门洞宽])*踢脚高[踢脚高])`
+///   （m²，门洞宽为 0 时不扣；下限 0 防门洞宽超周长出负量）
+/// - 墙面：`MAX(0,周长id[房间周长]*层高[层高]-洞口id[扣洞口:…])`
+///   （m²，下限 0 防洞口超墙面出负量）
 pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResult, String> {
     let room = input.room_name.trim();
     if room.is_empty() {
@@ -124,7 +126,7 @@ pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResul
         level,
         Specialty::Decoration,
         format!("{room}踢脚线"),
-        format!("{skirting_base}*{skirting_expr}[踢脚高]"),
+        format!("MAX(0,{skirting_base}*{skirting_expr}[踢脚高])"),
         "m²",
         format!("房间闭合环联动（{}）", peri.label),
         peri,
@@ -139,6 +141,7 @@ pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResul
     if let Some(op) = &input.wall_opening_measurement {
         wall_formula = format!("({wall_formula}-{}[扣洞口:{}])", op.id, short(&op.label));
     }
+    let wall_formula = format!("MAX(0,{wall_formula})");
     let mut wall_row = CalcRow::item_from_measurement(
         level,
         Specialty::Decoration,
@@ -164,12 +167,13 @@ pub fn build_room_rows(level: u8, input: &RoomLinkInput) -> Result<RoomRowsResul
         .skirting_height_m
         .map(|h| (peri.raw_value - input.door_width_m).max(0.0) * h);
     let wall_area = input.storey_height_m.map(|h| {
-        peri.raw_value * h
+        (peri.raw_value * h
             - input
                 .wall_opening_measurement
                 .as_ref()
                 .map(|op| op.raw_value)
-                .unwrap_or(0.0)
+                .unwrap_or(0.0))
+        .max(0.0)
     });
 
     Ok(RoomRowsResult {
@@ -343,5 +347,23 @@ mod tests {
         assert!(build_room_rows(1, &RoomLinkInput::new("客厅", area, peri.clone())).is_err());
         let area = meas("D01_M101", MeasureKind::Area, 22.68, "m²", "x");
         assert!(build_room_rows(1, &RoomLinkInput::new(" ", area, peri)).is_err());
+    }
+
+    #[test]
+    fn room_wall_skirting_formulas_floor_zero() {
+        // 洞口/门洞宽超量时墙面/踢脚公式 MAX(0,...) 下限 0、预览不为负
+        let area = meas("D01_M101", MeasureKind::Area, 12.0, "m²", "面积");
+        let peri = meas("D01_M102", MeasureKind::Length, 4.0, "m", "周长");
+        let opening = meas("D01_M110", MeasureKind::Area, 99.0, "m²", "洞口");
+        let mut input = RoomLinkInput::new("客厅", area, peri);
+        input.door_width_m = 99.0;
+        input.wall_opening_measurement = Some(opening);
+        input.storey_height_m = Some(3.0);
+        input.skirting_height_m = Some(0.1);
+        let res = build_room_rows(2, &input).unwrap();
+        assert!(res.rows[ROOM_ROW_SKIRTING].formula.starts_with("MAX(0,"));
+        assert!(res.rows[ROOM_ROW_WALL].formula.starts_with("MAX(0,"));
+        assert_eq!(res.skirting_area_m2, Some(0.0));
+        assert_eq!(res.wall_area_m2, Some(0.0));
     }
 }

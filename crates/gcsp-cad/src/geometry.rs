@@ -17,7 +17,11 @@
 //!   平行线判楼梯踏步/填充不判墙（双线同属墙图层时豁免）；同一线段
 //!   的同一区间只能被一个墙/双线窗候选使用（按置信度贪心占用，
 //!   不重叠区间可复用）；墙厚须落在常用值 ±15mm 内才有加成，容差外
-//!   显著降置信度到默认勾选阈值（0.60）以下，候选保留供人工核对。
+//!   显著降置信度到默认勾选阈值（0.60）以下，候选保留供人工核对；
+//!   墙厚分组归并另按最近常用厚 ≤30mm（270→250、320→300）并在
+//!   标签标「待核对」，远离常用厚保留原厚同样标待核对；单段墙长
+//!   >60m 疑轴线/图框长线，置信度封顶 0.55 不默认勾选；轴线/图框
+//!   图层（AXIS/GRID/DOTE/图框/边框/BORDER 等）不判墙。
 //! - 柱：闭合四边形/矩形环（边长 0.2–1.5m）、四条直线围成的矩形、
 //!   直径 0.2–1.5m 的圆、以及同尺寸范围的闭合环（ClosedRegionItem）。
 //!   家具/楼梯等明确非结构图层上的矩形不判柱；图层未知（未吻合柱
@@ -263,9 +267,17 @@ pub const DEFAULT_CHECK_CONFIDENCE: f64 = 0.60;
 /// 常用墙厚（米）：100/120/180/200/240/250/300/370mm。
 pub(crate) const COMMON_WALL_THICKNESS_M: [f64; 8] =
     [0.100, 0.120, 0.180, 0.200, 0.240, 0.250, 0.300, 0.370];
-/// 常用墙厚容差 ±15mm（绘图取整/粉刷层线等小偏差可容忍；
-/// 150mm、330mm 等非常用厚度距最近常用值 30mm 以上，落在容差外）。
+/// 常用墙厚置信容差 ±15mm（绘图取整等小偏差可容忍；270/320mm
+/// 距最近常用厚 20mm，置信上仍属非常用厚，不给加成）。
 const WALL_THICKNESS_TOL_M: f64 = 0.015;
+/// 墙厚分组归并容差 30mm：距最近常用厚 ≤30mm 归并该常用厚
+/// （270→250、320→300，等距取较小者——量测厚常含粉刷层），
+/// 远离常用厚保留原厚；两种情况标签均标「待核对」。
+const WALL_THICKNESS_SNAP_TOL_MM: i64 = 30;
+/// 单段墙长合理上限（米）：超过疑轴线/图框长线被误判，
+/// 置信度封顶到默认勾选阈值以下，候选保留供人工核对。
+pub const WALL_MAX_PLAUSIBLE_LENGTH_M: f64 = 60.0;
+const WALL_LONG_SEGMENT_CONF_CAP: f64 = 0.55;
 
 fn is_common_wall_thickness(thickness_m: f64) -> bool {
     COMMON_WALL_THICKNESS_M
@@ -273,18 +285,67 @@ fn is_common_wall_thickness(thickness_m: f64) -> bool {
         .any(|&t| (thickness_m - t).abs() <= WALL_THICKNESS_TOL_M)
 }
 
-/// 墙厚归整：落在常用墙厚 ±15mm 内时归整到该常用值（如 238mm→240mm），
-/// 否则归整到厘米（如 150mm 保持 0.15）。墙网络按墙厚分组汇总用。
+/// 最近常用墙厚（mm）及距离：等距取较小者。
+fn nearest_common_wall_thickness_mm(raw_mm: i64) -> (i64, i64) {
+    let mut nearest = (COMMON_WALL_THICKNESS_M[0] * 1000.0).round() as i64;
+    let mut nearest_diff = (raw_mm - nearest).abs();
+    for &t in &COMMON_WALL_THICKNESS_M[1..] {
+        let t_mm = (t * 1000.0).round() as i64;
+        let diff = (raw_mm - t_mm).abs();
+        if diff < nearest_diff {
+            nearest = t_mm;
+            nearest_diff = diff;
+        }
+    }
+    (nearest, nearest_diff)
+}
+
+/// 墙厚归并：距最近常用厚 ≤30mm 时归并到该常用值（270→250、
+/// 320→300、238→240），远离常用厚归整到厘米保留原厚
+/// （如 335mm 保持 0.34）。墙网络按墙厚分组汇总用；归并/保留
+/// 原厚的待核对说明见候选标签（[`annotate_wall_candidate`]）。
 pub(crate) fn snap_wall_thickness_m(thickness_m: f64) -> f64 {
     if !thickness_m.is_finite() || thickness_m <= 0.0 {
         return 0.24;
     }
-    for &t in &COMMON_WALL_THICKNESS_M {
-        if (thickness_m - t).abs() <= WALL_THICKNESS_TOL_M {
-            return t;
+    let raw_mm = (thickness_m * 1000.0).round() as i64;
+    let (nearest_mm, diff_mm) = nearest_common_wall_thickness_mm(raw_mm);
+    if diff_mm <= WALL_THICKNESS_SNAP_TOL_MM {
+        nearest_mm as f64 / 1000.0
+    } else {
+        (thickness_m * 100.0).round() / 100.0
+    }
+}
+
+/// 墙候选合理性标注（幂等）：单段 >60m 封顶置信度不默认勾选并
+/// 标疑轴线/图框长线；墙厚归并/远离常用厚标待核对。生成时与
+/// 共线合并后各跑一遍（合并标签会重写，故合并后须再标注）。
+fn annotate_wall_candidate(c: &mut GeoCandidate) {
+    if c.kind != GeoKind::Wall {
+        return;
+    }
+    if c.length_m > WALL_MAX_PLAUSIBLE_LENGTH_M {
+        c.confidence = c.confidence.min(WALL_LONG_SEGMENT_CONF_CAP);
+        if !c.label.contains("超长段") {
+            c.label.push_str(&format!(
+                "·超长段{:.1}m>60m疑轴线/图框长线，待核对不默认勾选",
+                c.length_m
+            ));
         }
     }
-    (thickness_m * 100.0).round() / 100.0
+    if c.width_m.is_finite() && c.width_m > 0.0 {
+        let raw_mm = (c.width_m * 1000.0).round() as i64;
+        let (nearest_mm, diff_mm) = nearest_common_wall_thickness_mm(raw_mm);
+        if diff_mm > 0 && diff_mm <= WALL_THICKNESS_SNAP_TOL_MM {
+            if !c.label.contains("归并") {
+                c.label
+                    .push_str(&format!("·墙厚{raw_mm}mm归并{nearest_mm}mm待核对"));
+            }
+        } else if diff_mm > WALL_THICKNESS_SNAP_TOL_MM && !c.label.contains("非常用厚") {
+            c.label
+                .push_str(&format!("·墙厚{raw_mm}mm非常用厚保留原厚待核对"));
+        }
+    }
 }
 
 /// 图纸比例（图纸单位→米），异常时按 mm 图纸兜底 0.001，
@@ -357,7 +418,8 @@ pub fn confidence_band(conf: f64) -> &'static str {
 /// - 置信度 <0.35 的噪声候选直接剔除（图层冲突压到下限的误判）；
 /// - 柱/门/窗面积（area_m2 与 bounds 面积取大者）>1000m² 剔除
 ///   （多半是图框/场地边界被误判，或比例错误时的巨型环）；
-/// - 墙长 >200m 剔除（单段墙不可能，多半是轴线/图框双线误判）。
+/// - 墙长 >200m 剔除（单段墙不可能，多半是轴线/图框双线误判）；
+///   60–200m 不剔除但置信封顶不默认勾选（见 `annotate_wall_candidate`）。
 fn candidate_is_plausible(c: &GeoCandidate, scale: f64) -> bool {
     if !c.confidence.is_finite() || c.confidence < 0.35 {
         return false;
@@ -438,13 +500,47 @@ fn polygon_area(pts: &[Pt]) -> f64 {
     (s / 2.0).abs()
 }
 
-/// 图层是否排除在几何识别外：轴线/标注类别或非可计量语义。
+/// 轴线/图框图层：这类图层的长线不判墙（也不参与其他几何识别）。
+/// 在 `classify_layer_category` 的轴线/标注类别之外补天正/常见
+/// 命名：DOTE（天正轴线）、边框/图幅、BORDER、定位轴、中心线层。
+fn is_axis_or_frame_layer(layer: &str) -> bool {
+    const CN: &[&str] = &[
+        "轴线",
+        "轴网",
+        "轴号",
+        "定位轴",
+        "图框",
+        "边框",
+        "图幅",
+        "幅框",
+    ];
+    if CN.iter().any(|k| layer.contains(k)) {
+        return true;
+    }
+    let up = layer.to_ascii_uppercase();
+    [
+        "AXIS",
+        "GRID",
+        "FRAME",
+        "BORDER",
+        "TITLEBLOCK",
+        "DOTE",
+        "CENTERLINE",
+        "CENTRELINE",
+    ]
+    .iter()
+    .any(|k| up.contains(k))
+}
+
+/// 图层是否排除在几何识别外：轴线/图框/标注类别或非可计量语义。
 /// 这是唯一用到图层名做「排除」的地方，识别本身不看图层名。
 fn layer_excluded(doc: &CadDocument, layer: &str) -> bool {
-    if matches!(
-        classify_layer_category(layer),
-        ComponentCategory::Axis | ComponentCategory::Annotation
-    ) {
+    if is_axis_or_frame_layer(layer)
+        || matches!(
+            classify_layer_category(layer),
+            ComponentCategory::Axis | ComponentCategory::Annotation
+        )
+    {
         return true;
     }
     matches!(
@@ -507,7 +603,7 @@ fn make_candidate(
     } else {
         label
     };
-    GeoCandidate {
+    let mut cand = GeoCandidate {
         kind,
         confidence,
         center: (center_m.0 / scale, center_m.1 / scale),
@@ -528,7 +624,10 @@ fn make_candidate(
         spec_code: None,
         spec_width_mm: None,
         spec_height_mm: None,
-    }
+    };
+    // 墙段长度/墙厚合理性：超长封顶不默认勾选、归并待核对
+    annotate_wall_candidate(&mut cand);
+    cand
 }
 
 /// 沿方向 dir（单位向量）以 center 为中点、长 length 的两端（米制）：
@@ -2386,11 +2485,16 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
         .into_iter()
         .filter(|c| candidate_is_plausible(c, scale))
         .collect();
-    // 先跨类抑制，再共线合并碎墙段，合并后重新合理性过滤 + 同类去重
+    // 先跨类抑制，再共线合并碎墙段，合并后重新合理性过滤 + 同类去重；
+    // 合并段同样跑墙段标注（合并后单段 >60m 也封顶不默认勾选）
     let merged = merge_collinear_walls(suppress_cross_kind(cands, scale), scale);
     let merged: Vec<GeoCandidate> = merged
         .into_iter()
         .filter(|c| candidate_is_plausible(c, scale))
+        .map(|mut c| {
+            annotate_wall_candidate(&mut c);
+            c
+        })
         .collect();
     let mut out = dedupe_candidates(merged, scale);
     out.sort_by(|a, b| {
@@ -3226,6 +3330,120 @@ mod tests {
                 walls[0].confidence
             );
         }
+    }
+
+    #[test]
+    fn wall_thickness_snap_30mm_and_label_note() {
+        // 分组归并 ≤30mm：270→250、320→300、220 等距取小→200；
+        // 335 远离常用厚保留原厚（厘米归整 0.34）
+        assert_eq!(snap_wall_thickness_m(0.27), 0.25);
+        assert_eq!(snap_wall_thickness_m(0.32), 0.30);
+        assert_eq!(snap_wall_thickness_m(0.22), 0.20);
+        assert_eq!(snap_wall_thickness_m(0.24), 0.24);
+        assert!((snap_wall_thickness_m(0.335) - 0.34).abs() < 1e-9);
+        // 候选标签标归并待核对（墙图层 270 双线）
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("A-WALL", 0.0, 0.0, 3600.0, 0.0),
+                line("A-WALL", 0.0, 270.0, 3600.0, 270.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            walls[0].label.contains("墙厚270mm归并250mm待核对"),
+            "{}",
+            walls[0].label
+        );
+    }
+
+    #[test]
+    fn long_wall_segment_not_default_checked() {
+        // 单段 70m 双线（墙图层、常用墙厚）：疑轴线/图框长线，
+        // 候选保留但置信封顶 <0.60 不默认勾选，标签明示
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("A-WALL", 0.0, 0.0, 70000.0, 0.0),
+                line("A-WALL", 0.0, 240.0, 70000.0, 240.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!((walls[0].length_m - 70.0).abs() < 1e-6);
+        assert!(
+            walls[0].confidence < DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            walls[0].confidence
+        );
+        assert!(walls[0].label.contains("超长段"), "{}", walls[0].label);
+        assert!(
+            walls[0].label.contains("疑轴线/图框长线"),
+            "{}",
+            walls[0].label
+        );
+
+        // 恰 60m 不封顶（>60 才疑长线），墙图层常用厚正常默认勾选
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("A-WALL", 0.0, 0.0, 60000.0, 0.0),
+                line("A-WALL", 0.0, 240.0, 60000.0, 240.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(
+            walls[0].confidence >= DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            walls[0].confidence
+        );
+        assert!(!walls[0].label.contains("超长段"), "{}", walls[0].label);
+    }
+
+    #[test]
+    fn axis_and_frame_layers_not_walls() {
+        // 轴线/图框层双线（间距恰墙厚）不判墙：中文/天正/英文命名
+        for layer in [
+            "轴线",
+            "定位轴线",
+            "图框",
+            "边框线",
+            "A-AXIS",
+            "GRID",
+            "DOTE",
+            "BORDER",
+            "TITLEBLOCK",
+        ] {
+            assert!(is_axis_or_frame_layer(layer), "{layer}");
+            let doc = make_doc(
+                0.001,
+                vec![
+                    line(layer, 0.0, 0.0, 8000.0, 0.0),
+                    line(layer, 0.0, 240.0, 8000.0, 240.0),
+                ],
+                vec![],
+                vec![],
+            );
+            let cands = detect_geometry_candidates(&doc);
+            assert!(
+                of_kind(&cands, GeoKind::Wall).is_empty(),
+                "{layer}: {cands:?}"
+            );
+        }
+        // 墙层不受影响
+        assert!(!is_axis_or_frame_layer("A-WALL"));
+        assert!(!is_axis_or_frame_layer("墙体"));
     }
 
     #[test]

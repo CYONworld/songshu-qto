@@ -6,10 +6,10 @@ mod tray;
 use gcsp_cad::{
     AssignKind, BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
     ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerAssignment,
-    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetScope, SheetScopeSource,
+    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetKind, SheetScope, SheetScopeSource,
     UncertainItem, UnitSource, block_indices_near, build_demo_drawing, build_wall_network,
-    category_summaries, classify_layer_category, closed_region_refs, count_blocks,
-    detect_geometry_candidates_assigned, detect_room_faces, detect_sheet_frames,
+    category_summaries, classify_layer_category, classify_sheet_kind, closed_region_refs,
+    count_blocks, detect_geometry_candidates_assigned, detect_room_faces, detect_sheet_frames,
     filter_doc_to_scope, layer_bounds, load_cad_file, load_cad_file_typed, measure_closed_area_at,
     measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
     preselect_assignments, rebar_unit_weight_kg_per_m, region_global_number,
@@ -162,11 +162,66 @@ fn cad_import_warning_inner(cad: &CadDocument) -> Option<String> {
     Some(msg)
 }
 
+/// 导入诊断项数（横幅默认收起为「⚠ N项」用，与 cad_import_warning 同口径）
+fn cad_import_warning_count(cad: &CadDocument) -> usize {
+    let dg = &cad.diagnostics;
+    let proxy_total = dg.proxy_entity_count + dg.proxy_object_count;
+    let mut n = scale_sanity_warnings(cad).len();
+    if dg
+        .proxy_warning
+        .as_ref()
+        .is_some_and(|w| !w.trim().is_empty())
+    {
+        n += 1;
+        if dg.unsupported_count > proxy_total {
+            n += 1;
+        }
+        return n;
+    }
+    if proxy_total > 0 {
+        n += 1;
+    }
+    if !dg.custom_classes.is_empty() {
+        n += 1;
+    }
+    if dg.unsupported_count > proxy_total {
+        n += 1;
+    }
+    if cad.primitives.is_empty() {
+        n += 1;
+    }
+    n
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkspaceTab {
     Cad,
     TreeTable,
     Summary,
+}
+
+/// 图纸页右栏页签（评审顺序4）：切换只显示对应区块，画布空间让给图纸
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CadSideTab {
+    /// 图层指认 + 图纸集 + 映射模板 + 图层列表
+    Layers,
+    /// 选中对象 + 确认入表
+    Selected,
+    /// 几何识别 + 平法钢筋识别结果
+    Results,
+    /// 待确认队列 + 重导差异报告
+    Pending,
+}
+
+impl CadSideTab {
+    fn label(&self) -> &'static str {
+        match self {
+            CadSideTab::Layers => "图层",
+            CadSideTab::Selected => "选中",
+            CadSideTab::Results => "识别结果",
+            CadSideTab::Pending => "待处理",
+        }
+    }
 }
 
 /// 计算书状态筛选（全部/待核对/手动覆盖/错误）
@@ -461,6 +516,10 @@ enum AppMsg {
     EditScopeField(u8, String),
     /// 复核着色开关（类别着色+未认领墙线标红 / 原始颜色）
     ToggleReviewColoring,
+    // 评审顺序4 界面：右栏页签 / 诊断横幅展开 / 操作说明展开
+    SetCadSideTab(CadSideTab),
+    ToggleDiagBanner,
+    ToggleCadHelp,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -1205,6 +1264,8 @@ struct GcspApp {
     cad_hover: Option<(f64, f64, Instant)>,
     /// 中键拖拽平移状态 (上次x, 上次y)；左键留给拾取（评审 beta.17）
     cad_middle_drag: Option<(f64, f64)>,
+    /// 拖动位图偏移预览 DIP：拖动中只偏移已有预览图不重绘（防闪烁），松手清零全量渲染
+    cad_preview_offset: (f64, f64),
     /// 画布左上角客户区 DIP（指针事件动态记录，滚轮光标换算用）
     cad_canvas_origin: Option<(f64, f64)>,
     /// 上次中键按下时刻：中键双击适应窗口判定
@@ -1288,6 +1349,12 @@ struct GcspApp {
     scope_drag_start: Option<(f64, f64)>,
     /// beta.17 复核着色开关（默认开：类别着色+未认领墙线标红）
     review_coloring: bool,
+    /// 评审顺序4：图纸页右栏当前页签
+    cad_side_tab: CadSideTab,
+    /// 导入诊断横幅展开（默认收起为「⚠ N项」，点 chip 展开）
+    diag_expanded: bool,
+    /// 着色/分幅/操作说明展开（默认收起，省画布高度）
+    cad_help_expanded: bool,
 }
 
 impl GcspApp {
@@ -1401,6 +1468,7 @@ impl GcspApp {
                 if finished
                     || layout_due
                     || tick.wheel.is_some()
+                    || tick.middle_pan.is_some()
                     || tick.key.is_some()
                     || hover_changed
                     || size_changed
@@ -1562,6 +1630,40 @@ impl GcspApp {
         self.scope_drag_start = None;
     }
 
+    /// 导入后自动分幅并只选平面图幅：封面/说明/图例幅默认排除，
+    /// 识别/算量默认只跑选定平面图幅（用户可手动改选整图/其他幅）
+    fn auto_select_plan_scope(&mut self) {
+        let Some(cad) = self.cad_doc.clone() else {
+            return;
+        };
+        if self.sheet_scopes.is_empty() {
+            self.sheet_scopes = detect_sheet_frames(&cad);
+        }
+        if self.sheet_scopes.is_empty() {
+            return;
+        }
+        let kinds: Vec<SheetKind> = self
+            .sheet_scopes
+            .iter()
+            .map(|sc| classify_sheet_kind(&cad, sc).0)
+            .collect();
+        let pick = kinds
+            .iter()
+            .position(|k| *k == SheetKind::Plan)
+            .or_else(|| kinds.iter().position(|k| *k != SheetKind::Excluded));
+        if let Some(i) = pick {
+            self.active_scope = Some(i);
+            let excluded = kinds.iter().filter(|k| **k == SheetKind::Excluded).count();
+            self.status_text = format!(
+                "已自动分幅 {} 幅，默认只算平面图幅「{}」（封面/说明/图例等排除 {} 幅，可在分幅栏改选）",
+                self.sheet_scopes.len(),
+                self.sheet_scopes[i].name,
+                excluded
+            );
+            self.sync_sheet_scopes_into_doc();
+        }
+    }
+
     /// 重算待确认队列/图块计数缓存（仅图纸、单位、语义、排除集变化时调用）
     fn refresh_cad_caches(&mut self) {
         match &self.cad_doc {
@@ -1633,6 +1735,7 @@ impl GcspApp {
                     self.cad_doc = Some(cad);
                     // 恢复该图纸自己的分幅清单与选定分幅（切图纸不串幅）
                     self.restore_sheet_scopes_from_doc();
+                    self.auto_select_plan_scope();
                     self.cad_focus_bounds = None;
                     self.cad_selected_region = None;
                     self.cad_measure_first = None;
@@ -2123,16 +2226,22 @@ impl GcspApp {
         out
     }
 
-    /// 画布显示宽 effective：窄屏按中央区画布列份额收缩（下限 460，
-    /// 不超过用户所选 640/800/960）；宽屏即用户值。指针反算/拖拽/
-    /// 滚轮/渲染显示必须共用此值，否则点击坐标错位。
+    /// 画布显示宽 effective：评审顺序4 工具栏合并后画布放大——默认
+    /// 960（档位 800/960/1120），窄屏按中央区画布列份额收缩（下限
+    /// 460），且按窗口客户区高钳制（扣顶栏/工具栏/状态栏约 330 DIP）
+    /// 防画布底边溢出。指针反算/拖拽/滚轮/渲染必须共用此值。
     fn eff_canvas_w(&self) -> f64 {
-        if !self.is_narrow() {
-            return self.cad_canvas_w;
+        let mut w = self.cad_canvas_w;
+        if self.is_narrow() {
+            // 窄屏画布列与右栏比例 2.3:1（view 中同步），扣卡片内衬 12
+            let share = self.eff_center_w() * (2.3 / 3.3) - 12.0;
+            w = share.clamp(460.0, self.cad_canvas_w);
         }
-        // 窄屏画布列与右侧量测列比例 1.9:1（view 中同步），扣卡片内衬 12
-        let share = self.eff_center_w() * (1.9 / 2.9) - 12.0;
-        share.clamp(460.0, self.cad_canvas_w)
+        if self.client_size_dip.1 > 0.0 {
+            let by_h = (self.client_size_dip.1 - 330.0).max(287.5) / 0.625;
+            w = w.min(by_h).max(460.0);
+        }
+        w
     }
 
     fn cad_render_options(&self) -> CadRenderOptions {
@@ -2452,6 +2561,8 @@ impl GcspApp {
 
     /// 拖拽平移：显示坐标增量 -> pan 分数（内容跟随光标）
     fn cad_drag_pan(&mut self, dx_dip: f64, dy_dip: f64) {
+        self.cad_preview_offset.0 += dx_dip;
+        self.cad_preview_offset.1 += dy_dip;
         let Some(cad) = &self.cad_doc else { return };
         let opts = self.cad_render_options();
         let (scale, _) = view_transform(cad, 960, 600, &opts);
@@ -2581,8 +2692,9 @@ impl GcspApp {
         }
         self.rerender_cad_preview();
         self.status_text = format!(
-            "滚轮缩放 {:.0}%（以光标为中心；中键拖拽平移，中键双击/F 适应，+/- 缩放，Esc 取消）",
-            self.cad_zoom * 100.0
+            "滚轮缩放 {:.0}%（以光标为中心）| {}",
+            self.cad_zoom * 100.0,
+            tray::input_diagnostics()
         );
     }
 
@@ -3509,7 +3621,7 @@ impl Component for GcspApp {
             cad_highlight_layer: None,
             cad_focus_bounds: None,
             cad_selected_region: None,
-            cad_canvas_w: 800.0,
+            cad_canvas_w: 960.0,
             cad_zoom: 1.0,
             cad_pan_x: 0.0,
             cad_pan_y: 0.0,
@@ -3521,6 +3633,7 @@ impl Component for GcspApp {
             cad_render_pending: false,
             cad_hover: None,
             cad_middle_drag: None,
+            cad_preview_offset: (0.0, 0.0),
             cad_canvas_origin: None,
             cad_last_middle_press: None,
             cad_tool: CadTool::Pick,
@@ -3567,6 +3680,9 @@ impl Component for GcspApp {
             scope_height_input: String::new(),
             scope_drag_start: None,
             review_coloring: true,
+            cad_side_tab: CadSideTab::Layers,
+            diag_expanded: false,
+            cad_help_expanded: false,
         };
         app.recalc_cache();
         app.load_row_into_draft(2);
@@ -3582,6 +3698,17 @@ impl Component for GcspApp {
                 | AppMsg::InitTray
                 | AppMsg::CadPointerMoved(..)
                 | AppMsg::CadPointerPressed(..)
+        );
+        // 评审顺序4：右栏页签自动跟随（新结果/新待确认不被藏在别的页签里）
+        let prev_pending = self.cad_pending.is_some();
+        let prev_assign = self.show_layer_assign;
+        let prev_geo = self.geo_scanned_for.clone();
+        let prev_rebar = self.rebar_scanned_for.clone();
+        let prev_diff = !self.diff_report.is_empty();
+        let prev_sel = self.cad_selected_region.clone();
+        let is_canvas_pick = matches!(
+            message,
+            AppMsg::CadCanvasClicked(..) | AppMsg::CadPointerReleased(..)
         );
         match message {
             AppMsg::InitTray => {
@@ -3630,6 +3757,30 @@ impl Component for GcspApp {
                 }
                 if tick.client_w_dip > 0.0 {
                     self.client_size_dip = (tick.client_w_dip, tick.client_h_dip);
+                }
+                // 钩子重试安装：启动时窗口未就绪也不永久失效
+                tray::install_tray_hook_on_ui();
+                if tick.middle_pan.is_none()
+                    && self.cad_preview_offset != (0.0, 0.0)
+                    && self.cad_middle_drag.is_none()
+                    && self.cad_drag.is_none()
+                {
+                    self.cad_preview_offset = (0.0, 0.0);
+                    self.rerender_cad_preview(); // 松手完整渲染
+                }
+                if let Some((dx, dy, _)) = tick.middle_pan {
+                    if self.tab == WorkspaceTab::Cad
+                        && self.cad_doc.is_some()
+                        && (dx != 0.0 || dy != 0.0)
+                    {
+                        let cv_w = self.eff_canvas_w().max(1.0);
+                        self.cad_pan_x -= dx / cv_w / self.cad_zoom.max(0.05);
+                        self.cad_pan_y += dy / (cv_w * 0.625) / self.cad_zoom.max(0.05);
+                        self.cad_preview_offset.0 += dx;
+                        self.cad_preview_offset.1 += dy; // 位图偏移，不重绘
+                        self.status_text =
+                            format!("中键拖拽平移中 | {}", tray::input_diagnostics());
+                    }
                 }
                 if let Some((delta, cx, cy)) = tick.wheel {
                     if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
@@ -4178,7 +4329,7 @@ impl Component for GcspApp {
                             .map(|sc| format!("{}({})", sc.name, sc.source.label()))
                             .collect();
                         self.sheet_scopes = scopes;
-                        self.active_scope = Some(0);
+                        self.auto_select_plan_scope();
                         self.scope_floor_input.clear();
                         self.scope_height_input.clear();
                         // 分幅随图纸存入工程，保存 .gcsp 后重开不需重新分幅
@@ -4259,6 +4410,15 @@ impl Component for GcspApp {
                     "复核着色关：按图元原始颜色绘制".into()
                 };
                 self.rerender_cad_preview();
+            }
+            AppMsg::SetCadSideTab(t) => {
+                self.cad_side_tab = t;
+            }
+            AppMsg::ToggleDiagBanner => {
+                self.diag_expanded = !self.diag_expanded;
+            }
+            AppMsg::ToggleCadHelp => {
+                self.cad_help_expanded = !self.cad_help_expanded;
             }
             AppMsg::SummaryPageDelta(delta) => {
                 let total = self.cached_summary_entries.len();
@@ -4634,6 +4794,7 @@ impl Component for GcspApp {
                 self.cad_pan_x = 0.0;
                 self.cad_pan_y = 0.0;
                 self.tab = WorkspaceTab::Cad;
+                self.diag_expanded = false;
                 self.settings.show_wizard = false;
                 self.refresh_cad_caches();
                 self.rerender_cad_preview();
@@ -4865,9 +5026,9 @@ impl Component for GcspApp {
             }
             AppMsg::CadCycleCanvasSize => {
                 self.cad_canvas_w = match self.cad_canvas_w as i32 {
-                    640 => 800.0,
                     800 => 960.0,
-                    _ => 640.0,
+                    960 => 1120.0,
+                    _ => 800.0,
                 };
                 self.status_text = format!(
                     "画布显示宽度 {}px{}（点击图纸编号可选中闭合环）",
@@ -4925,12 +5086,12 @@ impl Component for GcspApp {
                 // 中键拖拽平移（评审 beta.17）
                 if middle_pressed {
                     if let Some((lx, ly)) = self.cad_middle_drag {
-                        self.cad_drag_pan(sx - lx, sy - ly);
-                        self.rerender_cad_preview();
+                        self.cad_drag_pan(sx - lx, sy - ly); // 只偏移位图，不重绘防闪烁
                     }
                     self.cad_middle_drag = Some((sx, sy));
                     return;
                 } else if self.cad_middle_drag.take().is_some() {
+                    self.cad_preview_offset = (0.0, 0.0);
                     self.rerender_cad_preview(); // 中键松手补全量渲染
                 }
                 // 闭合环徽章悬停：拾取/点选面积工具下节流 80ms 计算悬停环，
@@ -5015,8 +5176,7 @@ impl Component for GcspApp {
                             self.cad_drag = Some((x0, y0, sx, sy, true));
                         } else if now_moved {
                             self.cad_drag_pan(sx - lx, sy - ly);
-                            self.cad_drag = Some((x0, y0, sx, sy, true));
-                            self.rerender_cad_preview(); // 内部节流+快速预览
+                            self.cad_drag = Some((x0, y0, sx, sy, true)); // 位图偏移预览，松手全量渲染
                         } else {
                             self.cad_drag = Some((x0, y0, sx, sy, false));
                         }
@@ -5025,9 +5185,11 @@ impl Component for GcspApp {
             }
             AppMsg::CadPointerReleased(sx, sy) => {
                 if self.cad_middle_drag.take().is_some() {
+                    self.cad_preview_offset = (0.0, 0.0);
                     self.rerender_cad_preview();
                     return;
                 }
+                self.cad_preview_offset = (0.0, 0.0);
                 let was_drag = self.cad_drag.take().map(|d| d.4).unwrap_or(false);
                 if self.cad_tool == CadTool::ScopeSelect {
                     if let (Some(a), Some(cad)) =
@@ -6565,6 +6727,24 @@ impl Component for GcspApp {
                 self.diff_held.clear();
                 self.status_text = "已关闭重导差异报告（保留旧量测值，未应用待确认新值）".into();
             }
+        }
+        // 页签跟随：指认打开→图层；新识别结果→识别结果；新重导差异→
+        // 待处理；画布拾取新选中/新待确认量测→选中。用户手动切页签
+        // （SetCadSideTab）时上述均无变化，不会被覆盖。
+        if self.show_layer_assign && !prev_assign {
+            self.cad_side_tab = CadSideTab::Layers;
+        } else if (self.geo_scanned_for.is_some() && self.geo_scanned_for != prev_geo)
+            || (self.rebar_scanned_for.is_some() && self.rebar_scanned_for != prev_rebar)
+        {
+            self.cad_side_tab = CadSideTab::Results;
+        } else if !self.diff_report.is_empty() && !prev_diff {
+            self.cad_side_tab = CadSideTab::Pending;
+        } else if (!prev_pending && self.cad_pending.is_some())
+            || (is_canvas_pick
+                && self.cad_selected_region.is_some()
+                && self.cad_selected_region != prev_sel)
+        {
+            self.cad_side_tab = CadSideTab::Selected;
         }
         // v1.2.0: 每次消息处理后，若工程已修改则自动保存草稿（内容哈希去重）
         if !skip_autosave {
@@ -8173,25 +8353,191 @@ impl Component for GcspApp {
                     let hover_tip = self.cad_hover_region.as_ref()
                         .map(|(_, _, n)| format!("  |  悬停闭合环 #{n}（点击选中）"))
                         .unwrap_or_default();
-                    // 导入诊断横幅：天正/代理等不支持实体醒目警告（不埋在待确认队列里）
-                    let diag_banner: View = match cad_import_warning(cad) {
-                        Some(w) => round_card(
+                    // 评审顺序4 导入诊断：默认收起为步骤条上的「⚠ N项」
+                    // chip，点击展开警告全文+来源/诊断统计（信息不丢）
+                    let diag_warn = cad_import_warning(cad);
+                    let diag_count = cad_import_warning_count(cad)
+                        .max(usize::from(diag_warn.is_some()));
+                    let diag_banner: View = if self.diag_expanded {
+                        let warn_txt = diag_warn.clone().unwrap_or_else(|| {
+                            "导入诊断：无警告（无不支持/代理实体，尺度合理）".into()
+                        });
+                        round_card(
                             pal.grp1_bg,
                             pal.warn,
                             Thickness::new(10.0, 7.0, 10.0, 7.0),
                             8.0,
-                            TextBlock::new()
-                                .text(w)
-                                .foreground(Brush::Solid(pal.warn))
-                                .font_size(12.0)
-                                .text_wrapping(TextWrapping::Wrap),
+                            StackPanel::new().spacing(3.0).children((
+                                TextBlock::new()
+                                    .text(warn_txt)
+                                    .foreground(Brush::Solid(pal.warn))
+                                    .font_size(12.0)
+                                    .text_wrapping(TextWrapping::Wrap),
+                                TextBlock::new()
+                                    .text(format!("单位：{}（来源：{}，scale={}）{}  |  来源: [{}] {} (SHA:{})  |  诊断 -> 原始实体:{}  几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}  不支持实体:{}  代理实体/对象:{}/{}  自定义类:{}类{hl_tip}",
+                                        cad.unit_label, cad.unit_source.label(), cad.scale,
+                                        if cad.unit_source == gcsp_cad::UnitSource::Inferred { "⚠推断待确认" } else { "" },
+                                        self.active_drawing_id(), cad.display_name, cad.source_sha256, cad.raw_entity_count, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count, dg.unsupported_count, dg.proxy_entity_count, dg.proxy_object_count, dg.custom_classes.len()))
+                                    .foreground(fg_mut.clone())
+                                    .font_size(11.5)
+                                    .text_wrapping(TextWrapping::Wrap),
+                            )),
                         )
-                        .into(),
-                        None => Grid::new().into(),
+                        .into()
+                    } else {
+                        Grid::new().into()
+                    };
+                    // 评审顺序4 步骤条：框分幅→指认图层→填层高墙厚→
+                    // 识别核对→自动算量；当前步按状态推断高亮，后步已
+                    // 完成则前步视为已过（整图算量可跳过分幅）
+                    let step_bar: View = {
+                        let active_id = self.active_drawing_id();
+                        let param_ok = |n: &str| {
+                            self.doc
+                                .parameter_value(n)
+                                .is_some_and(|v| v.is_finite() && v > 0.0)
+                        };
+                        let scope_h_ok = self
+                            .active_scope
+                            .and_then(|i| self.sheet_scopes.get(i))
+                            .and_then(|sc| sc.storey_height_m)
+                            .is_some_and(|v| v > 0.0);
+                        let step_done = [
+                            !self.sheet_scopes.is_empty(),
+                            self.doc.layer_assignments.iter().any(|a| a.confirmed)
+                                || self.layer_assignments.iter().any(|a| a.confirmed),
+                            (param_ok("层高") || scope_h_ok) && param_ok("墙厚"),
+                            self.geo_scanned_for.as_deref() == Some(active_id.as_str())
+                                || self.rebar_scanned_for.as_deref()
+                                    == Some(active_id.as_str()),
+                            self.doc
+                                .rows
+                                .iter()
+                                .any(|r| r.note.contains("[自动算量]")),
+                        ];
+                        let mut eff_done = [false; 5];
+                        let mut later = false;
+                        for i in (0..5).rev() {
+                            eff_done[i] = step_done[i] || later;
+                            later = eff_done[i];
+                        }
+                        let cur_step =
+                            eff_done.iter().position(|d| !*d).unwrap_or(4);
+                        let mut chips: Vec<View> = Vec::new();
+                        for (i, label) in
+                            ["框分幅", "指认图层", "填层高墙厚", "识别核对", "自动算量"]
+                                .iter()
+                                .enumerate()
+                        {
+                            if i > 0 {
+                                chips.push(
+                                    TextBlock::new()
+                                        .text("›")
+                                        .foreground(fg_mut.clone())
+                                        .font_size(12.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .into(),
+                                );
+                            }
+                            let (bg, bd, fg) = if i == cur_step && !eff_done[i] {
+                                (pal.btn_active_bg, pal.sel_bar, pal.text_acc)
+                            } else if eff_done[i] {
+                                (pal.grp1_bg, pal.border, pal.text_pri)
+                            } else {
+                                (pal.btn_bg, pal.border, pal.text_mut)
+                            };
+                            chips.push(
+                                round_card(
+                                    bg,
+                                    bd,
+                                    Thickness::new(8.0, 3.0, 8.0, 3.0),
+                                    10.0,
+                                    TextBlock::new()
+                                        .text(format!(
+                                            "{}{}",
+                                            if eff_done[i] { "✓ " } else { "" },
+                                            label
+                                        ))
+                                        .foreground(Brush::Solid(fg))
+                                        .font_size(12.0),
+                                )
+                                .into(),
+                            );
+                        }
+                        // 诊断 chip（默认收起，点击展开/收起）
+                        chips.push(
+                            Button::new()
+                                .background(Brush::Solid(if diag_count > 0 {
+                                    pal.grp1_bg
+                                } else {
+                                    pal.btn_bg
+                                }))
+                                .content(btn_txt(
+                                    &if diag_count > 0 {
+                                        format!(
+                                            "⚠ {}项{}",
+                                            diag_count,
+                                            if self.diag_expanded { "▴" } else { "▾" }
+                                        )
+                                    } else {
+                                        format!(
+                                            "诊断✓{}",
+                                            if self.diag_expanded { "▴" } else { "▾" }
+                                        )
+                                    },
+                                    if diag_count > 0 {
+                                        pal.warn
+                                    } else {
+                                        pal.text_mut
+                                    },
+                                ))
+                                .on_click(context.message(AppMsg::ToggleDiagBanner))
+                                .into(),
+                        );
+                        chips.push(
+                            Button::new()
+                                .background(Brush::Solid(if self.cad_help_expanded {
+                                    pal.btn_active_bg
+                                } else {
+                                    pal.btn_bg
+                                }))
+                                .content(btn_txt(
+                                    "说明",
+                                    if self.cad_help_expanded {
+                                        pal.text_acc
+                                    } else {
+                                        pal.text_pri
+                                    },
+                                ))
+                                .on_click(context.message(AppMsg::ToggleCadHelp))
+                                .into(),
+                        );
+                        if !sel_tip.is_empty() || !hover_tip.is_empty() {
+                            chips.push(
+                                TextBlock::new()
+                                    .text(format!("{sel_tip}{hover_tip}"))
+                                    .foreground(fg_mut.clone())
+                                    .font_size(11.5)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .into(),
+                            );
+                        }
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(5.0)
+                            .children(chips)
+                            .into()
+                    };
+                    // 操作说明默认收起（点步骤条「说明」展开），省画布高度
+                    let help_view: View = if self.cad_help_expanded {
+                        TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into()
+                    } else {
+                        Grid::new().into()
                     };
                     let cad_toolbar = round_card(
                         pal.toolbar_bg, pal.border, Thickness::new(8.0, 6.0, 8.0, 6.0), 8.0,
                         StackPanel::new().spacing(4.0).children((
+                            step_bar,
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("放大+", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(1.35))),
                                 Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("缩小-", pal.text_pri)).on_click(context.message(AppMsg::CadZoom(0.74))),
@@ -8242,24 +8588,18 @@ impl Component for GcspApp {
                                         .content(btn_txt(&format!("清除排除({})", self.cad_excluded_blocks.len()), pal.text_pri))
                                         .on_click(context.message(AppMsg::ClearBlockExclusions)).into());
                                 }
-                                btns.push(TextBlock::new().text(self.cad_snap_text.as_str()).foreground(fg_acc.clone())
+                                btns.push(TextBlock::new().text(format!("单位:{}{}", cad.unit_label,
+                                        if cad.unit_source == gcsp_cad::UnitSource::Inferred { "⚠推断" } else { "" }))
+                                    .foreground(if cad.unit_source == gcsp_cad::UnitSource::Inferred { Brush::Solid(pal.warn) } else { fg_mut.clone() })
                                     .font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
-                                btns
-                            }),
-                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
-                                let mut btns: Vec<View> = vec![
-                                    TextBlock::new().text(format!("单位：{}（来源：{}，scale={}）{} 手动切换:",
-                                        cad.unit_label, cad.unit_source.label(), cad.scale,
-                                        if cad.unit_source == gcsp_cad::UnitSource::Inferred { "⚠推断待确认" } else { "" }))
-                                        .foreground(if cad.unit_source == gcsp_cad::UnitSource::Inferred { Brush::Solid(pal.warn) } else { fg_mut.clone() })
-                                        .font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
-                                ];
                                 for unit in DrawingUnit::all() {
                                     let active = (cad.scale - unit.scale_to_m()).abs() < 1e-12;
                                     btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
                                         .content(btn_txt(unit.label(), if active { pal.text_acc } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetCadUnit(unit))).into());
                                 }
+                                btns.push(TextBlock::new().text(self.cad_snap_text.as_str()).foreground(fg_acc.clone())
+                                    .font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
                                 btns
                             }),
                             scan_banner,
@@ -8330,25 +8670,20 @@ impl Component for GcspApp {
                                 calib_view
                             },
                             diag_banner,
-                            TextBlock::new().text(format!("来源: [{}] {} (SHA:{})  |  诊断 -> 原始实体:{}  几何线:{}  闭合环:{}  图块:{}  文字:{}  默认忽略辅助层:{}  不支持实体:{}  代理实体/对象:{}/{}  自定义类:{}类{hl_tip}{sel_tip}{hover_tip}", self.active_drawing_id(), cad.display_name, cad.source_sha256, cad.raw_entity_count, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count, dg.unsupported_count, dg.proxy_entity_count, dg.proxy_object_count, dg.custom_classes.len())).foreground(if dg.unsupported_count > 0 || dg.proxy_warning.is_some() { Brush::Solid(pal.warn) } else { fg_mut.clone() }).font_size(11.5).text_wrapping(TextWrapping::Wrap),
+                            help_view,
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
                                 let mut btns: Vec<View> = vec![
-                                    TextBlock::new().text("构件筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
+                                    TextBlock::new().text("筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
                                     Button::new().background(Brush::Solid(if self.cad_category_filter.is_none() { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("全部", pal.text_pri)).on_click(context.message(AppMsg::SetCadCategoryFilter(None))).into(),
                                 ];
                                 for cat in [ComponentCategory::Wall, ComponentCategory::Column, ComponentCategory::Beam, ComponentCategory::DoorWindow, ComponentCategory::Axis, ComponentCategory::Annotation] {
                                     let active = self.cad_category_filter == Some(cat);
-                                    btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(&format!("只看{}", cat.label()), if active { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadCategoryFilter(Some(cat)))).into());
+                                    btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(cat.label(), if active { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadCategoryFilter(Some(cat)))).into());
                                 }
-                                btns
-                            }),
-                            StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
-                                // beta.17 分幅栏：自动分幅/选幅/楼层层高/复核着色
-                                let mut btns: Vec<View> = vec![
-                                    TextBlock::new().text("分幅:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
-                                    Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("自动分幅", pal.text_acc)).on_click(context.message(AppMsg::DetectSheetScopes)).into(),
-                                    Button::new().background(Brush::Solid(if self.active_scope.is_none() { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("整图", if self.active_scope.is_none() { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectSheetScope(None))).into(),
-                                ];
+                                // 筛选+分幅合并一行（评审顺序4 工具栏合并）
+                                btns.push(TextBlock::new().text("分幅:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
+                                btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("自动分幅", pal.text_acc)).on_click(context.message(AppMsg::DetectSheetScopes)).into());
+                                btns.push(Button::new().background(Brush::Solid(if self.active_scope.is_none() { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("整图", if self.active_scope.is_none() { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SelectSheetScope(None))).into());
                                 for (i, sc) in self.sheet_scopes.iter().enumerate() {
                                     let active = self.active_scope == Some(i);
                                     btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
@@ -8366,7 +8701,6 @@ impl Component for GcspApp {
                                     .on_click(context.message(AppMsg::ToggleReviewColoring)).into());
                                 btns
                             }),
-                            TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
                         )),
                     ).grid_row(0);
 
@@ -8374,7 +8708,7 @@ impl Component for GcspApp {
                     let preview_view: View = if let Some(ref png) = self.cad_preview_path {
                         let uri = format!("file:///{}", png.to_string_lossy().replace('\\', "/"));
                         match Image::new().source(uri.as_str()) {
-                            Ok(img) => img.stretch(Stretch::Fill).width(cv_w).height(cv_h).into(),
+                            Ok(img) => img.stretch(Stretch::Fill).width(cv_w).height(cv_h).margin(Thickness::new(self.cad_preview_offset.0, self.cad_preview_offset.1, -self.cad_preview_offset.0, -self.cad_preview_offset.1)).into(),
                             Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into(),
                         }
                     } else { TextBlock::new().text("正在渲染图纸...").foreground(fg_mut.clone()).into() };
@@ -8414,9 +8748,16 @@ impl Component for GcspApp {
                         }));
                     let canvas_box = round_stretch(Color::argb(255, 22, 26, 34), pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((canvas_click,))).grid_column(0);
 
-                    let mut extract_items: Vec<View> = Vec::new();
+                    // 评审顺序4 右栏页签：各区块只在对应页签构建/显示
+                    // 图层=指认+图纸集+映射+图层列表；选中=选中对象+
+                    // 确认入表；识别结果=几何+平法；待处理=待确认队列+
+                    // 重导差异。入口不丢：相关动作自动切到对应页签。
+                    let mut layer_items: Vec<View> = Vec::new();
+                    let mut sel_items: Vec<View> = Vec::new();
+                    let mut result_items: Vec<View> = Vec::new();
+                    let mut pending_items: Vec<View> = Vec::new();
                     // ---- beta.16 图层指认（预选清单，点类别修正，一次确认存映射） ----
-                    if self.show_layer_assign {
+                    if self.cad_side_tab == CadSideTab::Layers && self.show_layer_assign {
                         let mut items: Vec<View> = vec![
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                 TextBlock::new().text(format!("图层指认（{} 条，点类别按钮循环修正）", self.layer_assignments.len()))
@@ -8447,11 +8788,13 @@ impl Component for GcspApp {
                                 .text(format!("（共 {} 条，只显示前 120 条；其余按预选确认）", self.layer_assignments.len()))
                                 .foreground(fg_mut.clone()).font_size(11.0).into());
                         }
-                        extract_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                        layer_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(4.0).children(items)).into());
                     }
                     // ---- beta.9 几何识别结果（扫描后置顶展示，勾选后确认生成） ----
-                    if self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
+                    if self.cad_side_tab == CadSideTab::Results
+                        && self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str())
+                    {
                         let n_checked = self.geo_checked.iter().filter(|&&c| c).count();
                         let mut items: Vec<View> = vec![
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
@@ -8535,11 +8878,13 @@ impl Component for GcspApp {
                                     ))
                                 .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
                         }
-                        extract_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                        result_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(4.0).children(items)).into());
                     }
                     // ---- 平法钢筋识别结果（扫描后置顶展示，勾选后确认生成） ----
-                    if self.rebar_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
+                    if self.cad_side_tab == CadSideTab::Results
+                        && self.rebar_scanned_for.as_deref() == Some(self.active_drawing_id().as_str())
+                    {
                         let n_checked = self.rebar_checked.iter().filter(|&&c| c).count();
                         let mut items: Vec<View> = vec![
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
@@ -8616,11 +8961,11 @@ impl Component for GcspApp {
                                 .text("生成公式中单根长度/构件长度为占位 1m，必须人工确认修改；重复生成自动替换旧 [平法识别] 行")
                                 .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
                         }
-                        extract_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                        result_items.push(round_card(pal.grp1_bg, pal.sel_bar, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(4.0).children(items)).into());
                     }
-                    // ---- 右侧三段式 ① 选中对象卡 ----
-                    {
+                    // ---- 右侧三段式 ① 选中对象卡（选中页签） ----
+                    if self.cad_side_tab == CadSideTab::Selected {
                         let sel_txt = match &self.cad_selected_region {
                             Some((l, ri)) => {
                                 let no = region_global_number(cad, l, *ri).unwrap_or(ri + 1);
@@ -8634,7 +8979,7 @@ impl Component for GcspApp {
                                 None => "未选中对象（点击图纸编号徽章或用测量工具取量）".into(),
                             },
                         };
-                        extract_items.push(round_card(pal.row_sel, pal.sel_bar, Thickness::uniform(7.0), 6.0,
+                        sel_items.push(round_card(pal.row_sel, pal.sel_bar, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children((
                                 TextBlock::new().text("① 选中对象").foreground(fg_acc.clone()).font_size(12.5),
                                 TextBlock::new().text(sel_txt).foreground(fg_pri.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
@@ -8642,8 +8987,8 @@ impl Component for GcspApp {
                                     .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap),
                             ))).into());
                     }
-                    // ---- ② 确认入表 ----
-                    {
+                    // ---- ② 确认入表（选中页签） ----
+                    if self.cad_side_tab == CadSideTab::Selected {
                         let mut items: Vec<View> = vec![
                             TextBlock::new().text("② 确认入表").foreground(fg_acc.clone()).font_size(12.5).into(),
                         ];
@@ -8666,11 +9011,11 @@ impl Component for GcspApp {
                                     .foreground(fg_mut.clone()).font_size(11.5).into());
                             }
                         }
-                        extract_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
+                        sel_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
                     }
-                    // ---- ③ 待确认队列 ----
-                    {
+                    // ---- ③ 待确认队列（待处理页签） ----
+                    if self.cad_side_tab == CadSideTab::Pending {
                         let mut items: Vec<View> = vec![
                             TextBlock::new().text(format!("③ 待确认队列（{} 条）", self.cad_uncertain_cache.len()))
                                 .foreground(fg_acc.clone()).font_size(12.5).into(),
@@ -8691,11 +9036,11 @@ impl Component for GcspApp {
                             items.push(TextBlock::new().text(format!("（共 {} 条，只显示前 30 条）", self.cad_uncertain_cache.len()))
                                 .foreground(fg_mut.clone()).font_size(11.0).into());
                         }
-                        extract_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
+                        pending_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
                     }
-                    // ---- 图纸集（楼栋/楼层/专业/图号/版本可编辑） ----
-                    {
+                    // ---- 图纸集（楼栋/楼层/专业/图号/版本可编辑，图层页签） ----
+                    if self.cad_side_tab == CadSideTab::Layers {
                         let mut items: Vec<View> = vec![
                             TextBlock::new().text(format!("图纸集（{} 张）", self.doc.drawings.len()))
                                 .foreground(fg_acc.clone()).font_size(12.5).into(),
@@ -8729,11 +9074,11 @@ impl Component for GcspApp {
                                 )).into());
                             }
                         }
-                        extract_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
+                        layer_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
                     }
-                    // ---- 映射模板 ----
-                    {
+                    // ---- 映射模板（图层页签） ----
+                    if self.cad_side_tab == CadSideTab::Layers {
                         let mut items: Vec<View> = vec![
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                 TextBlock::new().text(format!("映射模板（{} 条）", self.doc.mappings.len()))
@@ -8772,11 +9117,11 @@ impl Component for GcspApp {
                                 fld("构件类别", &m.category, 5, "墙/柱/梁/门窗"),
                             )).into());
                         }
-                        extract_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
+                        layer_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
                     }
-                    // ---- 重导差异报告 ----
-                    if !self.diff_report.is_empty() {
+                    // ---- 重导差异报告（待处理页签） ----
+                    if self.cad_side_tab == CadSideTab::Pending && !self.diff_report.is_empty() {
                         let mut items: Vec<View> = vec![
                             TextBlock::new().text(format!("重导差异（{} 条变化，{} 条待人工确认）", self.diff_report.len(), self.diff_held.len()))
                                 .foreground(Brush::Solid(pal.warn)).font_size(12.5).into(),
@@ -8809,10 +9154,11 @@ impl Component for GcspApp {
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("导出差异报告 Excel", pal.text_pri))
                                 .on_click(context.message(AppMsg::ExportDiffReport)),
                         )).into());
-                        extract_items.push(round_card(pal.grp1_bg, pal.warn, Thickness::uniform(7.0), 6.0,
+                        pending_items.push(round_card(pal.grp1_bg, pal.warn, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
                     }
-                    // 右侧列表按构件类别分组：墙体 -> 柱子 -> 梁 -> 门窗 -> 轴线 -> 标注 -> 其他
+                    // 图层列表按构件类别分组（图层页签）：墙体 -> 柱子 -> 梁 -> 门窗 -> 轴线 -> 标注 -> 其他
+                    if self.cad_side_tab == CadSideTab::Layers {
                     let mut grouped_layers: Vec<(&String, &gcsp_cad::LayerStat)> = cad.layers.iter()
                         .filter(|(lname, _)| self.cad_category_filter
                             .map(|f| classify_layer_category(lname) == f).unwrap_or(true))
@@ -8827,7 +9173,7 @@ impl Component for GcspApp {
                         if last_cat != Some(cat) {
                             last_cat = Some(cat);
                             let cnt = cad.layers.keys().filter(|k| classify_layer_category(k) == cat).count();
-                            extract_items.push(TextBlock::new()
+                            layer_items.push(TextBlock::new()
                                 .text(format!("【{}】{} 个图层", cat.label(), cnt))
                                 .foreground(fg_acc.clone()).font_size(12.5).into());
                         }
@@ -8877,11 +9223,58 @@ impl Component for GcspApp {
                                 )).into());
                             }
                         }
-                        extract_items.push(round_card(if is_hl { pal.row_sel } else if is_q { pal.surface_bg } else { pal.grp2_bg }, if is_hl { pal.sel_bar } else { pal.border }, Thickness::uniform(7.0), 6.0, StackPanel::new().spacing(4.0).children(lc)).into());
+                        layer_items.push(round_card(if is_hl { pal.row_sel } else if is_q { pal.surface_bg } else { pal.grp2_bg }, if is_hl { pal.sel_bar } else { pal.border }, Thickness::uniform(7.0), 6.0, StackPanel::new().spacing(4.0).children(lc)).into());
                     }
 
-                    let extract_panel = round_stretch(pal.sidebar_bg, pal.border, Thickness::uniform(6.0), 8.0, Grid::new().children((ScrollViewer::new().content(StackPanel::new().spacing(5.0).children(extract_items)),))).grid_column(1);
-                    Grid::new().rows([GridLength::Auto, GridLength::Star(1.0)]).row_spacing(6.0).children((cad_toolbar, Grid::new().columns([GridLength::Star(if narrow { 1.9 } else { 1.45 }), GridLength::Star(1.0)]).column_spacing(6.0).grid_row(1).children((canvas_box, extract_panel))))
+                    }
+                    // 页签栏（固定右栏顶部，不随内容滚动）+ 当前页签区块
+                    let extract_items: Vec<View> = match self.cad_side_tab {
+                        CadSideTab::Layers => layer_items,
+                        CadSideTab::Selected => sel_items,
+                        CadSideTab::Results => {
+                            if result_items.is_empty() {
+                                vec![round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
+                                    StackPanel::new().spacing(5.0).children((
+                                        TextBlock::new().text("暂无识别结果：先指认图层，再几何识别/钢筋平法识别，勾选核对后确认生成").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
+                                        StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                            Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),
+                                            Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
+                                        )),
+                                    ))).into()]
+                            } else {
+                                result_items
+                            }
+                        }
+                        CadSideTab::Pending => pending_items,
+                    };
+                    let side_tab_bar: View = {
+                        let active_id = self.active_drawing_id();
+                        let n_results = (if self.geo_scanned_for.as_deref() == Some(active_id.as_str()) { self.geo_candidates.len() } else { 0 })
+                            + (if self.rebar_scanned_for.as_deref() == Some(active_id.as_str()) { self.rebar_annotations.len() } else { 0 });
+                        let n_pending = self.cad_uncertain_cache.len() + self.diff_held.len();
+                        let mut btns: Vec<View> = Vec::new();
+                        for t in [CadSideTab::Layers, CadSideTab::Selected, CadSideTab::Results, CadSideTab::Pending] {
+                            let active = self.cad_side_tab == t;
+                            let label = match t {
+                                CadSideTab::Selected if self.cad_pending.is_some() => "选中●".to_string(),
+                                CadSideTab::Results if n_results > 0 => format!("识别结果({n_results})"),
+                                CadSideTab::Pending if n_pending > 0 => format!("待处理({n_pending})"),
+                                _ => t.label().to_string(),
+                            };
+                            btns.push(Button::new()
+                                .background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
+                                .content(btn_txt(&label, if active { pal.text_acc } else { pal.text_pri }))
+                                .on_click(context.message(AppMsg::SetCadSideTab(t)))
+                                .into());
+                        }
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children(btns).into()
+                    };
+                    let extract_panel = round_stretch(pal.sidebar_bg, pal.border, Thickness::uniform(6.0), 8.0,
+                        Grid::new().rows([GridLength::Auto, GridLength::Star(1.0)]).row_spacing(5.0).children((
+                            side_tab_bar,
+                            ScrollViewer::new().content(StackPanel::new().spacing(5.0).children(extract_items)).grid_row(1),
+                        ))).grid_column(1);
+                    Grid::new().rows([GridLength::Auto, GridLength::Star(1.0)]).row_spacing(6.0).children((cad_toolbar, Grid::new().columns([GridLength::Star(if narrow { 2.3 } else { 1.9 }), GridLength::Star(1.0)]).column_spacing(6.0).grid_row(1).children((canvas_box, extract_panel))))
                 } else {
                     round_card(
                         pal.surface_bg, pal.border, Thickness::uniform(32.0), 10.0,

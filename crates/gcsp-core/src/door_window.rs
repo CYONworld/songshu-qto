@@ -881,6 +881,8 @@ pub fn group_door_window_specs(
         height_is_placeholder: bool,
         spec_code: Option<String>,
         code_mismatch: bool,
+        /// 归并前原宽（mm，去重）：与规格宽不同时特征保留原宽
+        original_widths_mm: Vec<i64>,
         source_ids: Vec<String>,
         source_labels: Vec<String>,
     }
@@ -946,10 +948,16 @@ pub fn group_door_window_specs(
                 height_is_placeholder: false,
                 spec_code: None,
                 code_mismatch: false,
+                original_widths_mm: Vec::new(),
                 source_ids: Vec::new(),
                 source_labels: Vec::new(),
             });
         acc.count += input.count;
+        let raw_width_mm = (input.width_m * 1000.0).round() as i64;
+        if !acc.original_widths_mm.contains(&raw_width_mm) {
+            acc.original_widths_mm.push(raw_width_mm);
+            acc.original_widths_mm.sort_unstable();
+        }
         acc.height_is_placeholder |= placeholder;
         if acc.spec_code.is_none() {
             acc.spec_code = spec_code.clone();
@@ -1027,6 +1035,21 @@ pub fn group_door_window_specs(
             ));
             if acc.code_mismatch {
                 feature.push_str("；编号推算与本行规格/类别不一致，请按门窗表核对（表内尺寸优先）");
+            }
+            // 规格宽模数归并备注原宽（如原宽731mm归并750mm）
+            let merged_originals: Vec<String> = acc
+                .original_widths_mm
+                .iter()
+                .filter(|w| **w != width_mm as i64)
+                .map(|w| format!("{w}mm"))
+                .collect();
+            if !merged_originals.is_empty() {
+                feature.push_str(&format!(
+                    "；规格宽按{}mm模数归并：原宽{}归并{}mm，请按门窗表核对",
+                    opts.width_round_mm.max(1),
+                    merged_originals.join("、"),
+                    width_mm
+                ));
             }
             if acc.height_is_placeholder {
                 feature.push_str(&format!(
@@ -1116,6 +1139,31 @@ mod tests {
         let evals = evaluate_tree(&doc);
         let total: f64 = evals.iter().map(|e| e.subtotal.clone().unwrap()).sum();
         assert_eq!(total, 6.0, "2+2+1+1 樘");
+    }
+
+    #[test]
+    fn width_snap_50mm_original_width_in_feature() {
+        // 731→750、975/981→1000（50mm 模数），原宽留特征备注
+        let inputs = vec![
+            DoorWindowInput::new(DoorWindowKind::Door, 0.731).with_height(2.1),
+            DoorWindowInput::new(DoorWindowKind::Window, 0.975).with_height(1.5),
+            DoorWindowInput::new(DoorWindowKind::Window, 0.981).with_height(1.5),
+        ];
+        let groups = group_door_window_specs(&inputs, &DoorWindowOptions::default()).unwrap();
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        let door = groups.iter().find(|g| g.name == "门 750×2100").unwrap();
+        assert!(
+            door.item_feature.contains("原宽731mm归并750mm"),
+            "{}",
+            door.item_feature
+        );
+        let window = groups.iter().find(|g| g.name == "窗 1000×1500").unwrap();
+        assert_eq!(window.count, 2);
+        assert!(
+            window.item_feature.contains("原宽975mm、981mm归并1000mm"),
+            "{}",
+            window.item_feature
+        );
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //!   中断但房间仍围合）；开放式大开口（>3m 或非共线）不桥接，
 //!   两空间合并为一面——开放平面误分/误合需人工核对；
 //! - 房间名取落在面内的图纸文字（非标注类内容：纯数字尺寸、
-//!   门窗编号、标高等不作房名），无则「房间N」；
+//!   门窗编号、天窗/门/窗构件文字、标注/标高等不作房名，
+//!   门厅等 legit 复合名保留），无则「房间N」；
 //! - `door_width_total_m` 为落在该面边界附近（≤0.45m）的门宽
 //!   合计（规格宽优先），踢脚线按净周长扣实际门宽用；内墙门
 //!   同时计入两侧房间（两侧踢脚都扣）；
@@ -495,7 +496,9 @@ fn point_in_polygon(p: Pt, poly: &[Pt]) -> bool {
 }
 
 /// 文字是否为标注类内容（不作房名）：纯数字/尺寸、门窗编号、
-/// 标高/比例/轴线等标注词、钢筋平法符号。
+/// 天窗/门/窗类构件文字（天窗、窗、门、防火门、窗洞等落在面内
+/// 也不是房名；门厅/门廊/门房/门卫室等 legit 房间复合名保留）、
+/// 标高/比例/轴线/标注等标注词、钢筋平法符号。
 fn is_annotation_text(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.chars().count() > 24 {
@@ -516,17 +519,43 @@ fn is_annotation_text(text: &str) -> bool {
         "标高",
         "比例",
         "轴线",
+        "轴网",
         "图名",
+        "图框",
         "详图",
+        "大样",
+        "节点",
         "剖面",
         "立面",
         "平面图",
         "说明",
         "备注",
+        "标注",
+        "引注",
+        "尺寸",
+        "做法",
+        "材料",
+        "墙厚",
+        "层高",
+        "净高",
+        "天窗",
+        "门窗",
+        "门洞",
+        "窗洞",
+        "窗户",
+        "窗台",
         "Φ",
         "φ",
     ];
     if ANNO_WORDS.iter().any(|w| t.contains(w)) {
+        return true;
+    }
+    // 门/窗类构件文字不作房名（门、窗、防火门、推拉窗、卧室门…）；
+    // legit 房间复合名含门厅/门廊/门房/门卫者保留（如入户门厅）
+    const ROOM_COMPOUNDS_WITH_DOOR: &[&str] = &["门厅", "门廊", "门房", "门卫"];
+    if (t.contains('门') || t.contains('窗'))
+        && !ROOM_COMPOUNDS_WITH_DOOR.iter().any(|w| t.contains(w))
+    {
         return true;
     }
     false
@@ -809,6 +838,85 @@ mod tests {
             "卧室洞口 {}",
             bedroom.opening_area_m2
         );
+    }
+
+    #[test]
+    fn room_name_filters_skylight_door_window_annotation_text() {
+        // 天窗/窗/门/标注类文字不作房名；legit 房间名保留
+        for t in [
+            "天窗",
+            "窗",
+            "门",
+            "防火门",
+            "推拉窗",
+            "卧室门",
+            "门窗",
+            "窗洞",
+            "标注",
+            "尺寸标注",
+            "文字标注",
+            "标高",
+            "C1515",
+            "3600",
+        ] {
+            assert!(is_annotation_text(t), "{t} 应过滤");
+        }
+        for t in ["客厅", "卧室", "门厅", "入户门厅", "门卫室", "卫生间"] {
+            assert!(!is_annotation_text(t), "{t} 应保留");
+        }
+
+        // 面内只有天窗/门/窗/标注文字（且距形心最近）：回退「房间1」，
+        // 不得把构件/标注文字当房名
+        let mut doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        for (text, x, y) in [
+            ("天窗", 2000.0, 1500.0),
+            ("门", 2100.0, 1500.0),
+            ("窗", 1900.0, 1500.0),
+            ("标注", 2000.0, 1600.0),
+        ] {
+            doc.text_items.push(CadTextItem {
+                layer: "TEXT".into(),
+                text: text.into(),
+                x,
+                y,
+                block_instance: None,
+            });
+        }
+        let wall = |a: Pt, b: Pt| GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: 0.9,
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            bounds: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+            length_m: dist(a, b) / 1000.0,
+            width_m: 0.24,
+            label: "墙".into(),
+            layer: "墙体".into(),
+            endpoints: Some((a, b)),
+            ..Default::default()
+        };
+        let walls = vec![
+            wall((0.0, 0.0), (4000.0, 0.0)),
+            wall((4000.0, 0.0), (4000.0, 3000.0)),
+            wall((4000.0, 3000.0), (0.0, 3000.0)),
+            wall((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        assert_eq!(rooms[0].name, "房间1");
+
+        // 面内有 legit 房名时正常命名（天窗文字不抢名）
+        doc.text_items.push(CadTextItem {
+            layer: "TEXT".into(),
+            text: "门厅".into(),
+            x: 500.0,
+            y: 500.0,
+            block_instance: None,
+        });
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms[0].name, "门厅");
     }
 
     #[test]

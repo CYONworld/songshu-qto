@@ -9,9 +9,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, InvalidateRect, LockWindowUpdate, ScreenToClient,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     SetWindowSubclass, Shell_NotifyIconW,
@@ -22,8 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindowVisible, LoadCursorW, LoadIconW, MF_STRING,
     MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_RESTORE, SetClassLongPtrW, SetCursor,
     SetForegroundWindow, SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WH_GETMESSAGE, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
+    TrackPopupMenu, WH_GETMESSAGE, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
@@ -61,6 +62,53 @@ static WHEEL_SEQ: AtomicU64 = AtomicU64::new(0);
 // 轮询 60ms 内连按只保留最后一次，缩放/平移连按由系统重复消息补）
 static KEY_PENDING: AtomicI32 = AtomicI32::new(0);
 static INPUT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static MOUSE_LL_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HOOK_INSTALL_TRIES: AtomicU64 = AtomicU64::new(0);
+static WHEEL_SEEN: AtomicU64 = AtomicU64::new(0);
+static WHEEL_ACCEPTED: AtomicU64 = AtomicU64::new(0);
+static WHEEL_LAST_DELTA: AtomicI32 = AtomicI32::new(0);
+static MIDDLE_SEEN: AtomicU64 = AtomicU64::new(0);
+static PREV_MBTN: AtomicBool = AtomicBool::new(false);
+static WHEEL_LAST_TICK: AtomicU64 = AtomicU64::new(0);
+static MIDDLE_LAST_X10: AtomicI32 = AtomicI32::new(0);
+static MIDDLE_LAST_Y10: AtomicI32 = AtomicI32::new(0);
+
+/// 输入诊断（状态栏/诊断包）：钩子安装与滚轮/中键计数，实机定位用
+pub fn input_diagnostics() -> String {
+    format!(
+        "钩子[尝试{} GETMESSAGE{} MOUSE_LL{} 窗口{} 画布激活{} 矩形已知{}] 滚轮[见{} 受{} 最近delta{}] 中键[见{}]",
+        HOOK_INSTALL_TRIES.load(Ordering::Relaxed),
+        if INPUT_HOOK_INSTALLED.load(Ordering::Relaxed) {
+            "✓"
+        } else {
+            "✗"
+        },
+        if MOUSE_LL_INSTALLED.load(Ordering::Relaxed) {
+            "✓"
+        } else {
+            "✗"
+        },
+        if MAIN_HWND_RAW.load(Ordering::Relaxed) != 0 {
+            "✓"
+        } else {
+            "✗"
+        },
+        if WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+            "✓"
+        } else {
+            "✗"
+        },
+        if CANVAS_RECT_KNOWN.load(Ordering::Relaxed) {
+            "✓"
+        } else {
+            "✗"
+        },
+        WHEEL_SEEN.load(Ordering::Relaxed),
+        WHEEL_ACCEPTED.load(Ordering::Relaxed),
+        WHEEL_LAST_DELTA.load(Ordering::Relaxed),
+        MIDDLE_SEEN.load(Ordering::Relaxed),
+    )
+}
 
 /// app 每帧发布画布是否激活与尺寸（DIP）；左上角由指针事件动态记录
 pub fn set_wheel_canvas(active: bool, canvas_w_dip: f64, canvas_h_dip: f64) {
@@ -80,7 +128,10 @@ pub fn note_canvas_origin(x0_dip: f64, y0_dip: f64) {
 /// 光标（客户区 DIP）是否落在已记录的画布矩形内
 fn cursor_in_canvas(lx: f64, ly: f64) -> bool {
     if !CANVAS_RECT_KNOWN.load(Ordering::Relaxed) {
-        return false;
+        // 矩形未记录（指针还没在画布上移动过）时不再一律拒绝：
+        // 画布激活即接受，缩放中心用光标坐标钳制（旧逻辑此处恒
+        // false，是滚轮无反应的一个断点）
+        return WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed);
     }
     let x0 = CANVAS_X0_X10.load(Ordering::Relaxed) as f64 / 10.0;
     let y0 = CANVAS_Y0_X10.load(Ordering::Relaxed) as f64 / 10.0;
@@ -112,7 +163,9 @@ fn cursor_client_dip() -> Option<(f64, f64)> {
 
 /// 处理一条滚轮消息：光标在画布内则累积 delta+光标位置并返回 true（消费）
 fn push_wheel(wparam: WPARAM, lparam: LPARAM) -> bool {
+    WHEEL_SEEN.fetch_add(1, Ordering::Relaxed);
     let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
+    WHEEL_LAST_DELTA.store(delta, Ordering::Relaxed);
     if delta == 0 {
         return false;
     }
@@ -135,10 +188,17 @@ fn push_wheel(wparam: WPARAM, lparam: LPARAM) -> bool {
         if !cursor_in_canvas(lx, ly) {
             return false;
         }
+        // 双钩子去重：MOUSE_LL 与 GETMESSAGE 可能报同一格滚轮
+        let now = GetTickCount64();
+        let last = WHEEL_LAST_TICK.swap(now, Ordering::SeqCst);
+        if now.saturating_sub(last) < 25 && WHEEL_LAST_DELTA.load(Ordering::Relaxed) == delta {
+            return true;
+        }
         WHEEL_DELTA_ACC.fetch_add(delta, Ordering::SeqCst);
         WHEEL_CURSOR_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
         WHEEL_CURSOR_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
         WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        WHEEL_ACCEPTED.fetch_add(1, Ordering::Relaxed);
         true
     }
 }
@@ -160,6 +220,33 @@ unsafe extern "system" fn input_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     msg.message = WM_NULL;
                 }
             }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
+}
+
+#[repr(C)]
+struct MsllHookStruct {
+    pt: POINT,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra: usize,
+}
+/// WH_MOUSE_LL 低级鼠标钩子：不依赖 WinUI 子窗口消息分发，滚轮/中键
+/// 必达（GETMESSAGE 钩子在 WinUI 指针管线下可能截不到滚轮）。
+/// 只记录不吞消息（返回 CallNextHookEx），避免影响其他应用。
+unsafe extern "system" fn mouse_ll_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+        let info = unsafe { &*(lp as *const MsllHookStruct) };
+        if wp as u32 == WM_MOUSEWHEEL {
+            let delta = ((info.mouse_data >> 16) & 0xffff) as u16 as i16 as i32;
+            let lparam =
+                ((info.pt.y as u32 & 0xffff) << 16 | (info.pt.x as u32 & 0xffff)) as LPARAM;
+            // 复用 push_wheel 的坐标换算/画布判定（wparam 高字=delta）
+            push_wheel(((delta as u32 & 0xffff) << 16) as WPARAM, lparam);
+        } else if wp as u32 == WM_MBUTTONDOWN {
+            MIDDLE_SEEN.fetch_add(1, Ordering::Relaxed);
         }
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
@@ -380,6 +467,8 @@ pub struct DragTickResult {
     pub wheel: Option<(i32, f64, f64)>,
     /// 光标在画布内时的键盘虚拟键码（WH_GETMESSAGE 钩子截获）
     pub key: Option<i32>,
+    /// 中键拖拽平移增量 DIP（GetAsyncKeyState 轮询，不依赖 WinUI 指针事件）；(dx,dy,按下中)
+    pub middle_pan: Option<(f64, f64, bool)>,
     /// 窗口客户区尺寸（DIP，已除 DPI 缩放）；0=尚未取得（窗口未就绪/
     /// 不可见）。app 据此派生窄屏布局（1366x768@125% 约 1093x614 DIP）。
     pub client_w_dip: f64,
@@ -394,6 +483,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             changed: None,
             wheel: take_wheel_event(),
             key: take_key_event(),
+            middle_pan: None,
             client_w_dip: 0.0,
             client_h_dip: 0.0,
         };
@@ -407,6 +497,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 changed: None,
                 wheel: take_wheel_event(),
                 key: take_key_event(),
+                middle_pan: None,
                 client_w_dip: 0.0,
                 client_h_dip: 0.0,
             };
@@ -427,6 +518,29 @@ pub fn sample_edge_drag() -> DragTickResult {
         let lbtn = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
         let prev = PREV_LBTN.swap(lbtn, Ordering::Relaxed);
         let just_down = lbtn && !prev;
+        // 中键轮询平移：WinUI 指针事件未必报中键，GetAsyncKeyState 必达
+        let mbtn = (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0;
+        let prev_m = PREV_MBTN.swap(mbtn, Ordering::Relaxed);
+        let middle_pan = if WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) && mbtn {
+            if !prev_m {
+                MIDDLE_SEEN.fetch_add(1, Ordering::Relaxed);
+                MIDDLE_LAST_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
+                MIDDLE_LAST_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
+                Some((0.0, 0.0, true))
+            } else {
+                let dx = lx - MIDDLE_LAST_X10.load(Ordering::Relaxed) as f64 / 10.0;
+                let dy = ly - MIDDLE_LAST_Y10.load(Ordering::Relaxed) as f64 / 10.0;
+                MIDDLE_LAST_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
+                MIDDLE_LAST_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
+                if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                    Some((dx, dy, true))
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let pad = 8.0;
         let top_end = if SHOW_SETTINGS_FLAG.load(Ordering::Relaxed) {
@@ -515,6 +629,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                     changed: Some((nlw, nrw, npct, ndh, true)),
                     wheel: take_wheel_event(),
                     key: take_key_event(),
+                    middle_pan,
                     client_w_dip: cw,
                     client_h_dip: ch,
                 };
@@ -524,6 +639,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 changed: Some((nlw, nrw, npct, ndh, false)),
                 wheel: take_wheel_event(),
                 key: take_key_event(),
+                middle_pan,
                 client_w_dip: cw,
                 client_h_dip: ch,
             };
@@ -541,6 +657,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             changed: None,
             wheel: take_wheel_event(),
             key: take_key_event(),
+            middle_pan,
             client_w_dip: cw,
             client_h_dip: ch,
         }
@@ -659,10 +776,32 @@ unsafe extern "system" fn enum_thread_wnd(hwnd: HWND, lparam: LPARAM) -> i32 {
 }
 
 pub fn install_tray_hook_on_ui() {
-    if TRAY_INSTALLED.load(Ordering::Relaxed) {
-        return;
-    }
+    HOOK_INSTALL_TRIES.fetch_add(1, Ordering::Relaxed);
     unsafe {
+        // 输入钩子与托盘解耦：托盘/子类化失败也不能挡滚轮钩子；
+        // 可重复调用重试（旧逻辑只在启动500ms装一次且绑托盘成功，
+        // 窗口未就绪即永久失效——滚轮一直没实现的根因之一）
+        if !INPUT_HOOK_INSTALLED.load(Ordering::Relaxed) {
+            let hook = SetWindowsHookExW(
+                WH_GETMESSAGE,
+                Some(input_hook),
+                std::ptr::null_mut(),
+                GetCurrentThreadId(),
+            );
+            if !hook.is_null() {
+                INPUT_HOOK_INSTALLED.store(true, Ordering::Relaxed);
+            }
+        }
+        if !MOUSE_LL_INSTALLED.load(Ordering::Relaxed) {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_hook), hinst, 0);
+            if !hook.is_null() {
+                MOUSE_LL_INSTALLED.store(true, Ordering::Relaxed);
+            }
+        }
+        if TRAY_INSTALLED.load(Ordering::Relaxed) {
+            return;
+        }
         let tid = GetCurrentThreadId();
         let mut target: HWND = std::ptr::null_mut();
         EnumThreadWindows(
@@ -670,22 +809,11 @@ pub fn install_tray_hook_on_ui() {
             Some(enum_thread_wnd),
             (&mut target as *mut HWND) as LPARAM,
         );
-        if !target.is_null() && SetWindowSubclass(target, Some(tray_subclass_proc), 101, 0) != 0 {
+        if !target.is_null() {
             MAIN_HWND_RAW.store(target as isize, Ordering::SeqCst);
-            add_tray_icon(target);
-            TRAY_INSTALLED.store(true, Ordering::Relaxed);
-            // beta.19：WH_GETMESSAGE 只挂界面线程，截 WinUI 子窗口的
-            // WM_POINTERWHEEL/WM_MOUSEWHEEL/WM_KEYDOWN（顶层子类化收不到）
-            if !INPUT_HOOK_INSTALLED.load(Ordering::Relaxed) {
-                let hook = SetWindowsHookExW(
-                    WH_GETMESSAGE,
-                    Some(input_hook),
-                    std::ptr::null_mut(),
-                    GetCurrentThreadId(),
-                );
-                if !hook.is_null() {
-                    INPUT_HOOK_INSTALLED.store(true, Ordering::Relaxed);
-                }
+            if SetWindowSubclass(target, Some(tray_subclass_proc), 101, 0) != 0 {
+                add_tray_icon(target);
+                TRAY_INSTALLED.store(true, Ordering::Relaxed);
             }
         }
     }

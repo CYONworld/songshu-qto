@@ -215,11 +215,13 @@ pub fn build_wall_deduction_formula(
         format!("({gross_expr}-{})", deduct_terms.join("-"))
     };
     let thickness_expr = opts.thickness_expr.trim();
+    // 抹灰面积/墙体积公式统一下限 0：洞口超毛墙面时不产生负工程量
+    // （超额仍由上方 OpeningsExceedWall 提示人工核对）
     let (formula, unit) = if thickness_expr.is_empty() {
-        (net_expr, "m²".to_string())
+        (format!("MAX(0,{net_expr})"), "m²".to_string())
     } else {
         (
-            format!("{net_expr}*{thickness_expr}[墙厚]"),
+            format!("MAX(0,{net_expr}*{thickness_expr}[墙厚])"),
             "m³".to_string(),
         )
     };
@@ -501,7 +503,8 @@ mod tests {
         assert!(res.formula.contains("*层高[层高]"), "{}", res.formula);
         assert!(res.formula.contains("-D01_M010[扣洞口:"), "{}", res.formula);
         assert!(res.formula.contains("-D01_M011[扣洞口:"), "{}", res.formula);
-        assert!(res.formula.ends_with("*墙厚[墙厚]"), "{}", res.formula);
+        assert!(res.formula.starts_with("MAX(0,"), "{}", res.formula);
+        assert!(res.formula.ends_with("*墙厚[墙厚])"), "{}", res.formula);
         assert_eq!(res.gross_area_m2, Some(126.0));
         assert!((res.deducted_area_m2 - 10.89).abs() < 1e-9);
         assert!((res.net_area_m2.unwrap() - 115.11).abs() < 1e-9);
@@ -577,6 +580,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.net_area_m2, Some(-5.0));
+        // 公式下限 0：净量预览为负仅作提示，工程量不为负
+        assert!(res.formula.starts_with("MAX(0,"), "{}", res.formula);
         assert!(
             res.issues
                 .iter()

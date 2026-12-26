@@ -36,8 +36,8 @@ pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
 pub use room_face::{RoomFace, detect_room_faces};
 pub use sheet_scope::{
-    SheetScope, SheetScopeSource, detect_sheet_frames, filter_doc_to_scope,
-    unclaimed_wall_primitives,
+    SheetKind, SheetScope, SheetScopeSource, classify_sheet_kind, detect_sheet_frames,
+    filter_doc_to_scope, unclaimed_wall_primitives,
 };
 pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};
 
