@@ -24,7 +24,7 @@ pub use underlay::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, 
 
 pub use geometry::{
     GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, confidence_band, detect_geometry_candidates,
-    parse_door_window_spec,
+    geo_group_key_title, parse_door_window_spec,
 };
 pub use layer_assign::{
     AssignKind, LayerAssignment, detect_geometry_candidates_assigned, preselect_assignments,
@@ -34,7 +34,10 @@ pub use pdf::{
     manual_measure_area_m2, manual_measure_length_m,
 };
 pub use proxy::tangent_class_label;
-pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
+pub use rebar::{
+    RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_group_key_title,
+    rebar_unit_weight_kg_per_m,
+};
 pub use room_face::{
     ROOM_COVERAGE_WARN_THRESHOLD, RoomCoverageReport, RoomFace, check_room_coverage,
     detect_room_faces, estimate_building_area_m2, is_room_name_noise,
@@ -3118,7 +3121,12 @@ fn render_cad_pixmap(
             if !visibility[idx] && !is_sel {
                 continue;
             }
-            let (sx, sy) = to_s(r.center.0, r.center.1);
+            // beta.30 B4：徽章偏到环 bounds 右上角，不压环心挡图纸
+            let (sx, sy) = to_s(r.bounds.2, r.bounds.3);
+            let (sx, sy) = (
+                (sx + 2.0).clamp(10.0, (width as f32 - 10.0).max(10.0)),
+                (sy - 2.0).clamp(10.0, (height as f32 - 10.0).max(10.0)),
+            );
             if sx < -20.0 || sy < -20.0 || sx > width as f32 + 20.0 || sy > height as f32 + 20.0 {
                 continue;
             }
@@ -3153,13 +3161,19 @@ fn render_cad_pixmap(
                     );
                 }
             }
-            draw_number_badge(
+            // B3：类别筛选时非该类别环徽章同步压到35%
+            let badge_alpha = match opts.category_filter {
+                Some(f) if f != r.category && !is_sel && !is_hover => 89,
+                _ => 240,
+            };
+            draw_number_badge_alpha(
                 &mut pixmap,
                 sx,
                 sy,
                 r.number,
                 is_sel,
                 r.category.color_rgb(),
+                badge_alpha,
             );
         }
     }
@@ -3636,7 +3650,14 @@ fn draw_excluded_block_marker(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32) 
     }
 }
 
-/// 编号徽章：实心圆 + 白描边 + 七段数码管式数字（tiny-skia 无字体时的矢量画法）
+/// 编号徽章尺寸（beta.30 B4 固定小尺寸）：高16px胶囊，选中不放大
+/// 靠红底+白环区分。返回 (宽, 高)。
+pub fn number_badge_size(number: usize) -> (f32, f32) {
+    let n = number.to_string().len() as f32;
+    ((n * 5.4 + 6.0).max(16.0), 16.0)
+}
+
+/// 编号徽章：小胶囊 + 白描边 + 七段数码管式数字
 fn draw_number_badge(
     pixmap: &mut tiny_skia::Pixmap,
     cx: f32,
@@ -3645,21 +3666,36 @@ fn draw_number_badge(
     selected: bool,
     cat_rgb: (u8, u8, u8),
 ) {
+    draw_number_badge_alpha(pixmap, cx, cy, number, selected, cat_rgb, 240)
+}
+
+fn draw_number_badge_alpha(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    number: usize,
+    selected: bool,
+    cat_rgb: (u8, u8, u8),
+    alpha: u8,
+) {
     let digits: Vec<u8> = number.to_string().bytes().map(|b| b - b'0').collect();
-    let dw = 6.5f32; // 单个数字宽
-    let dh = 11.0f32; // 数字高
-    let total_w = dw * digits.len() as f32 + 2.0 * (digits.len().saturating_sub(1)) as f32;
-    let radius = (total_w * 0.5 + 5.0).max(11.0) * if selected { 1.25 } else { 1.0 };
-    // 圆底
+    let dw = 4.2f32;
+    let dh = 7.2f32;
+    let total_w = dw * digits.len() as f32 + 1.2 * (digits.len().saturating_sub(1)) as f32;
+    let (bw, bh) = number_badge_size(number);
+    let radius = bh * 0.5;
+    // 胶囊底（圆角矩形近似：左右半圆+中段）
     let mut pb = tiny_skia::PathBuilder::new();
-    pb.push_circle(cx, cy, radius);
+    if let Some(rect) = tiny_skia::Rect::from_xywh(cx - bw * 0.5, cy - radius, bw, bh) {
+        pb.push_rect(rect);
+    }
     if let Some(path) = pb.finish() {
         let mut paint = tiny_skia::Paint::default();
         paint.set_color(if selected {
             tiny_skia::Color::from_rgba8(220, 38, 38, 255)
         } else {
             // 徽章底色=构件类别色（墙橙/柱品红/梁蓝…），与图元着色一致
-            tiny_skia::Color::from_rgba8(cat_rgb.0, cat_rgb.1, cat_rgb.2, 240)
+            tiny_skia::Color::from_rgba8(cat_rgb.0, cat_rgb.1, cat_rgb.2, alpha)
         });
         paint.anti_alias = true;
         pixmap.fill_path(
@@ -3670,13 +3706,13 @@ fn draw_number_badge(
             None,
         );
         let mut ring = tiny_skia::Paint::default();
-        ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+        ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, alpha));
         ring.anti_alias = true;
         pixmap.stroke_path(
             &path,
             &ring,
             &tiny_skia::Stroke {
-                width: 1.8,
+                width: if selected { 2.0 } else { 1.2 },
                 ..Default::default()
             },
             tiny_skia::Transform::identity(),
@@ -3696,18 +3732,18 @@ fn draw_number_badge(
         [true, true, true, true, true, true, true],      // 8
         [true, true, true, true, false, true, true],     // 9
     ];
-    let scale_d = if selected { 1.25 } else { 1.0 };
+    let scale_d = 1.0f32;
     let (dw, dh) = (dw * scale_d, dh * scale_d);
     let total_w = total_w * scale_d;
     let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+    paint.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, alpha));
     paint.anti_alias = true;
     let stroke = tiny_skia::Stroke {
-        width: 1.7 * scale_d,
+        width: 1.1 * scale_d,
         ..Default::default()
     };
     for (i, d) in digits.iter().enumerate() {
-        let x0 = cx - total_w * 0.5 + i as f32 * (dw + 2.0 * scale_d);
+        let x0 = cx - total_w * 0.5 + i as f32 * (dw + 1.2 * scale_d);
         let y0 = cy - dh * 0.5;
         let (xm, ym, x1, y1) = (x0 + dw, y0 + dh * 0.5, x0 + dw, y0 + dh);
         let seg_pts: [((f32, f32), (f32, f32)); 7] = [

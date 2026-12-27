@@ -41,6 +41,42 @@ pub struct RebarAnnotation {
     pub note: String,
 }
 
+/// beta.30 B8 平法结果分组键+标题：类别+图层+构件+尺寸。
+pub fn rebar_group_key_title(a: &RebarAnnotation) -> (String, String) {
+    let (order, cat) = match a.kind {
+        RebarKind::Longitudinal => (0, "纵筋"),
+        RebarKind::Stirrup => (1, "箍筋"),
+        RebarKind::MemberSection => (2, "构件截面"),
+        RebarKind::Other => (3, "其他标注"),
+    };
+    let mut size = String::new();
+    if let Some(m) = &a.member {
+        size.push_str(m);
+        size.push(' ');
+    }
+    if let Some((b, h)) = a.section_mm {
+        size.push_str(&format!("{}×{} ", b.round() as i64, h.round() as i64));
+    }
+    if let Some(n) = a.count {
+        size.push_str(&format!("{n}根"));
+    }
+    if let Some(d) = a.diameter_mm {
+        size.push_str(&format!("Φ{}", d.round() as i64));
+    }
+    if let Some((d1, d2)) = a.spacing_mm {
+        size.push_str(&format!("@{}", d1.round() as i64));
+        if let Some(d2) = d2 {
+            size.push_str(&format!("/{}", d2.round() as i64));
+        }
+    }
+    let size = size.trim().to_string();
+    let size = if size.is_empty() { a.raw.clone() } else { size };
+    (
+        format!("{order}|{cat}|{}|{size}", a.layer),
+        format!("{cat}·[{}]·{size}", a.layer),
+    )
+}
+
 /// 钢筋理论重量 kg/m = 0.00617·d²（d 为直径 mm）。直径非正/非有限时返回 0。
 pub fn rebar_unit_weight_kg_per_m(diameter_mm: f64) -> f64 {
     if !diameter_mm.is_finite() || diameter_mm <= 0.0 {

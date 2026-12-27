@@ -190,6 +190,50 @@ impl GeoCandidate {
     }
 }
 
+/// beta.30 B8 识别结果分组键+标题：类别+图层+尺寸（mm取整，
+/// 墙厚按10mm档归并防碎组）。键带类别序号前缀，BTreeMap 排序即
+/// 类别→图层→尺寸。混凝土墙单列类别。
+pub fn geo_group_key_title(c: &GeoCandidate) -> (String, String) {
+    let mm = |m: f64| (m * 1000.0).round() as i64;
+    let (order, cat, size) = match c.kind {
+        GeoKind::Wall if c.is_concrete_wall => {
+            let t = ((mm(c.width_m) + 5) / 10) * 10;
+            (1, "混凝土墙", format!("{t}厚"))
+        }
+        GeoKind::Wall => {
+            let t = ((mm(c.width_m) + 5) / 10) * 10;
+            (0, "墙体", format!("{t}厚"))
+        }
+        GeoKind::Column => (
+            2,
+            "柱子",
+            format!(
+                "{}×{}",
+                mm(c.length_m.max(c.width_m)),
+                mm(c.length_m.min(c.width_m))
+            ),
+        ),
+        GeoKind::Door => (
+            3,
+            "门",
+            c.spec_code
+                .clone()
+                .unwrap_or_else(|| format!("宽{}", mm(c.length_m))),
+        ),
+        GeoKind::Window => (
+            4,
+            "窗",
+            c.spec_code
+                .clone()
+                .unwrap_or_else(|| format!("宽{}", mm(c.length_m))),
+        ),
+    };
+    (
+        format!("{order}|{cat}|{}|{size}", c.layer),
+        format!("{cat}·[{}]·{size}", c.layer),
+    )
+}
+
 /// 解析门窗规格编号：字母前缀（末字母 M=门 / C=窗，如 M、FM、C、TC；
 /// MC/MLC 门连窗按门计，与 gcsp-core 门窗表口径一致）
 /// + 2 位宽（分米）+ 2 位高（分米）。例：M0921 → ("M0921", 900, 2100)、

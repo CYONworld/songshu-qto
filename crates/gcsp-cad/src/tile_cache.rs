@@ -323,17 +323,37 @@ fn prim_style(
     color_idx: i16,
     is_hl: bool,
     filtered_out: bool,
+    category_focused: bool,
     highlight_active: bool,
     review_coloring: bool,
     unclaimed: bool,
 ) -> PrimStyle {
-    let (r, g, b, alpha, width) = if unclaimed && review_coloring {
-        (248, 48, 48, 255, 3.2) // 复核标红：未被任何构件认领的墙层线条
-    } else if is_hl {
-        (251, 191, 36, 255, 3.6) // 琥珀金高亮所追溯图层
+    let (r, g, b, alpha, width) = if is_hl {
+        (251, 191, 36, 255, 3.6) // 琥珀金高亮所追溯图层（筛选时保留全亮便于追溯）
     } else if filtered_out {
+        // beta.30 B3：筛选外类别降到约35%亮度（alpha 89）而非近乎隐藏，
+        // 线宽按类别原宽0.7倍保底1.1，未认领标红也一并压暗
+        let (r0, g0, b0) = if unclaimed && review_coloring {
+            (248, 48, 48)
+        } else {
+            cat.color_rgb()
+        };
+        let base_w: f32 = match cat {
+            ComponentCategory::Wall | ComponentCategory::ConcreteWall => 2.6,
+            ComponentCategory::Column => 2.8,
+            ComponentCategory::Beam => 1.9,
+            ComponentCategory::DoorWindow => 1.6,
+            _ => 1.2,
+        };
+        (r0, g0, b0, 89, (base_w * 0.7).max(1.1))
+    } else if category_focused && cat == ComponentCategory::Column {
         let (r0, g0, b0) = cat.color_rgb();
-        (r0, g0, b0, 22, 0.8) // 筛选外类别极淡，只留方位参照
+        (r0, g0, b0, 255, 4.0) // B3 只看柱：加粗描边（填充见下近实心）
+    } else if category_focused && cat == ComponentCategory::Beam {
+        let (r0, g0, b0) = cat.color_rgb();
+        (r0, g0, b0, 255, 2.8) // B3 只看梁：加粗
+    } else if unclaimed && review_coloring {
+        (248, 48, 48, 255, 3.2) // 复核标红：未被任何构件认领的墙层线条
     } else if highlight_active {
         let (r0, g0, b0) = cat.color_rgb();
         (r0, g0, b0, 110, 1.0)
@@ -355,12 +375,17 @@ fn prim_style(
             }
         }
     };
-    let fill_alpha = if !filtered_out
-        && matches!(
-            cat,
-            ComponentCategory::Wall | ComponentCategory::ConcreteWall | ComponentCategory::Column
-        ) {
-        Some(if is_hl { 70 } else { 46 })
+    let fill_alpha = if matches!(
+        cat,
+        ComponentCategory::Wall | ComponentCategory::ConcreteWall | ComponentCategory::Column
+    ) {
+        if filtered_out && !is_hl {
+            Some(16) // 46×35%：筛选外墙/柱保留实体感
+        } else if category_focused && cat == ComponentCategory::Column && !is_hl {
+            Some(205) // B3 只看柱近实心填充
+        } else {
+            Some(if is_hl { 70 } else { 46 })
+        }
     } else {
         None
     };
@@ -571,6 +596,7 @@ fn draw_static_direct(
             color_idx,
             is_hl,
             filtered_out,
+            opts.category_filter == Some(cat),
             highlight_layer.is_some(),
             opts.review_coloring,
             opts.unclaimed_prims.contains(&prim_idx),
@@ -882,6 +908,7 @@ fn render_missing_rect(
             color_idx,
             false,
             filtered_out,
+            opts.category_filter == Some(cat),
             false,
             opts.review_coloring,
             opts.unclaimed_prims.contains(&prim_idx),
@@ -997,7 +1024,7 @@ fn draw_highlight_overlay(
         .get(highlight_layer)
         .copied()
         .unwrap_or(ComponentCategory::Other);
-    let style = prim_style(cat, 7, true, false, true, true, false);
+    let style = prim_style(cat, 7, true, false, false, true, true, false);
     // 视口世界范围（外扩描边余量）做包围盒裁剪
     let margin = 48.0 / scale;
     let view = (
