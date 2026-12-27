@@ -847,15 +847,27 @@ fn parallel_pairs(segs: &[Seg]) -> Vec<PairInfo> {
         }
         let mid_ang = (b as f64 + 0.5) * bin_width;
         let n_ref = (-mid_ang.sin(), mid_ang.cos());
-        let mut items: Vec<(f64, usize)> = members
+        let dir_ref = (mid_ang.cos(), mid_ang.sin());
+        // beta.26 空间预过滤：沿轴区间不重叠的线对不可能配对（多幅
+        // 平面并排时同法向坐标线段极多，旧版逐对 pair_info 全图
+        // 3.5s）；区间预计算后内层只做两次比较。
+        let mut items: Vec<(f64, usize, f64, f64)> = members
             .iter()
-            .map(|&i| (dot(segs[i].mid, n_ref), i))
+            .map(|&i| {
+                let (ta, tb) = (dot(segs[i].a, dir_ref), dot(segs[i].b, dir_ref));
+                (dot(segs[i].mid, n_ref), i, ta.min(tb), ta.max(tb))
+            })
             .collect();
         items.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
         for left in 0..items.len() {
             for right in (left + 1)..items.len() {
                 if items[right].0 - items[left].0 > 1.6 {
                     break;
+                }
+                // 沿轴重叠须 >0.05m（pair_info 同口径，留 0.1 余量
+                // 容方向角偏差），否则跳过且不进 seen 哈希
+                if items[left].3.min(items[right].3) - items[left].2.max(items[right].2) <= -0.1 {
+                    continue;
                 }
                 let (i, j) = if items[left].1 < items[right].1 {
                     (items[left].1, items[right].1)
@@ -2447,9 +2459,19 @@ fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> 
 /// 几何构件识别入口：识别墙/柱/门/窗候选并与图层分类合并去重。
 /// 结果按类别（墙、柱、门、窗）再按中心坐标排序，顺序确定。
 pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
+    let prof = std::env::var_os("GCSP_PROFILE").is_some();
+    let t0 = std::time::Instant::now();
     let scale = doc_scale(doc);
     let segs = extract_segments(doc, scale);
     let pairs = parallel_pairs(&segs);
+    if prof {
+        eprintln!(
+            "[prof] segs={} pairs={} {:?}",
+            segs.len(),
+            pairs.len(),
+            t0.elapsed()
+        );
+    }
     let endpoints = EndpointIndex::new(&segs);
 
     let (windows, window_pairs) = detect_windows(&segs, &pairs, scale);
@@ -2461,10 +2483,20 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
         scale,
     ));
     cands.extend(detect_columns_from_lines(&segs, &pairs, &endpoints, scale));
+    if prof {
+        eprintln!(
+            "[prof] windows+walls+cols {:?} cands={}",
+            t0.elapsed(),
+            cands.len()
+        );
+    }
     cands.extend(detect_columns_and_rings(doc, scale));
     cands.extend(detect_doors(doc, &segs, &endpoints, scale));
     cands.extend(detect_from_closed_regions(doc, scale));
     cands.extend(detect_from_blocks(doc, scale));
+    if prof {
+        eprintln!("[prof] all detect {:?} cands={}", t0.elapsed(), cands.len());
+    }
 
     // 图块展开几何识别出的门/窗：从来源图块名补规格编号
     // （M0921 块内弧识别为门时同样带 900×2100 规格，供按规格
@@ -2488,6 +2520,9 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
     // 先跨类抑制，再共线合并碎墙段，合并后重新合理性过滤 + 同类去重；
     // 合并段同样跑墙段标注（合并后单段 >60m 也封顶不默认勾选）
     let merged = merge_collinear_walls(suppress_cross_kind(cands, scale), scale);
+    if prof {
+        eprintln!("[prof] suppress+merge {:?}", t0.elapsed());
+    }
     let merged: Vec<GeoCandidate> = merged
         .into_iter()
         .filter(|c| candidate_is_plausible(c, scale))

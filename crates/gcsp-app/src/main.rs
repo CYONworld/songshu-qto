@@ -1369,6 +1369,9 @@ struct GcspApp {
     /// 待确认队列/图块计数缓存：仅图纸或排除集变化时重算，渲染/拖拽不重扫图元（防卡死）
     cad_uncertain_cache: Vec<UncertainItem>,
     cad_block_counts_cache: Vec<BlockCount>,
+    /// beta.26 未认领墙线标红缓存：几何扫描完成时算一次，
+    /// options 每帧只 clone 集合（真图旧版每帧 O(P·W) 重算）
+    cad_unclaimed_cache: HashSet<usize>,
     /// 重导差异报告 + 被人工覆盖/锁定保留待确认的新量测
     diff_report: Vec<MeasurementDiff>,
     diff_held: Vec<MeasurementRecord>,
@@ -2410,6 +2413,14 @@ impl GcspApp {
     }
 
     fn cad_render_options(&self) -> CadRenderOptions {
+        self.cad_render_options_ex(true)
+    }
+    /// beta.26 轻量 options：滚轮/悬停/吸附/拾取只需变换参数，
+    /// 不构建 markers、不算未认领标红（真图每帧数十 ms 来源）
+    fn cad_render_options_light(&self) -> CadRenderOptions {
+        self.cad_render_options_ex(false)
+    }
+    fn cad_render_options_ex(&self, full: bool) -> CadRenderOptions {
         CadRenderOptions {
             zoom: self.cad_zoom,
             pan_x_frac: self.cad_pan_x,
@@ -2435,7 +2446,9 @@ impl GcspApp {
             // 平法+几何画布标记共用 rebar_markers 通道（菱形+序号徽章）：
             // 平法在前、几何候选 center 在后，仅当扫描结果属于当前图纸时
             // 才画；定位选中下标按此偏移换算，locate 时互清对方选中。
-            rebar_markers: {
+            rebar_markers: if !full {
+                Vec::new()
+            } else {
                 let mut markers: Vec<(f64, f64, bool)> = if self.rebar_scanned_for.as_deref()
                     == Some(self.active_drawing_id().as_str())
                 {
@@ -2477,17 +2490,11 @@ impl GcspApp {
             manual_closed: self.cad_tool == CadTool::MeasurePolygon && self.cad_poly_pts.len() >= 3,
             review_coloring: self.review_coloring,
             // 复核标红：当前图纸已几何扫描时，未被墙候选认领的墙线标红
-            unclaimed_prims: if self.review_coloring
+            unclaimed_prims: if full
+                && self.review_coloring
                 && self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str())
             {
-                self.cad_doc
-                    .as_ref()
-                    .map(|cad| {
-                        unclaimed_wall_primitives(cad, &self.geo_candidates)
-                            .into_iter()
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                self.cad_unclaimed_cache.clone()
             } else {
                 HashSet::new()
             },
@@ -2520,7 +2527,7 @@ impl GcspApp {
         let cv_w = self.eff_canvas_w();
         let px = sx / cv_w * 960.0;
         let py = sy / (cv_w * 0.625) * 600.0;
-        let opts = self.cad_render_options();
+        let opts = self.cad_render_options_light();
         let Some(cad) = self.cad_doc.clone() else {
             return;
         };
@@ -2736,7 +2743,7 @@ impl GcspApp {
         self.cad_preview_offset.0 += dx_dip;
         self.cad_preview_offset.1 += dy_dip;
         let Some(cad) = &self.cad_doc else { return };
-        let opts = self.cad_render_options();
+        let opts = self.cad_render_options_light();
         let (scale, _) = view_transform(cad, 960, 600, &opts);
         let base = opts
             .focus_bounds
@@ -2925,20 +2932,29 @@ impl GcspApp {
         };
         let px = sx / cv_w * 960.0;
         let py = sy / (cv_w * 0.625) * 600.0;
-        let Some(cad) = self.cad_doc.clone() else {
-            return;
+        // beta.26 滚轮零拷贝：借用算标量后释放，不再每帧深拷贝整图
+        let (wx, wy, base) = {
+            let Some(cad) = self.cad_doc.as_ref() else {
+                return;
+            };
+            let opts = self.cad_render_options_light();
+            let w = screen_to_world(cad, 960, 600, &opts, px, py);
+            let base = opts
+                .focus_bounds
+                .unwrap_or_else(|| cad.effective_view_bounds());
+            (w.0, w.1, base)
         };
-        let opts = self.cad_render_options();
-        let (wx, wy) = screen_to_world(&cad, 960, 600, &opts, px, py);
         let old_zoom = self.cad_zoom;
         self.cad_zoom = (self.cad_zoom * factor).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
         self.cad_view_version = self.cad_view_version.wrapping_add(1);
         // 反算 pan 使 (wx,wy) 仍落在光标像素处
-        let opts2 = self.cad_render_options();
-        let (scale, _) = view_transform(&cad, 960, 600, &opts2);
-        let base = opts2
-            .focus_bounds
-            .unwrap_or_else(|| cad.effective_view_bounds());
+        let scale = {
+            let Some(cad) = self.cad_doc.as_ref() else {
+                return;
+            };
+            let opts2 = self.cad_render_options_light();
+            view_transform(cad, 960, 600, &opts2).0
+        };
         let span_x = (base.2 - base.0).max(1.0);
         let span_y = (base.3 - base.1).max(1.0);
         if scale > 0.0 {
@@ -3357,6 +3373,14 @@ impl GcspApp {
                 "；墙已勾选 {wall_checked}/{n_wall} 段、中心线合计 {wall_centerline:.2}m，自动算量将生成砌体 m³ 行"
             )
         };
+        // beta.26 标红只在扫描完成算一次（scoped 图纸坐标与整图
+        // 图元下标一致性：分幅时候选来自裁后图纸，标红按整图
+        // 候选中心线判定，网格索引后真图约 14ms 一次性）
+        self.cad_unclaimed_cache = self
+            .cad_doc
+            .as_ref()
+            .map(|cad| unclaimed_wall_primitives(cad, &cands).into_iter().collect())
+            .unwrap_or_default();
         self.geo_candidates = cands;
         self.geo_scanned_for = Some(d_id);
         self.geo_selected = None;
@@ -3922,6 +3946,7 @@ impl Component for GcspApp {
             cad_last_snap_check: None,
             cad_uncertain_cache: Vec::new(),
             cad_block_counts_cache: Vec::new(),
+            cad_unclaimed_cache: HashSet::new(),
             diff_report: Vec::new(),
             diff_held: Vec::new(),
             col_drag: None,
@@ -5418,7 +5443,7 @@ impl Component for GcspApp {
                 self.cad_drag = Some((sx, sy, sx, sy, false));
                 if self.cad_tool == CadTool::ScopeSelect {
                     let cv_w = self.eff_canvas_w();
-                    let opts = self.cad_render_options();
+                    let opts = self.cad_render_options_light();
                     self.scope_drag_start = self.cad_doc.as_ref().map(|cad| {
                         screen_to_world(
                             cad,
@@ -5461,7 +5486,7 @@ impl Component for GcspApp {
                         let cv_w = self.eff_canvas_w();
                         let px = sx / cv_w * 960.0;
                         let py = sy / (cv_w * 0.625) * 600.0;
-                        let opts = self.cad_render_options();
+                        let opts = self.cad_render_options_light();
                         let hover = self.cad_doc.as_ref().and_then(|cad| {
                             let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
                             let view = opts
@@ -5492,7 +5517,7 @@ impl Component for GcspApp {
                         let cv_w = self.eff_canvas_w();
                         let px = sx / cv_w * 960.0;
                         let py = sy / (cv_w * 0.625) * 600.0;
-                        let opts = self.cad_render_options();
+                        let opts = self.cad_render_options_light();
                         if let Some(cad) = &self.cad_doc {
                             let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
                             let view = opts
@@ -5558,7 +5583,7 @@ impl Component for GcspApp {
                         (self.scope_drag_start.take(), self.cad_doc.clone())
                     {
                         let cv_w = self.eff_canvas_w();
-                        let opts = self.cad_render_options();
+                        let opts = self.cad_render_options_light();
                         let b = screen_to_world(
                             &cad,
                             960,
@@ -9566,6 +9591,11 @@ impl Component for GcspApp {
                             .then_with(|| a.0.cmp(b.0))
                     });
                     let mut last_cat: Option<ComponentCategory> = None;
+                    // beta.26 图层列表全局行预算：真图 67 层/1009 环
+                    // 全量控件进非虚拟化 StackPanel 每帧布局是掉帧
+                    // 主因；环行+图块行合计封顶 120，超出提示分幅/
+                    // 筛选后查看（图层卡本身保留，显隐/定位不受影响）
+                    let mut layer_row_budget: usize = 120;
                     for (lname, stat) in grouped_layers {
                         let cat = classify_layer_category(lname);
                         if last_cat != Some(cat) {
@@ -9594,7 +9624,8 @@ impl Component for GcspApp {
                         }
                         let mut lc: Vec<View> = vec![Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto]).column_spacing(4.0).children(header_btns).into()];
                         if is_q {
-                            for (ri, reg) in stat.closed_regions.iter().take(100).enumerate() {
+                            for (ri, reg) in stat.closed_regions.iter().take(layer_row_budget.min(30)).enumerate() {
+                                layer_row_budget = layer_row_budget.saturating_sub(1);
                                 let (a, p) = (reg.area_raw * scale * scale, reg.perimeter_raw * scale);
                                 let gno = region_global_number(cad, lname, ri).unwrap_or(ri + 1);
                                 let is_sel = self.cad_selected_region.as_ref()
@@ -9606,10 +9637,11 @@ impl Component for GcspApp {
                                     Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("+房间地面/踢脚/墙面", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, true))),
                                 )).into());
                             }
-                            if stat.closed_regions.len() > 100 {
-                                lc.push(TextBlock::new().text(format!("（闭合环共 {} 个，列表只显示前 100 个；其余可在图纸上点击编号徽章选中）", stat.closed_regions.len())).foreground(fg_mut.clone()).font_size(11.0).into());
+                            if stat.closed_regions.len() > 30 {
+                                lc.push(TextBlock::new().text(format!("（闭合环共 {} 个，列表每层最多显示 30 个且全局封顶；其余可在图纸上点击编号徽章选中，或分幅后查看）", stat.closed_regions.len())).foreground(fg_mut.clone()).font_size(11.0).into());
                             }
-                            for bc in self.cad_block_counts_cache.iter().filter(|b| &b.layer == lname) {
+                            for bc in self.cad_block_counts_cache.iter().filter(|b| &b.layer == lname).take(layer_row_budget.min(20)) {
+                                layer_row_budget = layer_row_budget.saturating_sub(1);
                                 let bname = bc.name.clone();
                                 lc.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
                                     TextBlock::new().text(if bc.excluded > 0 {

@@ -157,6 +157,14 @@ pub(crate) fn merge_collinear_segments(
         'outer: for i in 0..segs.len() {
             for j in (i + 1)..segs.len() {
                 let (si, sj) = (&segs[i], &segs[j]);
+                // beta.26 距离预过滤：桥接间隙上限约 3m，中点距
+                // 超过半长和+4m 不可能合并（多幅并排时省掉绝大
+                // 多数逐对判定，旧版重启式扫描真图房间求面 2.5s）
+                let (mi, mj) = (si.mid(), sj.mid());
+                let max_mid = (si.len() + sj.len()) * 0.5 + 4.0;
+                if (mi.0 - mj.0).abs() > max_mid || (mi.1 - mj.1).abs() > max_mid {
+                    continue;
+                }
                 let (di, dj) = (si.dir(), sj.dir());
                 if cross(di, dj).abs() > 0.035 {
                     continue; // 不平行
@@ -237,6 +245,16 @@ pub(crate) fn extend_segments_to_intersections(segs: &mut [CenterSeg]) {
                     if j == i {
                         continue;
                     }
+                    // beta.26 包围盒预过滤：交点在端点 0.5m 内且
+                    // 落在对方段 ±0.5m，对方包围盒外扩 1m 不含
+                    // 端点则不可能
+                    if endpoint.0 < sj.a.0.min(sj.b.0) - 1.0
+                        || endpoint.0 > sj.a.0.max(sj.b.0) + 1.0
+                        || endpoint.1 < sj.a.1.min(sj.b.1) - 1.0
+                        || endpoint.1 > sj.a.1.max(sj.b.1) + 1.0
+                    {
+                        continue;
+                    }
                     let dj = sj.dir();
                     let denom = cross(outward, dj);
                     if denom.abs() < 0.25 {
@@ -278,6 +296,14 @@ fn split_crossings(segs: &mut Vec<CenterSeg>) {
         'search: for i in 0..segs.len() {
             for j in (i + 1)..segs.len() {
                 let (si, sj) = (&segs[i], &segs[j]);
+                // beta.26 距离预过滤：桥接间隙上限约 3m，中点距
+                // 超过半长和+4m 不可能合并（多幅并排时省掉绝大
+                // 多数逐对判定，旧版重启式扫描真图房间求面 2.5s）
+                let (mi, mj) = (si.mid(), sj.mid());
+                let max_mid = (si.len() + sj.len()) * 0.5 + 4.0;
+                if (mi.0 - mj.0).abs() > max_mid || (mi.1 - mj.1).abs() > max_mid {
+                    continue;
+                }
                 let (di, dj) = (si.dir(), sj.dir());
                 let denom = cross(di, dj);
                 if denom.abs() < 0.25 {

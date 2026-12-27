@@ -2489,13 +2489,20 @@ pub fn closed_region_refs(doc: &CadDocument) -> Vec<ClosedRegionRef> {
 }
 
 pub fn region_global_number(doc: &CadDocument, layer: &str, region_index: usize) -> Option<usize> {
-    closed_region_refs(doc)
-        .into_iter()
-        .find(|r| r.layer == layer && r.region_index == region_index)
-        .map(|r| r.number)
+    // beta.26 前缀和 O(图层数)：旧版每调用全量构造闭合环表，
+    // 图层列表每行调用一次形成 O(行数×环数) 每帧重建（真图
+    // 1009 环）。编号口径与 closed_region_refs 一致：按 layers
+    // BTreeMap 顺序逐层累加闭合环数。
+    let mut base = 0usize;
+    for (name, stat) in &doc.layers {
+        if name == layer {
+            return (region_index < stat.closed_regions.len()).then_some(base + region_index + 1);
+        }
+        base += stat.closed_regions.len();
+    }
+    None
 }
 
-/// 某图层全部图元的范围（定位缩放用）
 pub fn layer_bounds(doc: &CadDocument, layer: &str) -> Option<(f64, f64, f64, f64)> {
     let mut pts: Vec<(f64, f64)> = Vec::new();
     for prim in &doc.primitives {

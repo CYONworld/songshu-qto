@@ -236,6 +236,14 @@ fn build_planar_edges(segs: &[CenterSeg]) -> Vec<Edge> {
     for i in 0..segs.len() {
         for j in (i + 1)..segs.len() {
             let (si, sj) = (&segs[i], &segs[j]);
+            // beta.26 包围盒预过滤：不相交的段无交点可打断
+            if si.a.0.min(si.b.0) > sj.a.0.max(sj.b.0) + 0.01
+                || sj.a.0.min(sj.b.0) > si.a.0.max(si.b.0) + 0.01
+                || si.a.1.min(si.b.1) > sj.a.1.max(sj.b.1) + 0.01
+                || sj.a.1.min(sj.b.1) > si.a.1.max(si.b.1) + 0.01
+            {
+                continue;
+            }
             let (di, dj) = (si.dir(), sj.dir());
             let denom = cross(di, dj);
             if denom.abs() < 0.035 {

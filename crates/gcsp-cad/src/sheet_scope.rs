@@ -707,6 +707,34 @@ pub fn unclaimed_wall_primitives(doc: &CadDocument, candidates: &[GeoCandidate])
         .filter(|c| c.kind == GeoKind::Wall)
         .filter_map(|c| c.endpoints.map(|e| (e.0, e.1, c.width_m.max(0.1))))
         .collect();
+    // beta.26 空间网格索引墙候选（格 2m）：旧版每墙图元遍历全部
+    // 墙候选 O(P·W)，且 app 每帧 options 都重算；网格后只查邻格。
+    let cell = 2.0 / scale;
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (wi, &(wa, wb, thick_m)) in walls.iter().enumerate() {
+        let tol = ((thick_m * 0.5).max(0.05) + 0.03) / scale;
+        let (x0, x1) = (wa.0.min(wb.0) - tol, wa.0.max(wb.0) + tol);
+        let (y0, y1) = (wa.1.min(wb.1) - tol, wa.1.max(wb.1) + tol);
+        let (cx0, cx1) = ((x0 / cell).floor() as i64, (x1 / cell).floor() as i64);
+        let (cy0, cy1) = ((y0 / cell).floor() as i64, (y1 / cell).floor() as i64);
+        if (cx1 - cx0).abs() > 200 || (cy1 - cy0).abs() > 200 {
+            continue; // 超长段不入网格，下方全表兜底单独查
+        }
+        for cx in cx0..=cx1 {
+            for cy in cy0..=cy1 {
+                grid.entry((cx, cy)).or_default().push(wi);
+            }
+        }
+    }
+    let long_walls: Vec<usize> = walls
+        .iter()
+        .enumerate()
+        .filter(|(_, (wa, wb, _))| {
+            ((wb.0 - wa.0).abs() / cell) > 200.0 || ((wb.1 - wa.1).abs() / cell) > 200.0
+        })
+        .map(|(i, _)| i)
+        .collect();
     let mut out = Vec::new();
     for (i, prim) in doc.primitives.iter().enumerate() {
         if classify_layer_category(prim.layer()) != ComponentCategory::Wall {
@@ -730,10 +758,17 @@ pub fn unclaimed_wall_primitives(doc: &CadDocument, candidates: &[GeoCandidate])
                 return false;
             }
             let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
-            !walls.iter().any(|&(wa, wb, thick_m)| {
+            let key = ((mid.0 / cell).floor() as i64, (mid.1 / cell).floor() as i64);
+            let claimed = |wi: &usize| {
+                let (wa, wb, thick_m) = walls[*wi];
                 let tol_raw = ((thick_m * 0.5).max(0.05) + 0.03) / scale;
                 point_segment_claim(mid, wa, wb, tol_raw)
-            })
+            };
+            !(grid
+                .get(&key)
+                .map(|v| v.iter().any(claimed))
+                .unwrap_or(false)
+                || long_walls.iter().any(claimed))
         });
         if unclaimed {
             out.push(i);
