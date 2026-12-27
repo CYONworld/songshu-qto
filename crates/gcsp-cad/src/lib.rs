@@ -2627,6 +2627,128 @@ fn badge_visibility_for(
     }
 }
 
+/// 几何/平法标记小点抽稀的最小屏幕间距（渲染像素）：默认（编号徽章
+/// 开关关）未选中/未悬停标记只画小圆点，且与已保留小点（及选中/
+/// 悬停徽章中心）的屏幕距离小于此值时不画，避免密密麻麻遮挡图纸；
+/// 放大后屏幕间距变大，保留的小点自然变多。
+pub const MARKER_DOT_MIN_SPACING_PX: f64 = 28.0;
+
+/// 编号徽章开关开（全部显示）时最多画的标记徽章数（选中/悬停不受此
+/// 限，定位必达）；与 beta.27 以前的 500 上限一致，防超大图重绘卡顿。
+pub const MARKER_BADGE_MAX: usize = 500;
+
+/// 单个几何/平法标记的画法（见 [`marker_badge_styles`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerBadgeStyle {
+    /// 菱形 + 编号徽章（选中放大红色、悬停琥珀、其余按勾选着色）
+    Badge,
+    /// 半透明小圆点（半径 <=3px），不画编号
+    Dot,
+    /// 不画
+    Hidden,
+}
+
+/// 几何/平法标记可见性纯函数：`screen_points` 为各标记的屏幕坐标
+/// （渲染像素，与 `rebar_markers` 同序），`selected`/`hover` 为标记
+/// 下标（越界忽略），`canvas_w`/`canvas_h` 为画布像素尺寸。
+///
+/// - 选中/悬停恒为 [`MarkerBadgeStyle::Badge`]（定位/悬停必达，
+///   快速预览与 500 上限都不例外）；
+/// - `fast_preview`（拖拽中）：其余全 Hidden，保流畅；
+/// - `show_all`（编号徽章开关开）：其余前 [`MARKER_BADGE_MAX`] 个
+///   Badge，超出 Hidden；
+/// - 默认（开关关）：其余按屏幕间距抽稀为 Dot——贪心按下标顺序
+///   保留，与已保留点及选中/悬停中心距离 < [`MARKER_DOT_MIN_SPACING_PX`]
+///   的不画；画布外（容差 4px）的点 Hidden 且不占用间距名额，
+///   免得画布外标记挤掉边缘可见点。放大后间距变大、Dot 变多。
+///
+/// 返回长度恒为 `screen_points.len()`。网格哈希查邻居，复杂度近线性，
+/// 候选上万也不拖慢重绘。
+pub fn marker_badge_styles(
+    screen_points: &[(f64, f64)],
+    canvas_w: f64,
+    canvas_h: f64,
+    selected: Option<usize>,
+    hover: Option<usize>,
+    show_all: bool,
+    fast_preview: bool,
+) -> Vec<MarkerBadgeStyle> {
+    let count = screen_points.len();
+    let mut styles = vec![MarkerBadgeStyle::Hidden; count];
+    for idx in [selected, hover].into_iter().flatten() {
+        if idx < count {
+            styles[idx] = MarkerBadgeStyle::Badge;
+        }
+    }
+    if fast_preview {
+        return styles;
+    }
+    if show_all {
+        for (i, style) in styles.iter_mut().enumerate() {
+            if i < MARKER_BADGE_MAX {
+                *style = MarkerBadgeStyle::Badge;
+            }
+        }
+        return styles;
+    }
+    // 默认抽稀小点：网格边长=最小间距，只查 3x3 相邻格内的已保留点
+    let spacing = MARKER_DOT_MIN_SPACING_PX;
+    let cell_of = |p: (f64, f64)| {
+        (
+            (p.0 / spacing).floor() as i64,
+            (p.1 / spacing).floor() as i64,
+        )
+    };
+    let mut kept: std::collections::HashMap<(i64, i64), Vec<(f64, f64)>> =
+        std::collections::HashMap::new();
+    let reserve = |kept: &mut std::collections::HashMap<(i64, i64), Vec<(f64, f64)>>,
+                   p: (f64, f64)| {
+        if p.0.is_finite() && p.1.is_finite() {
+            kept.entry(cell_of(p)).or_default().push(p);
+        }
+    };
+    // 选中/悬停徽章中心先占位，其 28px 内不再画小点（免得贴徽章）
+    for idx in [selected, hover].into_iter().flatten() {
+        if idx < count {
+            reserve(&mut kept, screen_points[idx]);
+        }
+    }
+    for (i, &p) in screen_points.iter().enumerate() {
+        if styles[i] == MarkerBadgeStyle::Badge {
+            continue;
+        }
+        if !p.0.is_finite()
+            || !p.1.is_finite()
+            || p.0 < -4.0
+            || p.1 < -4.0
+            || p.0 > canvas_w + 4.0
+            || p.1 > canvas_h + 4.0
+        {
+            continue;
+        }
+        let (cx, cy) = cell_of(p);
+        let mut too_close = false;
+        'neighbors: for gx in (cx - 1)..=(cx + 1) {
+            for gy in (cy - 1)..=(cy + 1) {
+                if let Some(points) = kept.get(&(gx, gy)) {
+                    for &q in points {
+                        let (dx, dy) = (p.0 - q.0, p.1 - q.1);
+                        if dx * dx + dy * dy < spacing * spacing {
+                            too_close = true;
+                            break 'neighbors;
+                        }
+                    }
+                }
+            }
+        }
+        if !too_close {
+            styles[i] = MarkerBadgeStyle::Dot;
+            reserve(&mut kept, p);
+        }
+    }
+    styles
+}
+
 /// 渲染选项：focus_bounds 有值时画布缩放定位到该范围（闭合环/图层/全图）
 #[derive(Debug, Clone)]
 pub struct CadRenderOptions {
@@ -2653,6 +2775,18 @@ pub struct CadRenderOptions {
     pub rebar_markers: Vec<(f64, f64, bool)>,
     /// 平法列表中定位选中的标注下标（红色放大标记）
     pub rebar_selected: Option<usize>,
+    /// 鼠标悬停的几何/平法标记下标（`rebar_markers` 通道内下标，
+    /// 由 app 按指针位置拾取后传入）：琥珀菱形+编号徽章；
+    /// 编号徽章开关关时与选中标记一同保留，其余只画抽稀小点。
+    /// None=无悬停。
+    pub rebar_hover: Option<usize>,
+    /// 编号徽章开关（beta.28，默认 false）：false=几何/平法标记
+    /// 只画选中/悬停编号徽章，未选中按屏幕间距抽稀为小圆点
+    /// （见 [`marker_badge_styles`]），不再密密麻麻遮挡图纸；
+    /// true=全部画编号徽章（上限 [`MARKER_BADGE_MAX`]，选中/悬停
+    /// 不受限）。闭合环徽章由 app 同步映射到 `badge_mode`
+    /// （关=SelectedAndHover，开=Auto）。
+    pub show_all_marker_badges: bool,
     /// beta.12 手动描量叠加标记（描长/描面积）：世界坐标顶点序列，
     /// 画顶点圆点 + 连线；空=不画。坐标系与图元一致（图片图纸为像素
     /// 坐标、扫描 PDF 为 pt 坐标），由 app 按点击反算后传入。
@@ -2685,6 +2819,8 @@ impl Default for CadRenderOptions {
             fast_preview: false,
             rebar_markers: Vec::new(),
             rebar_selected: None,
+            rebar_hover: None,
+            show_all_marker_badges: false,
             manual_points: Vec::new(),
             manual_closed: false,
             review_coloring: true,
@@ -2772,6 +2908,8 @@ pub fn render_cad_preview_png(
         fast_preview: false,
         rebar_markers: Vec::new(),
         rebar_selected: None,
+        rebar_hover: None,
+        show_all_marker_badges: false,
         manual_points: Vec::new(),
         manual_closed: false,
         review_coloring: true,
@@ -2990,23 +3128,60 @@ fn render_cad_pixmap(
         }
     }
     // beta.8 平法标注标记（最上层）：勾选=紫菱形，未勾选=灰菱形，
-    // 定位选中=红菱形放大；序号徽章与右侧平法列表一一对应。
-    // 快速预览（画布拖拽平移）时只画选中，避免大图标记拖慢重绘。
+    // 定位选中=红菱形放大；序号徽章与右侧平法/几何列表一一对应。
+    // beta.28 编号徽章开关默认关：只画选中/悬停徽章，未选中按屏幕
+    // 间距抽稀为半透明小圆点（放大后小点变多），不再密密麻麻遮挡
+    // 图纸；开关开=全部徽章（上限 MARKER_BADGE_MAX）。快速预览
+    // （画布拖拽平移）时只画选中/悬停徽章，避免大图标记拖慢重绘。
+    let marker_screen: Vec<(f64, f64)> = opts
+        .rebar_markers
+        .iter()
+        .map(|&(mx, my, _)| {
+            let (sx, sy) = to_s(mx, my);
+            (sx as f64, sy as f64)
+        })
+        .collect();
+    let marker_styles = marker_badge_styles(
+        &marker_screen,
+        width as f64,
+        height as f64,
+        opts.rebar_selected,
+        opts.rebar_hover,
+        opts.show_all_marker_badges,
+        opts.fast_preview,
+    );
     for (i, &(mx, my, checked)) in opts.rebar_markers.iter().enumerate() {
+        let style = marker_styles[i];
+        if style == MarkerBadgeStyle::Hidden {
+            continue;
+        }
         let is_sel = opts.rebar_selected == Some(i);
-        if opts.fast_preview && !is_sel {
-            continue;
-        }
-        if i >= 500 && !is_sel {
-            continue;
-        }
+        let is_hover = !is_sel && opts.rebar_hover == Some(i);
         let (sx, sy) = to_s(mx, my);
         if sx < -30.0 || sy < -30.0 || sx > width as f32 + 30.0 || sy > height as f32 + 30.0 {
             continue;
         }
-        let r = if is_sel { 13.0f32 } else { 9.0 };
+        if style == MarkerBadgeStyle::Dot {
+            // 未选中小点：勾选紫/未勾选灰，半透明不遮图纸
+            let (cr, cg, cb) = if checked {
+                (167, 139, 250)
+            } else {
+                (148, 163, 184)
+            };
+            draw_marker_dot(&mut pixmap, sx, sy, (cr, cg, cb));
+            continue;
+        }
+        let r = if is_sel {
+            13.0f32
+        } else if is_hover {
+            11.0
+        } else {
+            9.0
+        };
         let (cr, cg, cb) = if is_sel {
             (220, 38, 38)
+        } else if is_hover {
+            (251, 191, 36) // 琥珀，与闭合环悬停框同色
         } else if checked {
             (167, 139, 250)
         } else {
@@ -3291,6 +3466,26 @@ fn draw_manual_points(
                 None,
             );
         }
+    }
+}
+
+/// beta.28 未选中几何/平法标记小点：半径 2.8px 半透明实心圆，
+/// 只示意「这里有个候选」，不画编号、不遮图纸（抽稀见
+/// [`marker_badge_styles`]）。
+fn draw_marker_dot(pixmap: &mut tiny_skia::Pixmap, cx: f32, cy: f32, rgb: (u8, u8, u8)) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.push_circle(cx, cy, 2.8);
+    if let Some(path) = pb.finish() {
+        let mut fill = tiny_skia::Paint::default();
+        fill.set_color(tiny_skia::Color::from_rgba8(rgb.0, rgb.1, rgb.2, 150));
+        fill.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &fill,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
 }
 
@@ -4838,6 +5033,67 @@ mod tests {
     }
 
     #[test]
+    fn marker_badge_styles_default_thins_to_dots() {
+        use MarkerBadgeStyle::*;
+        // 默认关：选中/悬停徽章，其余抽稀小点——间距 <28 只留一个，
+        // 恰好 28 保留，放大（坐标拉开）后小点变多
+        let pts = vec![
+            (100.0, 100.0), // 0 选中
+            (110.0, 100.0), // 1 距选中 10 <28 不画
+            (200.0, 100.0), // 2 小点
+            (220.0, 100.0), // 3 距 2 为 20 <28 不画
+            (228.0, 100.0), // 4 距 2 恰好 28 保留
+            (300.0, 100.0), // 5 悬停
+            (310.0, 100.0), // 6 距悬停 10 <28 不画
+        ];
+        let s = marker_badge_styles(&pts, 960.0, 600.0, Some(0), Some(5), false, false);
+        assert_eq!(s, vec![Badge, Hidden, Dot, Hidden, Dot, Badge, Hidden]);
+        // 无选中/悬停：首个保留、近邻抽掉；坐标整体放大 4 倍（模拟
+        // zoom 放大）后间距全 >=28，小点全保留
+        let dense: Vec<(f64, f64)> = (0..10).map(|i| (100.0 + i as f64 * 10.0, 100.0)).collect();
+        let s = marker_badge_styles(&dense, 960.0, 600.0, None, None, false, false);
+        assert_eq!(s.iter().filter(|&&x| x == Dot).count(), 4); // 0/3/6/9
+        let zoomed: Vec<(f64, f64)> = dense.iter().map(|&(x, y)| (x * 4.0, y * 4.0)).collect();
+        let s = marker_badge_styles(&zoomed, 3840.0, 2400.0, None, None, false, false);
+        assert!(s.iter().all(|&x| x == Dot));
+        // 画布外点不画且不占用间距：边缘内侧点不被画布外近邻挤掉
+        let pts = vec![(-20.0, 100.0), (5.0, 100.0), (f64::NAN, 0.0)];
+        let s = marker_badge_styles(&pts, 960.0, 600.0, None, None, false, false);
+        assert_eq!(s, vec![Hidden, Dot, Hidden]);
+        // 选中在画布外仍 Badge（定位必达，渲染层再裁剪）；越界下标忽略
+        let s = marker_badge_styles(&pts, 960.0, 600.0, Some(0), Some(999), false, false);
+        assert_eq!(s[0], Badge);
+        assert!(marker_badge_styles(&[], 960.0, 600.0, Some(0), None, false, false).is_empty());
+    }
+
+    #[test]
+    fn marker_badge_styles_show_all_and_fast_preview() {
+        use MarkerBadgeStyle::*;
+        // 开关开：全部徽章，但上限 MARKER_BADGE_MAX，选中/悬停不受限
+        let pts: Vec<(f64, f64)> = (0..600).map(|i| (i as f64 * 40.0, 100.0)).collect();
+        let s = marker_badge_styles(&pts, 30000.0, 600.0, Some(599), Some(598), true, false);
+        assert_eq!(
+            s.iter().filter(|&&x| x == Badge).count(),
+            MARKER_BADGE_MAX + 2
+        );
+        assert_eq!(s[MARKER_BADGE_MAX - 1], Badge);
+        assert_eq!(s[MARKER_BADGE_MAX], Hidden);
+        assert_eq!(s[598], Badge);
+        assert_eq!(s[599], Badge);
+        // 快速预览：无论开关，只画选中/悬停徽章，无小点
+        for show_all in [false, true] {
+            let s = marker_badge_styles(&pts, 30000.0, 600.0, Some(3), Some(7), show_all, true);
+            assert_eq!(s.iter().filter(|&&x| x == Badge).count(), 2);
+            assert!(s.iter().all(|&x| x != Dot));
+            assert_eq!(s[3], Badge);
+            assert_eq!(s[7], Badge);
+        }
+        // 默认选项即开关关（beta.28 默认不遮图纸）
+        assert!(!CadRenderOptions::default().show_all_marker_badges);
+        assert_eq!(CadRenderOptions::default().rebar_hover, None);
+    }
+
+    #[test]
     fn render_many_regions_badge_aggregation_no_crash() {
         // 150 个闭合环：Auto 聚合（选中+悬停）、All、快速预览均应正常渲染
         let mut doc = build_demo_drawing();
@@ -4902,19 +5158,26 @@ mod tests {
         let out = std::env::temp_dir().join("gcsp_render_rebar_test.png");
         let anns = parse_rebar_annotations(&doc.text_items);
         assert!(!anns.is_empty());
-        let opts = CadRenderOptions {
-            zoom: 1.0,
-            show_region_badges: true,
-            rebar_markers: anns
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (a.x, a.y, i % 2 == 0))
-                .collect(),
-            rebar_selected: Some(0),
-            ..Default::default()
-        };
-        render_cad_preview_png_ex(&doc, &out, 960, 600, &opts).unwrap();
-        assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+        let markers: Vec<(f64, f64, bool)> = anns
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.x, a.y, i % 2 == 0))
+            .collect();
+        // beta.28 默认（开关关）：选中/悬停徽章 + 抽稀小点；
+        // 开关开：全部徽章。两种都应正常渲染
+        for show_all in [false, true] {
+            let opts = CadRenderOptions {
+                zoom: 1.0,
+                show_region_badges: true,
+                rebar_markers: markers.clone(),
+                rebar_selected: Some(0),
+                rebar_hover: Some(markers.len() - 1),
+                show_all_marker_badges: show_all,
+                ..Default::default()
+            };
+            render_cad_preview_png_ex(&doc, &out, 960, 600, &opts).unwrap();
+            assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+        }
         let _ = std::fs::remove_file(&out);
     }
 

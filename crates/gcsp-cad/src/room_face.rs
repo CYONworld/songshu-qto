@@ -14,6 +14,19 @@
 //! - 共线墙段间隙 ≤3.0m 按门窗洞口桥接围合（门洞/窗洞处墙线
 //!   中断但房间仍围合）；开放式大开口（>3m 或非共线）不桥接，
 //!   两空间合并为一面——开放平面误分/误合需人工核对；
+//! - 悬挂墙端桥接（beta.28，真图覆盖率 10–28% 诊断：走廊墙/
+//!   门边短墙段常未被识别为墙候选，隔墙端悬挂在横墙前
+//!   1.0–2.4m，悬垂剪枝会整段删掉隔墙致房间合并/漏气；
+//!   外墙大窗洞共线间隙 3.15–6.5m 超 3.0m 上限致整排房间
+//!   不闭合）：求面前对悬挂端（端点不在任何其他墙段上）做
+//!   三类保守桥接——共线相对端间隙 ≤3.6m 直接连、3.6–7.0m
+//!   须有中间隔墙脚落在连线上（外墙线证据，无脚的庭院/开放
+//!   缺口不连）；近距端点 ≤0.6m 吸附连（转角两墙各短一截）；
+//!   悬挂端沿墙向延伸 ≤2.4m 到最近横墙（T 形接头/门边缺段，
+//!   墙段本身 ≥0.6m、目标墙段 ≥0.5m、夹角 sin≥0.25、延伸
+//!   不穿墙）。局限：开放平面中伸出 ≥0.6m 的半隔墙若距对面
+//!   墙 ≤2.4m 会把空间分开（总面积基本不变，房间数/周长
+//!   需人工核对）；家具/楼梯不产生墙候选，不参与桥接；
 //! - 房间名取落在面内的图纸文字（非标注类内容：纯数字尺寸、
 //!   门窗编号、天窗/门/窗构件文字、标注/标高等不作房名，
 //!   门厅等 legit 复合名保留），无则「房间N」；轴线/设备编号
@@ -67,6 +80,20 @@ pub struct RoomFace {
 
 /// 共线间隙桥接上限（米）：门窗洞口最大按 3.0m 桥接围合。
 const BRIDGE_MAX_GAP_M: f64 = 3.0;
+/// 悬挂端共线桥接自由间隙上限（米，beta.28）：大窗洞可达
+/// 3.6m，略放宽于合并桥接的 3.0m（真图外墙间隙 3.15/3.25m）。
+const COLLINEAR_FREE_GAP_M: f64 = 3.6;
+/// 悬挂端共线桥接证据间隙上限（米，beta.28）：超过自由间隙
+/// 须有中间隔墙脚落在连线上才桥接（整段外墙缺失但隔墙脚
+/// 标出外墙线；无脚的庭院/开放缺口不桥接）。
+const COLLINEAR_EVIDENCE_GAP_M: f64 = 7.0;
+/// 近距悬挂端点吸附上限（米，beta.28）：转角两墙各短一截时
+/// 两端点相距 ≤0.6m 直接连。
+const SNAP_MAX_DIST_M: f64 = 0.6;
+/// 悬挂墙端沿墙向延伸上限（米，beta.28）：门洞+门边缺段/
+/// 走廊墙缺失时隔墙端距横墙可达 2.4m（真图悬挂端射线距离
+/// 集中在 2.0/2.4m）。
+const RAY_EXTEND_MAX_M: f64 = 2.4;
 /// 过小面剔除阈值（净面积 m²）：柱井/管道井碎面不作房间。
 const MIN_ROOM_NET_AREA_M2: f64 = 1.0;
 /// 门窗落在面边界上的判定距离（米，门铰/插入点到中心线边）。
@@ -91,7 +118,10 @@ pub fn detect_room_faces(
     let mut segs = segs;
     extend_segments_to_intersections(&mut segs);
     let segs = merge_collinear_segments(segs, &bridge);
-    let segs: Vec<CenterSeg> = segs.into_iter().filter(|s| s.len() > 0.05).collect();
+    let mut segs: Vec<CenterSeg> = segs.into_iter().filter(|s| s.len() > 0.05).collect();
+    // beta.28 悬挂墙端桥接（共线大间隙/近距吸附/沿墙向延伸），
+    // 在打断建图前补齐 T 形接头与外墙缺段，见模块文档
+    bridge_dangling_ends(&mut segs);
     if segs.is_empty() {
         return Vec::new();
     }
@@ -357,6 +387,234 @@ pub fn check_room_coverage(
         threshold: ROOM_COVERAGE_WARN_THRESHOLD,
         warning,
     }
+}
+
+/// 悬挂端清单：(段下标, 端 0/1, 端点)。端点距其他任一墙段
+/// <0.02m 视为已连接（落在横墙上/与他端重合），不算悬挂。
+fn dangling_ends(segs: &[CenterSeg]) -> Vec<(usize, usize, Pt)> {
+    let mut out = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        for (end, p) in [(0, s.a), (1, s.b)] {
+            let connected = segs.iter().enumerate().any(|(j, o)| {
+                j != i
+                    && p.0 >= o.a.0.min(o.b.0) - 0.02
+                    && p.0 <= o.a.0.max(o.b.0) + 0.02
+                    && p.1 >= o.a.1.min(o.b.1) - 0.02
+                    && p.1 <= o.a.1.max(o.b.1) + 0.02
+                    && point_segment_closest(p, o.a, o.b).0 < 0.02
+            });
+            if !connected {
+                out.push((i, end, p));
+            }
+        }
+    }
+    out
+}
+
+/// 两线段是否在内部相交（端点相触不算）：桥接线穿墙判定用。
+fn segments_cross_interior(a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
+    let (ab, cd) = (sub(b, a), sub(d, c));
+    let denom = cross(ab, cd);
+    if denom.abs() < 1e-12 {
+        return false;
+    }
+    let rel = sub(c, a);
+    let t = cross(rel, cd) / denom;
+    let s = cross(rel, ab) / denom;
+    t > 0.001 && t < 0.999 && s > 0.001 && s < 0.999
+}
+
+/// beta.28 悬挂墙端桥接总入口：先共线大间隙、近距吸附，
+/// 再两轮「沿墙向延伸 + 共线桥接」吸收延伸后新露出的相对端
+/// （如延伸到横墙后另一侧共线端才对齐）。只动求面用的中心线
+/// 副本，不影响墙网络计量长度。
+fn bridge_dangling_ends(segs: &mut Vec<CenterSeg>) {
+    collinear_dangling_bridges(segs);
+    snap_dangling_ends(segs);
+    for _ in 0..2 {
+        let extended = extend_dangling_ends(segs);
+        let bridged = collinear_dangling_bridges(segs);
+        if extended == 0 && bridged == 0 {
+            break;
+        }
+    }
+}
+
+/// 共线相对悬挂端桥接：两端相向（各自墙向与连线夹角余弦
+/// >0.98，即基本共线相对）且间隙 ≤3.6m 直接连；3.6–7.0m
+/// 须两端墙段均 ≥1.0m 且有中间隔墙脚（任一墙段端点距连线
+/// <0.2m、落在间隙中段）作为外墙线证据才连。按间隙从小到
+/// 大贪心配对，每端只用一次。返回新增桥接段数。
+fn collinear_dangling_bridges(segs: &mut Vec<CenterSeg>) -> usize {
+    let dang = dangling_ends(segs);
+    let outward = |i: usize, end: usize| {
+        let d = segs[i].dir();
+        if end == 0 { mul(d, -1.0) } else { d }
+    };
+    let mut cand: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..dang.len() {
+        let (ia, ea, pa) = dang[a];
+        for b in (a + 1)..dang.len() {
+            let (ib, eb, pb) = dang[b];
+            if ia == ib {
+                continue;
+            }
+            let gap = dist(pa, pb);
+            if !(0.02..=COLLINEAR_EVIDENCE_GAP_M).contains(&gap) {
+                continue;
+            }
+            let u = unit(sub(pb, pa));
+            if dot(outward(ia, ea), u) <= 0.98 || dot(outward(ib, eb), mul(u, -1.0)) <= 0.98 {
+                continue;
+            }
+            if gap > COLLINEAR_FREE_GAP_M {
+                if segs[ia].len() < 1.0 || segs[ib].len() < 1.0 {
+                    continue;
+                }
+                // 中间隔墙脚证据：任一墙段端点落在连线中段附近
+                let has_foot = segs.iter().any(|s| {
+                    [s.a, s.b].iter().any(|&p| {
+                        let t = dot(sub(p, pa), u);
+                        t > 0.3 && t < gap - 0.3 && cross(sub(p, pa), u).abs() < 0.2
+                    })
+                });
+                if !has_foot {
+                    continue;
+                }
+            }
+            cand.push((gap, a, b));
+        }
+    }
+    cand.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut used = vec![false; dang.len()];
+    let mut added = Vec::new();
+    for (_, a, b) in cand {
+        if used[a] || used[b] {
+            continue;
+        }
+        used[a] = true;
+        used[b] = true;
+        let (ia, _, pa) = dang[a];
+        let (ib, _, pb) = dang[b];
+        added.push(CenterSeg {
+            a: pa,
+            b: pb,
+            thickness_m: (segs[ia].thickness_m + segs[ib].thickness_m) / 2.0,
+            layer: segs[ia].layer.clone(),
+        });
+    }
+    let n = added.len();
+    segs.extend(added);
+    n
+}
+
+/// 近距悬挂端点吸附：相距 ≤0.6m 的两悬挂端直接连（转角两墙
+/// 各短一截、墙端错位小缺口）。连线不得穿过其他墙段内部；
+/// 按距离从小到大贪心配对，每端只用一次。返回新增段数。
+fn snap_dangling_ends(segs: &mut Vec<CenterSeg>) -> usize {
+    let dang = dangling_ends(segs);
+    let mut cand: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..dang.len() {
+        for b in (a + 1)..dang.len() {
+            if dang[a].0 == dang[b].0 {
+                continue;
+            }
+            let d = dist(dang[a].2, dang[b].2);
+            if d > 0.02 && d <= SNAP_MAX_DIST_M {
+                cand.push((d, a, b));
+            }
+        }
+    }
+    cand.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut used = vec![false; dang.len()];
+    let mut added = Vec::new();
+    for (_, a, b) in cand {
+        if used[a] || used[b] {
+            continue;
+        }
+        let (ia, _, pa) = dang[a];
+        let (ib, _, pb) = dang[b];
+        let crosses = segs
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != ia && j != ib && segments_cross_interior(pa, pb, o.a, o.b));
+        if crosses {
+            continue;
+        }
+        used[a] = true;
+        used[b] = true;
+        added.push(CenterSeg {
+            a: pa,
+            b: pb,
+            thickness_m: segs[ia].thickness_m.min(segs[ib].thickness_m),
+            layer: segs[ia].layer.clone(),
+        });
+    }
+    let n = added.len();
+    segs.extend(added);
+    n
+}
+
+/// 悬挂墙端沿墙向延伸：端点沿本墙方向射线在 ≤2.4m 内命中
+/// 最近横墙（夹角 sin≥0.25、命中点落在目标段 ±0.3m 内，容
+/// 转角目标墙也短一截）则把端点延伸到命中点，补齐 T 形
+/// 接头/门边缺段。本墙段须 ≥0.6m（短桩/家具状短段不延伸）、
+/// 目标墙段须 ≥0.5m、延伸线不得穿过其他墙段内部（浅角
+/// 穿墙时放弃该端）。返回延伸端数。
+fn extend_dangling_ends(segs: &mut [CenterSeg]) -> usize {
+    let dang = dangling_ends(segs);
+    let mut extended = 0;
+    for (i, end, p) in dang {
+        if segs[i].len() < 0.6 {
+            continue;
+        }
+        let d = segs[i].dir();
+        let out = if end == 0 { mul(d, -1.0) } else { d };
+        let mut best: Option<(f64, Pt)> = None;
+        for (j, o) in segs.iter().enumerate() {
+            if j == i || o.len() < 0.5 {
+                continue;
+            }
+            // 包围盒预过滤：命中点在端点 2.4m 内且落在目标段
+            // ±0.3m，目标包围盒外扩 2.7m 不含端点则不可能
+            if p.0 < o.a.0.min(o.b.0) - 2.7
+                || p.0 > o.a.0.max(o.b.0) + 2.7
+                || p.1 < o.a.1.min(o.b.1) - 2.7
+                || p.1 > o.a.1.max(o.b.1) + 2.7
+            {
+                continue;
+            }
+            let dj = o.dir();
+            let denom = cross(out, dj);
+            if denom.abs() < 0.25 {
+                continue; // 近平行（共线情形由共线桥接处理）
+            }
+            let rel = sub(o.a, p);
+            let t = cross(rel, dj) / denom;
+            let s = cross(rel, out) / denom;
+            if t > 0.02 && t <= RAY_EXTEND_MAX_M && s >= -0.3 && s <= o.len() + 0.3 {
+                if best.map(|(bt, _)| t < bt).unwrap_or(true) {
+                    best = Some((t, add(p, mul(out, t))));
+                }
+            }
+        }
+        if let Some((_, hit)) = best {
+            let crosses = segs
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && segments_cross_interior(p, hit, o.a, o.b));
+            if crosses {
+                continue;
+            }
+            if end == 0 {
+                segs[i].a = hit;
+            } else {
+                segs[i].b = hit;
+            }
+            extended += 1;
+        }
+    }
+    extended
 }
 
 struct Face {
@@ -1290,5 +1548,112 @@ mod tests {
         let report = check_room_coverage(&doc, &rooms, &[]);
         assert!(report.estimated_building_area_m2.is_none());
         assert!(report.warning.is_none());
+    }
+
+    /// beta.28 桥接测试用墙候选（中心线端点 mm、墙厚 240）。
+    fn wall_seg(a: Pt, b: Pt) -> GeoCandidate {
+        GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: 0.9,
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            bounds: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+            length_m: dist(a, b) / 1000.0,
+            width_m: 0.24,
+            label: "墙".into(),
+            layer: "墙体".into(),
+            endpoints: Some((a, b)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dangling_partition_extends_to_cross_wall() {
+        // T 形接头缺段：4×3 外墙 + 中间隔墙只到 y=1.8m，距北墙
+        // 1.2m 悬挂（门边/走廊墙缺失情形）。旧版悬垂剪枝删掉
+        // 隔墙只求出 1 间；beta.28 沿墙向延伸到北墙求出 2 间，
+        // 每间中心线 2×3、净面积 6−10×0.12+4×0.12²=4.8576。
+        let doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        let walls = vec![
+            wall_seg((0.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 3000.0)),
+            wall_seg((4000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+            wall_seg((2000.0, 0.0), (2000.0, 1800.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 2, "{rooms:?}");
+        for r in &rooms {
+            assert!((r.net_area_m2 - 4.8576).abs() < 0.01, "{}", r.net_area_m2);
+        }
+        // 短桩（0.4m，家具/短墙头状）不延伸：不把大间误分
+        let mut walls2 = walls[..4].to_vec();
+        walls2.push(wall_seg((2000.0, 1300.0), (2000.0, 1700.0)));
+        let rooms = detect_room_faces(&doc, &walls2, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+    }
+
+    #[test]
+    fn collinear_facade_gap_with_partition_foot_bridges() {
+        // 外墙整段缺失：10×3，南墙只剩两端各 2m 墙段（共线
+        // 间隙 6m >3.6m 自由上限），中间隔墙脚落在南墙线上
+        // 作为外墙线证据 → 桥接求出 2 间 5×3。
+        let doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        let walls = vec![
+            wall_seg((0.0, 0.0), (2000.0, 0.0)),
+            wall_seg((8000.0, 0.0), (10000.0, 0.0)),
+            wall_seg((10000.0, 0.0), (10000.0, 3000.0)),
+            wall_seg((10000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+            wall_seg((5000.0, 0.0), (5000.0, 3000.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 2, "{rooms:?}");
+        // 无隔墙脚证据的 6m 共线缺口（庭院/开放缺口）不桥接：
+        // 南向不闭合，求不出房间，不得误围室外
+        let walls_no_foot = walls[..5].to_vec();
+        let rooms = detect_room_faces(&doc, &walls_no_foot, &[]);
+        assert_eq!(rooms.len(), 0, "{rooms:?}");
+        // 大窗洞共线间隙 3.4m（>旧 3.0m 上限、≤3.6m）自由桥接
+        let walls_window = vec![
+            wall_seg((0.0, 0.0), (300.0, 0.0)),
+            wall_seg((3700.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 3000.0)),
+            wall_seg((4000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls_window, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+    }
+
+    #[test]
+    fn corner_short_walls_snap_together() {
+        // 转角两墙各短 0.4m：北墙到 x=3.6、东墙到 y=2.6，两
+        // 悬挂端相距 0.57m（沿墙向延伸命中点超出目标段 0.4m
+        // >0.3m 容差，靠近距吸附连）→ 围合 1 间。
+        let doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        let walls = vec![
+            wall_seg((0.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 2600.0)),
+            wall_seg((3600.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        // 净面积接近完整 4×3 中心线 (4−0.24)(3−0.24)=10.38，
+        // 切角损失 <0.2
+        assert!(
+            (rooms[0].net_area_m2 - 10.3776).abs() < 0.25,
+            "{}",
+            rooms[0].net_area_m2
+        );
     }
 }

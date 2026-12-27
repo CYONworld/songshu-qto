@@ -488,12 +488,12 @@ pub struct WallNetwork {
     pub by_thickness: Vec<(f64, f64)>,
     /// 洞口扣减体积（m³）= Σ 洞宽×洞高×所在墙厚；
     /// 洞高取规格高，无规格时门默认 2.1m、窗默认 1.5m。
-    /// 未挂载到任何墙段（距墙 >0.6m）的洞口不扣减。
+    /// 未挂载到任何墙段的洞口不扣减（挂载口径见 `build_wall_network`）。
     pub opening_deduction_m3: f64,
     /// 墙柱重叠扣减体积（m³）≈ Σ 柱 bounds 与墙中心线相交长
     /// ×墙厚×层高，封顶不超过墙毛体积。层高无效（≤0）时为 0。
     pub column_overlap_deduction_m3: f64,
-    /// 未挂载到任何墙段的门窗洞口（beta.27，距墙 ≥0.6m 或洞宽
+    /// 未挂载到任何墙段的门窗洞口（beta.27，不满足挂载条件或洞宽
     /// 无效）：不扣墙体积/抹灰，app 标 `unmounted` 后仍按樘计数
     /// 并警告复核。旧数据默认空。
     #[serde(default)]
@@ -523,6 +523,199 @@ fn opening_width_m(c: &GeoCandidate) -> f64 {
     }
 }
 
+/// 洞口长边方向（米制单位向量，beta.28）：窗取 `endpoints`
+/// 中心线方向，无 endpoints 时取 bounds 长轴（长宽比 ≥1.8 才
+/// 可信）；门扇方向与所在墙无关（开门时垂直于墙），返回 None。
+fn opening_axis(c: &GeoCandidate, scale: f64) -> Option<Pt> {
+    if c.kind != GeoKind::Window {
+        return None;
+    }
+    if let Some((a, b)) = c.endpoints {
+        let d = sub((b.0 * scale, b.1 * scale), (a.0 * scale, a.1 * scale));
+        if dot(d, d).sqrt() >= 0.3 {
+            return Some(unit(d));
+        }
+    }
+    let bw = (c.bounds.2 - c.bounds.0).abs() * scale;
+    let bh = (c.bounds.3 - c.bounds.1).abs() * scale;
+    if bw.max(bh) >= 0.5 && bw.max(bh) >= 1.8 * bw.min(bh).max(1e-9) {
+        Some(if bw >= bh { (1.0, 0.0) } else { (0.0, 1.0) })
+    } else {
+        None
+    }
+}
+
+/// 洞口相对一条墙段的挂载几何（beta.28）：真图未挂载外窗绝大
+/// 多数与外墙共线、窗边恰贴墙墩端部（墙墩缺失/桥接间隙超限
+/// 使窗落在墙段外空隙），中心距 ≈ 半窗宽（0.75–1.45m）超过
+/// 旧 0.6m 阈值而落空。故除中心距外再算横向偏移 `lateral_m`
+/// 与洞口区间沿墙方向的投影 `[interval.0, interval.1]`（墙段
+/// 坐标系，段内为 `[0, len]`）：区间与墙段的纵向间隙
+/// `gap_m` 小、横向偏移小、长边与墙平行者，判为该墙的洞口。
+#[derive(Debug, Clone, Copy)]
+struct MountEval {
+    seg: usize,
+    /// 参考点到墙段的最近距离（旧挂载口径）
+    center_d: f64,
+    /// 参考点到墙中心线的横向偏移
+    lateral_m: f64,
+    /// 洞口区间与墙段区间的纵向间隙（重叠为 0）
+    gap_m: f64,
+    /// 洞口区间与墙段区间的纵向重叠长
+    overlap_m: f64,
+    /// 洞口区间在墙段坐标系的投影
+    interval: (f64, f64),
+    /// 窗长边与墙平行（门无方向约束，恒 true）
+    parallel: bool,
+}
+
+impl MountEval {
+    /// 空隙邻接挂载（beta.28）：长边与墙平行、横向偏移 ≤0.30m
+    /// （窗在墙面线/中心线附近；真图共线窗 ≤0.075m，平行邻墙
+    /// 偏移 ≥0.625m 被排除防误挂内墙）、区间间隙 ≤0.65m
+    /// （窗边贴墙墩端部或隔一小段残墙）。
+    fn gap_adjacent(&self) -> bool {
+        self.parallel && self.lateral_m <= 0.30 && self.gap_m <= 0.65
+    }
+}
+
+fn eval_mount(
+    c: &GeoCandidate,
+    scale: f64,
+    width_m: f64,
+    seg_idx: usize,
+    s: &CenterSeg,
+) -> MountEval {
+    let dir = s.dir();
+    let normal = (-dir.1, dir.0);
+    let len = s.len();
+    // 参考点：窗取 endpoints 中点（窗中心），门取 center（铰点）
+    let ref_pt = match (c.kind, c.endpoints) {
+        (GeoKind::Window, Some((a, b))) => ((a.0 + b.0) / 2.0 * scale, (a.1 + b.1) / 2.0 * scale),
+        _ => (c.center.0 * scale, c.center.1 * scale),
+    };
+    let rel = sub(ref_pt, s.a);
+    let lateral_m = dot(rel, normal).abs();
+    // 洞口区间投影：窗用 endpoints 两端（精确贴墙墩），
+    // 其余用 bounds 四角（门 bounds 约为洞宽见方）
+    let proj = |p: Pt| dot(sub(p, s.a), dir);
+    let interval = match (c.kind, c.endpoints) {
+        (GeoKind::Window, Some((a, b))) => {
+            let (ta, tb) = (
+                proj((a.0 * scale, a.1 * scale)),
+                proj((b.0 * scale, b.1 * scale)),
+            );
+            (ta.min(tb), ta.max(tb))
+        }
+        _ => {
+            let corners = [
+                (c.bounds.0, c.bounds.1),
+                (c.bounds.0, c.bounds.3),
+                (c.bounds.2, c.bounds.1),
+                (c.bounds.2, c.bounds.3),
+            ];
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for (x, y) in corners {
+                let t = proj((x * scale, y * scale));
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+            if lo.is_finite() && hi - lo >= 0.05 {
+                (lo, hi)
+            } else {
+                let t = proj(ref_pt);
+                (t - width_m / 2.0, t + width_m / 2.0)
+            }
+        }
+    };
+    let gap_m = (interval.0 - len).max(-interval.1).max(0.0);
+    let overlap_m = (interval.1.min(len) - interval.0.max(0.0)).max(0.0);
+    let center_d = opening_ref_points(c, scale)
+        .iter()
+        .map(|&p| point_segment_closest(p, s.a, s.b).0)
+        .fold(f64::INFINITY, f64::min);
+    let parallel = match opening_axis(c, scale) {
+        Some(axis) => cross(axis, dir).abs() <= 0.30,
+        None => c.kind == GeoKind::Door,
+    };
+    MountEval {
+        seg: seg_idx,
+        center_d,
+        lateral_m,
+        gap_m,
+        overlap_m,
+        interval,
+        parallel,
+    }
+}
+
+/// 把挂载墙段的端部延伸到覆盖窗区间（beta.28）：窗落在墙段
+/// 外空隙时只扣洞口体积而不计洞口段毛长会双重少算，故按
+/// 「洞口段中心线长照算（毛长）」口径延伸墙墩端部至窗远边
+/// （含窗边与墙墩间的小间隙残段）。延伸封顶于：共线邻墙段
+/// 的近端（不与邻墩重叠）、相交的横墙中心线（转角只到交点，
+/// 不越角与横墙重复计量）。仅窗（方向可信）且横向偏移
+/// ≤0.30m 时延伸；门不延伸。
+fn extend_seg_to_cover_window(segs: &mut [CenterSeg], ev: &MountEval) {
+    let s = &segs[ev.seg];
+    let (a, b, dir, len) = (s.a, s.b, s.dir(), s.len());
+    if len < 0.05 || ev.lateral_m > 0.30 || !ev.parallel {
+        return;
+    }
+    let normal = (-dir.1, dir.0);
+    // 目标区间（墙段坐标系）：左端 ≤0、右端 ≥len 才延伸
+    let mut target = (0.0_f64.min(ev.interval.0), len.max(ev.interval.1));
+    if target.0 >= -0.02 && target.1 <= len + 0.02 {
+        return; // 区间已被墙段覆盖
+    }
+    for (j, o) in segs.iter().enumerate() {
+        if j == ev.seg {
+            continue;
+        }
+        let odir = o.dir();
+        if cross(dir, odir).abs() <= 0.30 {
+            // 近平行：共线邻段（横向偏移 ≤0.30m）封顶于其近端
+            if dot(sub(o.a, a), normal).abs() > 0.30 {
+                continue;
+            }
+            let (p0, p1) = {
+                let (ta, tb) = (dot(sub(o.a, a), dir), dot(sub(o.b, a), dir));
+                (ta.min(tb), ta.max(tb))
+            };
+            if p1 > target.0 && p0 < 0.0 {
+                target.0 = target.0.max(p1.min(0.0));
+            }
+            if p0 < target.1 && p1 > len {
+                target.1 = target.1.min(p0.max(len));
+            }
+        } else {
+            // 横墙：其中心线与本墙线交点落在延伸范围内则封顶于交点
+            // （T 形支墙端部已修剪到本墙边线，交点在其端外 ≤半墙厚，
+            // 故 s 允许 -0.4 的外延）
+            let rel = sub(o.a, a);
+            let denom = cross(dir, odir);
+            let t = cross(rel, odir) / denom;
+            let so = cross(rel, dir) / denom;
+            if so < -0.4 || so > o.len() + 0.4 {
+                continue;
+            }
+            if t > target.0 && t < 0.0 {
+                target.0 = t;
+            }
+            if t < target.1 && t > len {
+                target.1 = t;
+            }
+        }
+    }
+    if target.0 < -0.02 {
+        segs[ev.seg].a = add(a, mul(dir, target.0));
+    }
+    if target.1 > len + 0.02 {
+        segs[ev.seg].b = add(b, mul(dir, target.1 - len));
+    }
+}
+
 fn opening_height_m(c: &GeoCandidate) -> f64 {
     // 洞高口径：规格高优先；无规格默认门 2.1m、窗 1.5m
     match c.spec_height_mm {
@@ -539,7 +732,11 @@ fn opening_height_m(c: &GeoCandidate) -> f64 {
 /// - 共线墙段间隙 <0.3m 直接连通；间隙更大时若有门窗洞口落在
 ///   间隙内（洞口参考点在间隙纵向范围内、距墙线 <0.6m，且间隙
 ///   不超过洞宽+0.6m）则跨洞连通为一段，洞口挂到该段；
-/// - 洞口按最近墙段挂载（距离 <0.6m 才挂载并扣体积）；
+/// - 洞口挂载（beta.28）：中心距 <0.6m 的最近墙段，或空隙
+///   邻接（长边与墙平行、横向偏移 ≤0.30m、洞口区间与墙段
+///   纵向间隙 ≤0.65m——窗落在墙墩缺失的空隙、窗边贴墙墩
+///   端部时中心距为半窗宽）；空隙挂载的窗把墙段端部延伸
+///   覆盖窗宽计毛长后扣洞口体积；
 /// - 无 `endpoints` 的墙候选不进网络（无中心线位置），但其
 ///   `length_m` 计入 `total_centerline_m` 与 `by_thickness`。
 pub fn build_wall_network(
@@ -586,8 +783,14 @@ pub fn build_wall_network(
     trim_t_junctions(&mut segs);
     segs.retain(|s| s.len() > 0.05);
 
-    // 洞口挂载到最近墙段（距离 <0.6m）；未挂载单列返回，
-    // 不扣墙体积/抹灰（beta.27，app 据此标 unmounted 并警告）
+    // 洞口挂载（beta.28 两档）：①中心距 <0.6m 的最近墙段
+    // （旧口径）；②空隙邻接——长边与墙平行、横向偏移 ≤0.30m、
+    // 洞口区间与墙段纵向间隙 ≤0.65m（窗落在墙墩缺失/桥接
+    // 失败的空隙、窗边贴墙墩端部时中心距为半窗宽而落空，
+    // 真图 56 樘未挂载中 51 樘属此类）。①的最近墙段与窗
+    // 垂直（误挂横墙）且②有强共线候选时改挂②。挂载后把
+    // 墙段端部延伸覆盖窗区间计毛长。未挂载单列返回，不扣
+    // 墙体积/抹灰（beta.27，app 据此标 unmounted 并警告）
     let mut seg_openings: Vec<Vec<WallOpening>> = vec![Vec::new(); segs.len()];
     let mut unmounted_openings: Vec<WallOpening> = Vec::new();
     let mut mounted_area_groups: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
@@ -612,23 +815,55 @@ pub fn build_wall_network(
             unmounted_openings.push(opening);
             continue;
         }
-        let refs = opening_ref_points(c, scale);
-        let mut best: Option<(f64, usize)> = None;
-        for (i, s) in segs.iter().enumerate() {
-            let d = refs
-                .iter()
-                .map(|&p| point_segment_closest(p, s.a, s.b).0)
-                .fold(f64::INFINITY, f64::min);
-            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
-                best = Some((d, i));
+        let evals: Vec<MountEval> = segs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| eval_mount(c, scale, width_m, i, s))
+            .collect();
+        // ①中心距最近（<0.6m）
+        let best_plain = evals
+            .iter()
+            .filter(|e| e.center_d < 0.6)
+            .min_by(|x, y| x.center_d.partial_cmp(&y.center_d).unwrap());
+        // ②空隙邻接：按间隙+横向偏移最小、重叠最大选段
+        // （共线墙墩优先于平行邻墙，后者横向偏移大被阈值排除）
+        let best_gap = evals
+            .iter()
+            .filter(|e| e.gap_adjacent() && e.interval.1 - e.interval.0 >= 0.5 * width_m)
+            .min_by(|x, y| {
+                (x.gap_m + x.lateral_m)
+                    .partial_cmp(&(y.gap_m + y.lateral_m))
+                    .unwrap()
+                    .then(y.overlap_m.partial_cmp(&x.overlap_m).unwrap())
+                    .then(x.center_d.partial_cmp(&y.center_d).unwrap())
+            });
+        let chosen = match (best_plain, best_gap) {
+            (Some(p), Some(g))
+                if g.seg != p.seg
+                    && c.kind == GeoKind::Window
+                    && !p.parallel
+                    && g.gap_m <= 0.15
+                    && g.lateral_m <= 0.15 =>
+            {
+                // 中心距最近的是横墙（窗中心压在横墙线上），
+                // 但窗与另一墙共线贴墩——挂共线墙而非横墙
+                Some(*g)
             }
-        }
-        let mounted_seg = best.and_then(|(d, i)| (d < 0.6).then_some(i));
-        let Some(i) = mounted_seg else {
+            (Some(p), _) => Some(*p),
+            (None, Some(g)) => Some(*g),
+            (None, None) => None,
+        };
+        let Some(chosen) = chosen else {
             // 距墙太远/无墙段：不挂载、不扣减（仍可按樘计数）
             unmounted_openings.push(opening);
             continue;
         };
+        let i = chosen.seg;
+        // 窗区间伸出墙段端部（空隙挂载或部分悬空）时延伸
+        // 墙段覆盖窗宽计毛长，再扣洞口体积（见函数注释）
+        if c.kind == GeoKind::Window {
+            extend_seg_to_cover_window(&mut segs, &chosen);
+        }
         let thickness_m = segs[i].thickness_m;
         opening_deduction_m3 += width_m * height_m * thickness_m;
         opening.wall_thickness_m = Some(thickness_m);
@@ -1052,5 +1287,131 @@ mod tests {
         assert_eq!(un.wall_thickness_m, None);
         assert_eq!(un.source_index, Some(2));
         assert!((un.width_m * un.height_m - 4.5).abs() < 1e-9);
+    }
+
+    /// 带 endpoints/bounds 的窗候选（mm 坐标，窗深 200mm）
+    fn window_ep(a: Pt, b: Pt) -> GeoCandidate {
+        let width_m = dist(a, b) / 1000.0;
+        GeoCandidate {
+            kind: GeoKind::Window,
+            confidence: 0.9,
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            bounds: (
+                a.0.min(b.0) - 100.0,
+                a.1.min(b.1) - 100.0,
+                a.0.max(b.0) + 100.0,
+                a.1.max(b.1) + 100.0,
+            ),
+            length_m: width_m,
+            width_m: 0.2,
+            label: "窗".into(),
+            layer: "WINDOW".into(),
+            endpoints: Some((a, b)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gap_windows_mount_and_extend_piers() {
+        // beta.28 真图形态：外墙窗-墩-窗，中间墙墩缺失（未识别），
+        // 两窗边贴两侧墙墩端部、中心距墩端 1.15m（半窗宽）：
+        // 旧口径未挂载；空隙邻接挂载到贴边墙墩，墙墩延伸覆盖
+        // 窗宽计毛长（缺墩段 1.9m 仍不计），扣洞口体积
+        let doc = make_doc(0.001);
+        let walls = vec![
+            wall((0.0, 0.0), (1900.0, 0.0)),
+            wall((8400.0, 0.0), (10300.0, 0.0)),
+        ];
+        let openings = vec![
+            window_ep((1900.0, 0.0), (4200.0, 0.0)),
+            window_ep((6100.0, 0.0), (8400.0, 0.0)),
+        ];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert!(net.unmounted_openings.is_empty(), "{net:?}");
+        // 毛长 = 两墩 1.9×2 + 两窗宽 2.3×2 = 8.4（缺墩 1.9 不计）
+        assert!(
+            (net.total_centerline_m - 8.4).abs() < 1e-6,
+            "{}",
+            net.total_centerline_m
+        );
+        let expect = 2.0 * 2.3 * 1.5 * 0.24;
+        assert!(
+            (net.opening_deduction_m3 - expect).abs() < 1e-9,
+            "{} vs {expect}",
+            net.opening_deduction_m3
+        );
+        // 两窗各挂一墩、墙厚 240
+        for seg in &net.segments {
+            assert_eq!(seg.openings.len(), 1, "{seg:?}");
+            assert_eq!(seg.openings[0].wall_thickness_m, Some(0.24));
+            assert!((seg.length_m - 4.2).abs() < 1e-6, "{seg:?}");
+        }
+    }
+
+    #[test]
+    fn gap_window_offset_and_stub_gap_mounts() {
+        // 窗线横向偏离墙中心线 0.2m（窗在墙面线）、窗边与墙墩
+        // 端部隔 0.45m 残段：仍空隙邻接挂载，延伸含残段+窗宽
+        let doc = make_doc(0.001);
+        let walls = vec![wall((0.0, 0.0), (3000.0, 0.0))];
+        let openings = vec![window_ep((3450.0, 200.0), (4950.0, 200.0))];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert!(net.unmounted_openings.is_empty(), "{net:?}");
+        assert!(
+            (net.total_centerline_m - 4.95).abs() < 1e-6,
+            "{}",
+            net.total_centerline_m
+        );
+        assert!((net.opening_deduction_m3 - 1.5 * 1.5 * 0.24).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parallel_neighbor_wall_not_mounted() {
+        // 窗与 120 内墙平行、区间完全重叠但横向偏移 0.7m：
+        // 不误挂平行邻墙，保持未挂载警告
+        let doc = make_doc(0.001);
+        let mut inner = wall((0.0, 0.0), (8000.0, 0.0));
+        inner.width_m = 0.12;
+        let openings = vec![window_ep((3350.0, 700.0), (4650.0, 700.0))];
+        let net = build_wall_network(&doc, &[inner], &openings, &[], 3.0);
+        assert_eq!(net.unmounted_openings.len(), 1, "{net:?}");
+        assert_eq!(net.opening_deduction_m3, 0.0);
+        assert!((net.total_centerline_m - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn collinear_pier_wins_over_crossing_wall() {
+        // 窗边贴 240 墙墩端部，窗中心压在 120 横墙线上（中心距
+        // 横墙 0.35m）：挂共线墙墩而非横墙；延伸封顶于横墙
+        // 中心线交点（x=3.4m），不越角重复计量
+        let doc = make_doc(0.001);
+        let mut cross_wall = wall((3400.0, -3000.0), (3400.0, 3000.0));
+        cross_wall.width_m = 0.12;
+        let walls = vec![wall((0.0, 0.0), (1900.0, 0.0)), cross_wall];
+        let openings = vec![window_ep((1900.0, 0.0), (4200.0, 0.0))];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert!(net.unmounted_openings.is_empty(), "{net:?}");
+        let seg = net
+            .segments
+            .iter()
+            .find(|s| !s.openings.is_empty())
+            .unwrap();
+        assert_eq!(seg.openings[0].wall_thickness_m, Some(0.24));
+        assert!((seg.length_m - 3.4).abs() < 1e-6, "{seg:?}");
+        assert!((net.opening_deduction_m3 - 2.3 * 1.5 * 0.24).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gap_door_mounts_without_extension() {
+        // 门洞区间贴墙段端部（铰点在洞口远端、中心距墙端
+        // 0.98m）：空隙邻接挂载扣体积；门不延伸墙段
+        let doc = make_doc(0.001);
+        let walls = vec![wall((0.0, 0.0), (2100.0, 0.0))];
+        let mut door = opening(GeoKind::Door, (3080.0, 0.0), 0.98, None);
+        door.bounds = (2100.0, -490.0, 3080.0, 490.0);
+        let net = build_wall_network(&doc, &walls, &[door], &[], 3.0);
+        assert!(net.unmounted_openings.is_empty(), "{net:?}");
+        assert!((net.total_centerline_m - 2.1).abs() < 1e-6);
+        assert!((net.opening_deduction_m3 - 0.98 * 2.1 * 0.24).abs() < 1e-9);
     }
 }

@@ -785,6 +785,9 @@ enum AppMsg {
     EditScopeField(u8, String),
     /// 复核着色开关（类别着色+未认领墙线标红 / 原始颜色）
     ToggleReviewColoring,
+    /// 编号徽章开关（beta.28：开=全部编号徽章，关=只选中/悬停+
+    /// 抽稀小点，闭合环徽章同步 Auto/SelectedAndHover）
+    ToggleMarkerBadges,
     // 评审顺序4 界面：右栏页签 / 诊断横幅展开 / 操作说明展开
     SetCadSideTab(CadSideTab),
     ToggleDiagBanner,
@@ -1677,6 +1680,13 @@ struct GcspApp {
     /// 与 selected 独立，不覆盖用户选中
     cad_hover_region: Option<(String, usize, usize)>,
     cad_last_hover_check: Option<Instant>,
+    /// beta.28 悬停的几何/平法标记 (rebar_markers 通道下标, 世界
+    /// 坐标)：指针移动节流拾取，坐标用于校验下标未因重扫/切图
+    /// 失效；经 CadRenderOptions.rebar_hover 传 cad 层画琥珀徽章
+    cad_hover_marker: Option<(usize, f64, f64)>,
+    /// beta.28 编号徽章开关（默认关：几何/平法只画选中/悬停徽章+
+    /// 抽稀小点、闭合环只画选中/悬停；开：全部徽章/闭合环 Auto）
+    show_all_marker_badges: bool,
     /// 扫描 PDF 手动入口横幅 (文件名, cad 层错误文案)，关闭或创建
     /// 手动量测图纸后清除；不做 OCR、不声称识别了文字
     scan_pdf_notice: Option<(String, String)>,
@@ -2868,6 +2878,67 @@ impl GcspApp {
         self.cad_render_options_ex(false)
     }
     fn cad_render_options_ex(&self, full: bool) -> CadRenderOptions {
+        // 平法+几何画布标记共用 rebar_markers 通道（菱形+序号徽章）：
+        // 平法在前、几何候选 center 在后，仅当扫描结果属于当前图纸时
+        // 才画；定位选中/悬停下标按此偏移换算，locate 时互清对方选中。
+        let active_id = self.active_drawing_id();
+        let rebar_active = self.rebar_scanned_for.as_deref() == Some(active_id.as_str());
+        let geo_active = self.geo_scanned_for.as_deref() == Some(active_id.as_str());
+        let markers: Vec<(f64, f64, bool)> = if !full {
+            Vec::new()
+        } else {
+            let mut markers: Vec<(f64, f64, bool)> = if rebar_active {
+                self.rebar_annotations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        (
+                            a.x,
+                            a.y,
+                            self.rebar_checked.get(i).copied().unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if geo_active {
+                markers.extend(self.geo_candidates.iter().enumerate().map(
+                    |(i, c): (usize, &GeoCandidate)| {
+                        (
+                            c.center.0,
+                            c.center.1,
+                            self.geo_checked.get(i).copied().unwrap_or(false),
+                        )
+                    },
+                ));
+            }
+            markers
+        };
+        // 定位选中：几何选中按平法条数偏移；平法选中仅在平法结果
+        // 属于当前图纸时传入（切图后旧下标不再误指几何标记）
+        let rebar_selected = match self.geo_selected {
+            Some(gi) if geo_active => {
+                let rebar_n = if rebar_active {
+                    self.rebar_annotations.len()
+                } else {
+                    0
+                };
+                Some(rebar_n + gi)
+            }
+            _ if rebar_active => self.rebar_selected,
+            _ => None,
+        };
+        // 悬停标记：下标+坐标双校验，重扫/切图后旧悬停自动失效
+        let rebar_hover = self.cad_hover_marker.and_then(|(i, x, y)| {
+            markers.get(i).and_then(|&(mx, my, _)| {
+                if (mx - x).abs() < 1e-6 && (my - y).abs() < 1e-6 {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+        });
         CadRenderOptions {
             zoom: self.cad_zoom,
             pan_x_frac: self.cad_pan_x,
@@ -2885,47 +2956,17 @@ impl GcspApp {
                 .cad_hover_region
                 .as_ref()
                 .map(|(l, i, _)| (l.clone(), *i)),
-            // 徽章聚合策略 Auto：环数 >100 只画选中+悬停（cad 层默认）
-            badge_mode: BadgeMode::Auto,
+            // beta.28 编号徽章开关同步闭合环：关=只画选中+悬停，
+            // 开=Auto（环数 >100 聚合、<=100 全画）
+            badge_mode: if self.show_all_marker_badges {
+                BadgeMode::Auto
+            } else {
+                BadgeMode::SelectedAndHover
+            },
             show_region_badges: true,
             category_filter: self.cad_category_filter,
             fast_preview: self.cad_drag.map(|d| d.4).unwrap_or(false),
-            // 平法+几何画布标记共用 rebar_markers 通道（菱形+序号徽章）：
-            // 平法在前、几何候选 center 在后，仅当扫描结果属于当前图纸时
-            // 才画；定位选中下标按此偏移换算，locate 时互清对方选中。
-            rebar_markers: if !full {
-                Vec::new()
-            } else {
-                let mut markers: Vec<(f64, f64, bool)> = if self.rebar_scanned_for.as_deref()
-                    == Some(self.active_drawing_id().as_str())
-                {
-                    self.rebar_annotations
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| {
-                            (
-                                a.x,
-                                a.y,
-                                self.rebar_checked.get(i).copied().unwrap_or(false),
-                            )
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str()) {
-                    markers.extend(self.geo_candidates.iter().enumerate().map(
-                        |(i, c): (usize, &GeoCandidate)| {
-                            (
-                                c.center.0,
-                                c.center.1,
-                                self.geo_checked.get(i).copied().unwrap_or(false),
-                            )
-                        },
-                    ));
-                }
-                markers
-            },
+            rebar_markers: markers,
             // beta.12 描长/描面积/校准叠加标记：顶点+连线画在底图之上
             manual_points: {
                 let mut pts = self.cad_poly_pts.clone();
@@ -2937,10 +2978,7 @@ impl GcspApp {
             manual_closed: self.cad_tool == CadTool::MeasurePolygon && self.cad_poly_pts.len() >= 3,
             review_coloring: self.review_coloring,
             // 复核标红：当前图纸已几何扫描时，未被墙候选认领的墙线标红
-            unclaimed_prims: if full
-                && self.review_coloring
-                && self.geo_scanned_for.as_deref() == Some(self.active_drawing_id().as_str())
-            {
+            unclaimed_prims: if full && self.review_coloring && geo_active {
                 self.cad_unclaimed_cache.clone()
             } else {
                 HashSet::new()
@@ -2949,23 +2987,37 @@ impl GcspApp {
                 .active_scope
                 .and_then(|i| self.sheet_scopes.get(i))
                 .map(|sc| sc.bounds),
-            rebar_selected: match self.geo_selected {
-                Some(gi)
-                    if self.geo_scanned_for.as_deref()
-                        == Some(self.active_drawing_id().as_str()) =>
-                {
-                    let rebar_n: usize = if self.rebar_scanned_for.as_deref()
-                        == Some(self.active_drawing_id().as_str())
-                    {
-                        self.rebar_annotations.len()
-                    } else {
-                        0
-                    };
-                    Some(rebar_n + gi)
-                }
-                _ => self.rebar_selected,
-            },
+            rebar_selected,
+            rebar_hover,
+            show_all_marker_badges: self.show_all_marker_badges,
         }
+    }
+
+    /// beta.28 指针世界坐标附近最近的几何/平法标记（rebar_markers
+    /// 通道下标+世界坐标）：只查属于当前图纸的扫描结果，容差为
+    /// 世界坐标距离（调用方按屏幕像素/缩放换算）；无则 None。
+    fn nearest_marker(&self, wx: f64, wy: f64, tol_world: f64) -> Option<(usize, f64, f64)> {
+        let active_id = self.active_drawing_id();
+        let mut best: Option<(f64, usize, f64, f64)> = None;
+        let mut consider = |idx: usize, x: f64, y: f64| {
+            let d2 = (x - wx).powi(2) + (y - wy).powi(2);
+            if d2 <= tol_world * tol_world && best.map(|(bd, ..)| d2 < bd).unwrap_or(true) {
+                best = Some((d2, idx, x, y));
+            }
+        };
+        let mut offset = 0usize;
+        if self.rebar_scanned_for.as_deref() == Some(active_id.as_str()) {
+            for (i, a) in self.rebar_annotations.iter().enumerate() {
+                consider(i, a.x, a.y);
+            }
+            offset = self.rebar_annotations.len();
+        }
+        if self.geo_scanned_for.as_deref() == Some(active_id.as_str()) {
+            for (i, c) in self.geo_candidates.iter().enumerate() {
+                consider(offset + i, c.center.0, c.center.1);
+            }
+        }
+        best.map(|(_, idx, x, y)| (idx, x, y))
     }
 
     /// 点击画布（显示坐标 DIP）：按当前工具拾取/测长/点选面积/图块排除，含吸附提示。
@@ -4586,6 +4638,8 @@ impl Component for GcspApp {
             client_size_dip: (0.0, 0.0),
             cad_hover_region: None,
             cad_last_hover_check: None,
+            cad_hover_marker: None,
+            show_all_marker_badges: false,
             scan_pdf_notice: None,
             calib_active: false,
             calib_first: None,
@@ -5456,6 +5510,18 @@ impl Component for GcspApp {
                 };
                 self.rerender_cad_preview();
             }
+            AppMsg::ToggleMarkerBadges => {
+                self.show_all_marker_badges = !self.show_all_marker_badges;
+                self.cad_hover_marker = None;
+                self.status_text = if self.show_all_marker_badges {
+                    "编号徽章开：几何/平法标记全部显示编号，闭合环徽章按数量聚合（>100 只选中/悬停）"
+                        .into()
+                } else {
+                    "编号徽章关：只显示选中/悬停编号，其余为抽稀小点（放大后小点变多，定位仍大徽章）"
+                        .into()
+                };
+                self.rerender_cad_preview();
+            }
             AppMsg::SetCadSideTab(t) => {
                 self.cad_side_tab = t;
             }
@@ -6232,22 +6298,45 @@ impl Component for GcspApp {
                         let px = sx / cv_w * 960.0;
                         let py = sy / (cv_w * 0.625) * 600.0;
                         let opts = self.cad_render_options_light();
-                        let hover = self.cad_doc.as_ref().and_then(|cad| {
-                            let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
-                            let view = opts
-                                .focus_bounds
-                                .unwrap_or_else(|| cad.effective_view_bounds());
-                            let span = ((view.2 - view.0).max(view.3 - view.1)).max(1.0);
-                            let tol = (span * 0.06 / self.cad_zoom.max(0.25)).max(1.0);
-                            nearest_closed_region(cad, wx, wy, tol)
-                                .map(|r| (r.layer, r.region_index, r.number))
-                        });
+                        let (hover, hover_marker) = match self.cad_doc.as_ref() {
+                            Some(cad) => {
+                                let (wx, wy) = screen_to_world(cad, 960, 600, &opts, px, py);
+                                let view = opts
+                                    .focus_bounds
+                                    .unwrap_or_else(|| cad.effective_view_bounds());
+                                let span = ((view.2 - view.0).max(view.3 - view.1)).max(1.0);
+                                let tol = (span * 0.06 / self.cad_zoom.max(0.25)).max(1.0);
+                                let hover = nearest_closed_region(cad, wx, wy, tol)
+                                    .map(|r| (r.layer, r.region_index, r.number));
+                                // beta.28 悬停几何/平法标记：编号徽章
+                                // 开关关时拾取指针 14 逻辑像素内最近
+                                // 标记画琥珀编号徽章；开关开时全部
+                                // 徽章已显示，不拾取。容差小、变化稀疏
+                                // （进/出标记才变），且已节流 120ms。
+                                let hover_marker = if self.show_all_marker_badges {
+                                    None
+                                } else {
+                                    let (scale, _) = view_transform(cad, 960, 600, &opts);
+                                    self.nearest_marker(wx, wy, 14.0 / scale.max(1e-9))
+                                };
+                                (hover, hover_marker)
+                            }
+                            None => (None, None),
+                        };
                         if hover != self.cad_hover_region {
                             self.cad_hover_region = hover;
                             // beta.25 悬停变化不再重绘 PNG 换帧：
                             // 光标扫过闭合环时逐环换帧是移动闪烁
                             // 来源之一；悬停环号只更新工具栏提示，
                             // 徽章高亮在点击选中/下次全量渲染时更新。
+                        }
+                        if hover_marker != self.cad_hover_marker {
+                            self.cad_hover_marker = hover_marker;
+                            // 悬停标记徽章需换帧才可见：仅进/出标记
+                            // 时触发（双缓冲翻帧，帧内容只差一个
+                            // 徽章）；拖拽/缩放交互中上方已冻结拾取，
+                            // 渲染在途时 rerender 自行记 pending 合并。
+                            self.rerender_cad_preview();
                         }
                     }
                 }
@@ -9712,7 +9801,7 @@ impl Component for GcspApp {
                     };
                     // 操作说明默认收起（点步骤条「说明」展开），省画布高度
                     let help_view: View = if self.cad_help_expanded {
-                        TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into()
+                        TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；编号徽章默认只显示选中/悬停（其余抽稀小点，悬停小点看编号），点「编号徽章:选中/悬停」可切全部显示；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into()
                     } else {
                         Grid::new().into()
                     };
@@ -9894,6 +9983,10 @@ impl Component for GcspApp {
                                 btns.push(Button::new().background(Brush::Solid(if self.review_coloring { pal.btn_active_bg } else { pal.btn_bg }))
                                     .content(btn_txt(if self.review_coloring { "复核着色:开(未认领标红)" } else { "复核着色:关" }, if self.review_coloring { pal.text_acc } else { pal.text_pri }))
                                     .on_click(context.message(AppMsg::ToggleReviewColoring)).into());
+                                // beta.28 编号徽章开关（默认关=选中/悬停+抽稀小点，开=全部）
+                                btns.push(Button::new().background(Brush::Solid(if self.show_all_marker_badges { pal.btn_active_bg } else { pal.btn_bg }))
+                                    .content(btn_txt(if self.show_all_marker_badges { "编号徽章:全部" } else { "编号徽章:选中/悬停" }, if self.show_all_marker_badges { pal.text_acc } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::ToggleMarkerBadges)).into());
                                 btns
                             }),
                         )),
