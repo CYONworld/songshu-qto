@@ -2699,7 +2699,7 @@ pub fn view_transform(
     let pad = 32.0 * (width.min(960)) as f64 / 960.0;
     let zoom = if opts.zoom <= 0.0 { 1.0 } else { opts.zoom };
     let scale = ((width as f64 - 2.0 * pad) / span_x).min((height as f64 - 2.0 * pad) / span_y)
-        * zoom.clamp(0.2, 25.0);
+        * zoom.clamp(0.2, 20.0);
     let center = (
         (base.0 + base.2) * 0.5 + opts.pan_x_frac * span_x,
         (base.1 + base.3) * 0.5 + opts.pan_y_frac * span_y,

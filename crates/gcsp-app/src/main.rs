@@ -64,6 +64,10 @@ const TABLE_PAGE_SIZE: usize = 80;
 /// translation，不触发布局）；预览位图低清 640x400 快速版，
 /// 全量渲染在后台线程双缓冲换帧，UI 线程不阻塞、不闪空白。
 const CAD_SETTLE_MS: u64 = 300;
+/// beta.25 缩放上下限统一（滚轮/键盘/按钮/cad 层一致）：到限停止，
+/// 不再无限放大。相对选定分幅/定位范围的倍率。
+const CAD_ZOOM_MIN: f64 = 0.2;
+const CAD_ZOOM_MAX: f64 = 20.0;
 const CAD_PREVIEW_W: u32 = 640;
 const CAD_PREVIEW_H: u32 = 400;
 /// 后台渲染结果队列：(序号, 结果路径/错误)。轮询线程发现结果后
@@ -614,15 +618,23 @@ fn msg_canvas_pressed(info: PointerEventInfo) -> AppMsg {
 }
 fn msg_canvas_moved(info: PointerEventInfo) -> AppMsg {
     // beta.23 事件合并：拖拽中指针移动每帧（16ms）最多处理一次，
-    // 中间事件丢弃（松手时按释放坐标补齐剩余增量，不丢位移）；
-    // 非拖拽悬停不合并（吸附/悬停环另有节流）。
-    if info.is_left_button_pressed || info.is_middle_button_pressed {
+    // 中间事件丢弃（松手时按释放坐标补齐剩余增量，不丢位移）。
+    // beta.25 悬停移动同样合并（33ms）：旧版悬停不合并，高回报率
+    // 鼠标每秒上百条消息，每条都触发整树 view 重建（右栏列表+
+    // Image 元素重建），是移动光标图像严重闪烁的主因。悬停只
+    // 更新坐标/节流拾取，33ms 足够跟手。
+    {
+        let coalesce_ms: u64 = if info.is_left_button_pressed || info.is_middle_button_pressed {
+            16
+        } else {
+            33
+        };
         use std::sync::atomic::{AtomicU64, Ordering};
         static LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
         static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
         let last = LAST_MOVE_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last) < 16 {
+        if now_ms.saturating_sub(last) < coalesce_ms {
             return AppMsg::CadPointerCoalesced;
         }
         LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
@@ -1337,6 +1349,12 @@ struct GcspApp {
     /// beta.23 后台渲染进行中的序号（None=空闲）；进行中再请求只记
     /// pending，完成后按最新状态补渲一帧（合并，不排队积压）
     cad_render_inflight: Option<u64>,
+    /// beta.25 视图版本号：zoom/pan 每次变化 +1；后台渲染记录开始
+    /// 时的版本，完成时版本已变=过期帧，丢弃不换帧。旧版渲染在
+    /// 拖拽/缩放中途完成时直接换帧并清预览变换，图像跳回旧位置
+    /// 再被偏移拉回，是拖拽严重闪烁的主因。
+    cad_view_version: u64,
+    cad_render_version: u64,
     /// 画布左上角客户区 DIP（指针事件动态记录，滚轮光标换算用）
     cad_canvas_origin: Option<(f64, f64)>,
     /// 上次中键按下时刻：中键双击适应窗口判定
@@ -2712,6 +2730,9 @@ impl GcspApp {
 
     /// 拖拽平移：显示坐标增量 -> pan 分数（内容跟随光标）
     fn cad_drag_pan(&mut self, dx_dip: f64, dy_dip: f64) {
+        if dx_dip != 0.0 || dy_dip != 0.0 {
+            self.cad_view_version = self.cad_view_version.wrapping_add(1);
+        }
         self.cad_preview_offset.0 += dx_dip;
         self.cad_preview_offset.1 += dy_dip;
         let Some(cad) = &self.cad_doc else { return };
@@ -2790,6 +2811,7 @@ impl GcspApp {
         self.cad_render_seq += 1;
         let seq = self.cad_render_seq;
         self.cad_render_inflight = Some(seq);
+        self.cad_render_version = self.cad_view_version;
         let cache_dir = std::env::temp_dir().join("squirrel_qty_cad");
         let _ = std::fs::create_dir_all(&cache_dir);
         // 双缓冲唯一文件名：不覆盖正在显示的帧，也不撞 Image URI 缓存
@@ -2824,6 +2846,27 @@ impl GcspApp {
             return; // 过期帧丢弃
         }
         self.cad_render_inflight = None;
+        // beta.25 过期帧丢弃：渲染期间 zoom/pan 已变（拖拽/滚轮
+        // 中途），这帧与当前逻辑视图不一致，换上会清预览变换使
+        // 图像跳回旧位置（拖拽闪烁）。删文件、记 pending，交互
+        // 结束/停稳后按最新视图补渲；预览变换保持不动。
+        if self.cad_render_version != self.cad_view_version {
+            if let Ok(path) = r {
+                let _ = std::fs::remove_file(path);
+            }
+            self.cad_render_pending = true;
+            let interacting = self.cad_drag.map(|d| d.4).unwrap_or(false)
+                || self.cad_middle_drag.is_some()
+                || self
+                    .cad_zoom_settle_at
+                    .map(|t| Instant::now() < t)
+                    .unwrap_or(false);
+            if !interacting {
+                self.cad_render_pending = false;
+                self.rerender_cad_preview();
+            }
+            return;
+        }
         match r {
             Ok(path) => {
                 let old = self.cad_preview_path.replace(path);
@@ -2858,6 +2901,16 @@ impl GcspApp {
         if delta == 0 {
             return;
         }
+        // 单帧 delta 封顶：快速滚动累积 delta 过大时一帧跳数倍，
+        // 视觉上像无限放大；封顶 3 格/帧，连续滚动仍顺滑。
+        let delta = delta.clamp(-360, 360);
+        // 到限停止：已在上限继续放大/下限继续缩小直接返回，不重置
+        // 停稳计时、不变换预览、不触发补渲。
+        if (delta > 0 && self.cad_zoom >= CAD_ZOOM_MAX)
+            || (delta < 0 && self.cad_zoom <= CAD_ZOOM_MIN)
+        {
+            return;
+        }
         let factor = 1.0015f64.powi(delta); // 每格120 -> 约1.20倍
         let cv_w = self.eff_canvas_w();
         let (sx, sy) = match self.cad_canvas_origin {
@@ -2878,7 +2931,8 @@ impl GcspApp {
         let opts = self.cad_render_options();
         let (wx, wy) = screen_to_world(&cad, 960, 600, &opts, px, py);
         let old_zoom = self.cad_zoom;
-        self.cad_zoom = (self.cad_zoom * factor).clamp(0.25, 25.0);
+        self.cad_zoom = (self.cad_zoom * factor).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
+        self.cad_view_version = self.cad_view_version.wrapping_add(1);
         // 反算 pan 使 (wx,wy) 仍落在光标像素处
         let opts2 = self.cad_render_options();
         let (scale, _) = view_transform(&cad, 960, 600, &opts2);
@@ -2900,7 +2954,8 @@ impl GcspApp {
         } else {
             1.0
         };
-        self.cad_preview_scale = (self.cad_preview_scale * eff_factor).clamp(0.05, 20.0);
+        self.cad_preview_scale =
+            (self.cad_preview_scale * eff_factor).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
         self.cad_preview_anchor = (sx, sy);
         self.cad_zoom_settle_at = Some(Instant::now() + Duration::from_millis(CAD_SETTLE_MS)); // 连续滚轮重置计时
         // 缩放中不逐帧改状态栏文本（减少整树 diff），停稳后由渲染换帧
@@ -2909,8 +2964,12 @@ impl GcspApp {
     /// 画布快捷键动作（钩子截获与画布焦点两路共用）
     fn apply_cad_key(&mut self, action: CadKeyAction) {
         match action {
-            CadKeyAction::ZoomIn => self.cad_zoom = (self.cad_zoom * 1.3).clamp(0.25, 20.0),
-            CadKeyAction::ZoomOut => self.cad_zoom = (self.cad_zoom / 1.3).clamp(0.25, 20.0),
+            CadKeyAction::ZoomIn => {
+                self.cad_zoom = (self.cad_zoom * 1.3).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX)
+            }
+            CadKeyAction::ZoomOut => {
+                self.cad_zoom = (self.cad_zoom / 1.3).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX)
+            }
             CadKeyAction::Reset | CadKeyAction::FitBody => {
                 self.cad_zoom = 1.0;
                 self.cad_pan_x = 0.0;
@@ -2935,6 +2994,7 @@ impl GcspApp {
                 self.status_text = "已取消当前工具（Esc），回到拾取".into();
             }
         }
+        self.cad_view_version = self.cad_view_version.wrapping_add(1);
         self.rerender_cad_preview();
     }
 
@@ -3850,6 +3910,8 @@ impl Component for GcspApp {
             cad_zoom_settle_at: None,
             cad_preview_old_path: None,
             cad_render_inflight: None,
+            cad_view_version: 0,
+            cad_render_version: 0,
             cad_canvas_origin: None,
             cad_last_middle_press: None,
             cad_tool: CadTool::Pick,
@@ -4007,6 +4069,7 @@ impl Component for GcspApp {
                         self.cad_pan_y += dy / (cv_w * 0.625) / self.cad_zoom.max(0.05);
                         self.cad_preview_offset.0 += dx;
                         self.cad_preview_offset.1 += dy; // 位图偏移，不重绘/不改状态栏
+                        self.cad_view_version = self.cad_view_version.wrapping_add(1);
                     }
                 }
                 if let Some((delta, cx, cy)) = tick.wheel {
@@ -5391,7 +5454,7 @@ impl Component for GcspApp {
                 {
                     let due = self
                         .cad_last_hover_check
-                        .map(|t| t.elapsed() >= Duration::from_millis(80))
+                        .map(|t| t.elapsed() >= Duration::from_millis(120))
                         .unwrap_or(true);
                     if due {
                         self.cad_last_hover_check = Some(Instant::now());
@@ -5411,9 +5474,10 @@ impl Component for GcspApp {
                         });
                         if hover != self.cad_hover_region {
                             self.cad_hover_region = hover;
-                            // 仅悬停环变化才重绘（80ms 节流在上），
-                            // 徽章悬停高亮随 PNG 更新，工具栏环号同步
-                            self.rerender_cad_preview();
+                            // beta.25 悬停变化不再重绘 PNG 换帧：
+                            // 光标扫过闭合环时逐环换帧是移动闪烁
+                            // 来源之一；悬停环号只更新工具栏提示，
+                            // 徽章高亮在点击选中/下次全量渲染时更新。
                         }
                     }
                 }
@@ -5421,7 +5485,7 @@ impl Component for GcspApp {
                 if self.cad_tool != CadTool::Pick && !left_pressed {
                     let due = self
                         .cad_last_snap_check
-                        .map(|t| t.elapsed() >= Duration::from_millis(150))
+                        .map(|t| t.elapsed() >= Duration::from_millis(200))
                         .unwrap_or(true);
                     if due {
                         self.cad_last_snap_check = Some(Instant::now());
@@ -5547,7 +5611,8 @@ impl Component for GcspApp {
                 };
             }
             AppMsg::CadZoom(f) => {
-                self.cad_zoom = (self.cad_zoom * f).clamp(0.25, 20.0);
+                self.cad_zoom = (self.cad_zoom * f).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
+                self.cad_view_version = self.cad_view_version.wrapping_add(1);
                 self.rerender_cad_preview();
             }
             AppMsg::CadPan(dx, dy) => {
