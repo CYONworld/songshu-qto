@@ -17,6 +17,7 @@ use gcsp_cad::{
     screen_to_world, snap_point, storey_height_texts, uncertain_items, unclaimed_wall_primitives,
     view_transform,
 };
+use gcsp_core::auto_takeoff::WallMaterial;
 use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::templates::{
     DIVISION_OPTIONS, WizardKind, build_custom_project, parse_params_from_formula,
@@ -127,11 +128,97 @@ enum ScopeFloor {
 }
 
 impl ScopeFloor {
+    /// 该楼层提及代表的层数：单层 1，区间 X至Y 为 Y-X+1
+    /// （跨 0 的区间如地下1层至2层无 0 层，层数 = Y-X）。
+    fn floor_count(self) -> u32 {
+        match self {
+            ScopeFloor::Single(_) => 1,
+            ScopeFloor::Range(a, b) => {
+                let n = if a < 0 && b > 0 { b - a } else { b - a + 1 };
+                n.clamp(1, 200) as u32
+            }
+        }
+    }
     fn label(self) -> String {
         match self {
             ScopeFloor::Single(f) if f < 0 => format!("地下{}层", -f),
             ScopeFloor::Single(f) => format!("{f}F"),
             ScopeFloor::Range(a, b) => format!("{a}-{b}F"),
+        }
+    }
+}
+
+/// 分幅固定标识（beta.29 A2 scope_tag）：分幅名 + bounds/名称的
+/// FNV-1a 哈希，不用分幅序号——增删/重排其他分幅、改楼层/层高/
+/// 层数都不变，同一幅重复算量时 core 按此 tag 只清本幅旧行、
+/// 与其他分幅互不删。bounds 按 0.1 图纸单位取整入哈希，框选
+/// 微调到亚毫米级不换 tag。tag 不得含 〔〕/换行（core 约定）。
+fn scope_tag_for(scope: &SheetScope) -> String {
+    let name: String = scope
+        .name
+        .chars()
+        .filter(|c| !matches!(c, '〔' | '〕' | '\n' | '\r'))
+        .collect();
+    let name = name.trim();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(name.as_bytes());
+    for v in [
+        scope.bounds.0,
+        scope.bounds.1,
+        scope.bounds.2,
+        scope.bounds.3,
+    ] {
+        mix(&((v * 10.0).round() as i64).to_le_bytes());
+    }
+    format!("{name}#{:08x}", (hash >> 32) as u32 ^ hash as u32)
+}
+
+/// 墙材质判定（beta.29 A3）：图层指认为「混凝土墙」时传
+/// Concrete（剪力墙/混凝土墙不进砌体分部）。已确认指认优先
+/// （用户把剪力墙层改指认为普通墙体时以确认为准，与 cad
+/// GeoCandidate.is_concrete_wall 回写口径一致）；无确认指认时
+/// 按图层类别预判（混凝土墙类图层名，如剪力墙/SHEAR，与 cad
+/// 候选预判同一口径）；其余 Masonry。
+fn wall_material_for_layer(layer: &str, assignments: &[LayerAssignment]) -> WallMaterial {
+    if let Some(a) = assignments
+        .iter()
+        .find(|a| !a.is_block && a.confirmed && a.name == layer)
+    {
+        return if a.kind == AssignKind::ConcreteWall {
+            WallMaterial::Concrete
+        } else {
+            WallMaterial::Masonry
+        };
+    }
+    if classify_layer_category(layer) == ComponentCategory::ConcreteWall {
+        WallMaterial::Concrete
+    } else {
+        WallMaterial::Masonry
+    }
+}
+
+/// 一幅（或整图）自动算量的结果：批量逐幅生成时汇总用，
+/// 单幅入口直接把 status 显示到状态栏。
+struct AutoGenOutcome {
+    generated: bool,
+    item_count: usize,
+    wall_volume_m3: f64,
+    status: String,
+}
+
+impl AutoGenOutcome {
+    fn blocked(status: String) -> Self {
+        Self {
+            generated: false,
+            item_count: 0,
+            wall_volume_m3: 0.0,
+            status,
         }
     }
 }
@@ -781,8 +868,14 @@ enum AppMsg {
     DetectSheetScopes,
     /// 选定分幅下标（None=整图算量）
     SelectSheetScope(Option<usize>),
-    /// 编辑当前分幅楼层/层高 (字段 0=楼层 1=层高m, 文本)
+    /// 编辑当前分幅楼层/层高/层数 (字段 0=楼层 1=层高m 2=层数, 文本)
     EditScopeField(u8, String),
+    /// beta.29 A2 计算全部平面图幅：逐幅扫描+生成（排除幅跳过，
+    /// 层高缺失的幅跳过并汇总提示，不静默用默认层高）
+    GenerateAllPlanScopes,
+    /// beta.29 A1 确认整图层高：整图（不分幅）算量前用户确认
+    /// 工程参数/默认层高，确认值记入状态，改值后须重新确认
+    ConfirmWholeStoreyHeight,
     /// 复核着色开关（类别着色+未认领墙线标红 / 原始颜色）
     ToggleReviewColoring,
     /// 编号徽章开关（beta.28：开=全部编号徽章，关=只选中/悬停+
@@ -928,6 +1021,9 @@ fn msg_scope_floor(s: Rc<str>) -> AppMsg {
 }
 fn msg_scope_height(s: Rc<str>) -> AppMsg {
     AppMsg::EditScopeField(1, s.to_string())
+}
+fn msg_scope_floor_count(s: Rc<str>) -> AppMsg {
+    AppMsg::EditScopeField(2, s.to_string())
 }
 fn msg_mapping_new(s: Rc<str>) -> AppMsg {
     AppMsg::EditMappingField(usize::MAX, 0, s.to_string())
@@ -1706,6 +1802,12 @@ struct GcspApp {
     active_scope: Option<usize>,
     scope_floor_input: String,
     scope_height_input: String,
+    /// beta.29 当前分幅层数输入草稿（标准层层数，可手改）
+    scope_floor_count_input: String,
+    /// beta.29 A1 已确认的整图层高（m）：整图算量用的工程参数/
+    /// 默认层高须经用户确认（点确认按钮或手改参数「层高」），
+    /// 值变化后与此不符即视为未确认，不静默按 3.0 生成
+    whole_storey_confirmed_m: Option<f64>,
     /// beta.27 层高表预填提示（预填了哪幅/冲突候选/未匹配），
     /// 图纸页分幅栏下常显，不随状态栏文案被覆盖而丢失
     storey_prefill_note: String,
@@ -2019,6 +2121,9 @@ impl GcspApp {
                     bounds: sc.bounds,
                     floor: sc.floor.clone(),
                     storey_height_m: sc.storey_height_m,
+                    // beta.29 层数随分幅落盘（core SheetScopeRecord
+                    // .floor_count 与 cad SheetScope 对应）
+                    floor_count: sc.floor_count,
                     source: sc.source.label().to_string(),
                 })
                 .collect();
@@ -2043,6 +2148,7 @@ impl GcspApp {
                         bounds: r.bounds,
                         floor: r.floor.clone(),
                         storey_height_m: r.storey_height_m,
+                        floor_count: r.floor_count,
                         source: SheetScopeSource::from_label(&r.source),
                     })
                     .collect();
@@ -2063,16 +2169,68 @@ impl GcspApp {
                     .storey_height_m
                     .map(|v| format!("{v}"))
                     .unwrap_or_default();
+                self.scope_floor_count_input =
+                    sc.floor_count.map(|v| format!("{v}")).unwrap_or_default();
             }
             None => {
                 self.scope_floor_input.clear();
                 self.scope_height_input.clear();
+                self.scope_floor_count_input.clear();
             }
         }
         self.scope_drag_start = None;
         // 恢复的分幅层高按手填对待，旧图纸的预填记录/提示不串幅
         self.storey_prefilled_heights.clear();
         self.storey_prefill_note.clear();
+    }
+
+    /// 图纸文件名中的楼层提及（beta.29 A1 后备）：幅内图名推不出
+    /// 楼层时用，如文件名「六至十二层平面图.dwg」。来源依次取
+    /// 工程图纸名、cad display_name；只认明示楼层（层/F 锚点，
+    /// 见 floor_mention_in_text），裸数字不猜。返回 (楼层, 文件名)。
+    fn drawing_filename_floor(&self) -> Option<(ScopeFloor, String)> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(d) = self
+            .active_drawing_idx
+            .and_then(|i| self.doc.drawings.get(i))
+        {
+            names.push(d.name.clone());
+        }
+        if let Some(cad) = &self.cad_doc {
+            names.push(cad.display_name.clone());
+        }
+        for name in names {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(f) = floor_mention_in_text(&name) {
+                return Some((f, name));
+            }
+        }
+        None
+    }
+
+    /// 整图（不分幅）算量层高：工程参数「层高」有效值优先，
+    /// 缺失时默认 3.0。返回 (层高m, 是否来自工程参数)。
+    /// 默认值/参数值都须经用户确认才可生成（见
+    /// whole_storey_confirmed_m），不得静默按 3.0 算量。
+    fn whole_storey_height(&self) -> (f64, bool) {
+        match self
+            .doc
+            .parameter_value("层高")
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            Some(v) => (v, true),
+            None => (3.0, false),
+        }
+    }
+
+    /// 整图层高是否已经用户确认且确认值与现值一致。
+    fn whole_storey_confirmed(&self) -> bool {
+        let (h, _) = self.whole_storey_height();
+        self.whole_storey_confirmed_m
+            .is_some_and(|c| (c - h).abs() < 0.001)
     }
 
     /// beta.27 层高预填：整图提取层高表（层高表常在说明/剖面幅，
@@ -2082,6 +2240,9 @@ impl GcspApp {
     /// 自动预填值在楼层变更后可重算。`only` 限定单幅（选幅/改
     /// 楼层/算量前），None 为全部平面/未知幅（导入/自动分幅时）。
     /// `fill_floor_from_title` 时图名推断的楼层一并填入分幅楼层。
+    /// beta.29：幅内推不出楼层时从图纸文件名取楼层预填并提示
+    /// 核对（多幅平面时不自动归属）；层数由 X至Y层推断预填
+    /// （手改不覆盖）；无层高表时仍做楼层/层数预填。
     /// 返回提示文案并存入 `storey_prefill_note` 常显。
     fn prefill_storey_heights(
         &mut self,
@@ -2091,17 +2252,16 @@ impl GcspApp {
         let Some(cad) = self.cad_doc.clone() else {
             return String::new();
         };
-        // 整图提取：cad 按阅读顺序挑层高相关文字，core 解析层高表
+        // 整图提取：cad 按阅读顺序挑层高相关文字，core 解析层高表。
+        // 无层高表时不早退：文件名楼层后备/层数推断仍要预填，
+        // 层高缺失留待生成入口拦截提示手填（beta.29 A1）。
         let entries = parse_storey_height_table(&storey_height_texts(&cad));
-        if entries.is_empty() {
-            if only.is_none() {
-                self.storey_prefill_note.clear();
-            }
-            return String::new();
-        }
+        // 文件名楼层后备（beta.29 A1）：幅内图名推不出时用
+        let filename_floor = self.drawing_filename_floor();
         let mut notes: Vec<String> = Vec::new();
         if self.sheet_scopes.is_empty() {
-            // 整图一幅无分幅可预填：楼层取图纸楼层字段/整图图名，
+            // 整图一幅无分幅可预填：楼层取图纸楼层字段，推不出时
+            // 取图纸文件名（如「六至十二层平面图」）并提示核对；
             // 单候选且工程参数「层高」缺失时补参数；参数已有值时
             // 不自动改（改参数会影响已有公式联动），只提示核对
             let drawing_floor = self
@@ -2109,8 +2269,18 @@ impl GcspApp {
                 .and_then(|i| self.doc.drawings.get(i))
                 .map(|d| d.floor.trim().to_string())
                 .unwrap_or_default();
-            let floor = floor_mention_in_text(&drawing_floor)
+            let mut floor = floor_mention_in_text(&drawing_floor)
                 .or_else(|| parse_floor_label(&drawing_floor).map(ScopeFloor::Single));
+            if floor.is_none() {
+                if let Some((f, fname)) = &filename_floor {
+                    floor = Some(*f);
+                    notes.push(format!(
+                        "图纸文件名「{fname}」检出楼层{}（{}层），已按此匹配层高，请核对",
+                        f.label(),
+                        f.floor_count()
+                    ));
+                }
+            }
             let cands = storey_candidates(&entries, floor);
             let floor_txt = floor.map(|f| f.label()).unwrap_or_else(|| "通用".into());
             match cands.as_slice() {
@@ -2122,7 +2292,7 @@ impl GcspApp {
                         if self.doc.upsert_parameter(param).is_ok() {
                             self.is_dirty = true;
                             notes.push(format!(
-                                "整图层高表检出{floor_txt}层高{h}m，已预填工程参数「层高」"
+                                "整图层高表检出{floor_txt}层高{h}m，已预填工程参数「层高」（算量前请确认）"
                             ));
                         }
                     }
@@ -2131,7 +2301,24 @@ impl GcspApp {
                     )),
                     _ => {}
                 },
-                [] => {}
+                [] => {
+                    if entries.is_empty() && !self.whole_storey_confirmed() {
+                        let (h, from_param) = self.whole_storey_height();
+                        notes.push(if from_param {
+                            format!(
+                                "未检出层高表：整图层高按工程参数「层高」{h}m，算量前请在分幅栏确认"
+                            )
+                        } else {
+                            "未检出层高表：整图层高请填工程参数「层高」并在分幅栏确认后算量"
+                                .into()
+                        });
+                    } else if floor.is_some() {
+                        notes.push(format!(
+                            "整图层高表（{}条）中无{floor_txt}对应层高，请填工程参数「层高」并确认",
+                            entries.len()
+                        ));
+                    }
+                }
                 many => notes.push(format!(
                     "整图层高表{floor_txt}有多个候选层高{}m（多栋/多表冲突），未自动预填，请按本栋填工程参数「层高」或分幅层高",
                     many.iter().map(|h| format!("{h}")).collect::<Vec<_>>().join("/")
@@ -2141,6 +2328,15 @@ impl GcspApp {
             self.storey_prefill_note = note.clone();
             return note;
         }
+        // 文件名楼层只在全图仅一幅非排除幅时自动归属该幅；多幅
+        // 平面并排时文件名楼层无法确定是哪一幅，不逐幅乱填，
+        // 只提示逐幅核对（防标准层层数被多幅重复倍乘）
+        let plan_like_count = self
+            .sheet_scopes
+            .iter()
+            .filter(|sc| classify_sheet_kind(&cad, sc).0 != SheetKind::Excluded)
+            .count();
+        let mut filename_withheld = false;
         let indices: Vec<usize> = match only {
             Some(i) if i < self.sheet_scopes.len() => vec![i],
             Some(_) => Vec::new(),
@@ -2151,6 +2347,55 @@ impl GcspApp {
             if classify_sheet_kind(&cad, &scope).0 == SheetKind::Excluded {
                 continue;
             }
+            // 楼层：用户填的/幅内图名优先，推不出时文件名后备
+            let inferred = infer_scope_floor(&cad, &scope);
+            let mut floor = inferred.map(|(f, _)| f);
+            let mut from_filename: Option<String> = None;
+            if floor.is_none() {
+                if let Some((f, fname)) = &filename_floor {
+                    if plan_like_count <= 1 {
+                        floor = Some(*f);
+                        from_filename = Some(fname.clone());
+                    } else {
+                        filename_withheld = true;
+                    }
+                }
+            }
+            let floor_txt = floor.map(|f| f.label()).unwrap_or_else(|| "通用".into());
+            // 楼层/层数预填（层高已手填的幅同样补楼层/层数）：
+            // 图名推断仅在 fill_floor_from_title 时填楼层框，
+            // 文件名后备直接预填并明示请核对；层数由 X至Y层
+            // 推断（单层 1），用户手改过的层数不覆盖
+            {
+                let sc = &mut self.sheet_scopes[i];
+                if sc.floor.trim().is_empty()
+                    && (from_filename.is_some()
+                        || (fill_floor_from_title
+                            && inferred.is_some_and(|(_, from_title)| from_title)))
+                {
+                    sc.floor = floor_txt.clone();
+                }
+                if sc.floor_count.is_none_or(|c| c == 0) {
+                    if let Some(f) = floor {
+                        sc.floor_count = Some(f.floor_count());
+                    }
+                }
+            }
+            if let Some(fname) = &from_filename {
+                notes.push(format!(
+                    "「{}」幅内未推得楼层，已按图纸文件名「{fname}」预填楼层{floor_txt}（{}层），请核对",
+                    scope.name,
+                    floor.map(|f| f.floor_count()).unwrap_or(1)
+                ));
+            } else if let Some(f) = floor {
+                if f.floor_count() > 1 && scope.floor_count.is_none_or(|c| c == 0) {
+                    notes.push(format!(
+                        "「{}」按{floor_txt}推断层数{}层（分幅栏「层数」可改）",
+                        scope.name,
+                        f.floor_count()
+                    ));
+                }
+            }
             let recorded = self.storey_prefilled_heights.get(&i).copied();
             let refillable = scope.storey_height_m.is_none()
                 || recorded
@@ -2158,20 +2403,11 @@ impl GcspApp {
             if !refillable {
                 continue;
             }
-            let inferred = infer_scope_floor(&cad, &scope);
-            let floor = inferred.map(|(f, _)| f);
             let cands = storey_candidates(&entries, floor);
-            let floor_txt = floor.map(|f| f.label()).unwrap_or_else(|| "通用".into());
             match cands.as_slice() {
                 [h] => {
                     let h = *h;
                     let sc = &mut self.sheet_scopes[i];
-                    if fill_floor_from_title
-                        && sc.floor.trim().is_empty()
-                        && inferred.is_some_and(|(_, from_title)| from_title)
-                    {
-                        sc.floor = floor_txt.clone();
-                    }
                     let changed = sc
                         .storey_height_m
                         .is_none_or(|cur| (cur - h).abs() >= 0.001);
@@ -2195,11 +2431,21 @@ impl GcspApp {
                         self.sheet_scopes[i].storey_height_m = None;
                         self.storey_prefilled_heights.remove(&i);
                     }
-                    if floor.is_some() {
+                    if entries.is_empty() {
+                        notes.push(format!(
+                            "「{}」未检出层高表且层高未填，请在分幅栏「层高m」框手填该幅层高",
+                            scope.name
+                        ));
+                    } else if floor.is_some() {
                         notes.push(format!(
                             "「{}」{floor_txt}在整图层高表（{}条）中无对应层高，请手填层高",
                             scope.name,
                             entries.len()
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "「{}」楼层未明且层高表无通用层高，请填楼层或在分幅栏手填层高",
+                            scope.name
                         ));
                     }
                 }
@@ -2216,8 +2462,18 @@ impl GcspApp {
                 }
             }
         }
+        if filename_withheld {
+            if let Some((f, fname)) = &filename_floor {
+                notes.push(format!(
+                    "图纸文件名「{fname}」含楼层{}，但本图多幅平面无法确定归属，未自动预填楼层，请逐幅核对填写楼层/层数",
+                    f.label()
+                ));
+            }
+        }
         let note = if notes.is_empty() {
             String::new()
+        } else if entries.is_empty() {
+            notes.join("；")
         } else {
             format!(
                 "层高表（整图检出{}条）：{}",
@@ -2229,9 +2485,8 @@ impl GcspApp {
         if only.is_none() || !note.is_empty() {
             self.storey_prefill_note = note.clone();
         }
-        if self.active_scope.is_some() {
-            self.sync_sheet_scopes_into_doc();
-        }
+        // 楼层/层数/层高预填随分幅落盘（不只选定幅时）
+        self.sync_sheet_scopes_into_doc();
         note
     }
 
@@ -2280,6 +2535,10 @@ impl GcspApp {
             self.scope_floor_input = self.sheet_scopes[i].floor.clone();
             self.scope_height_input = self.sheet_scopes[i]
                 .storey_height_m
+                .map(|v| format!("{v}"))
+                .unwrap_or_default();
+            self.scope_floor_count_input = self.sheet_scopes[i]
+                .floor_count
                 .map(|v| format!("{v}"))
                 .unwrap_or_default();
             self.sync_sheet_scopes_into_doc();
@@ -2532,6 +2791,10 @@ impl GcspApp {
             return None;
         }
         let (item, note) = match classify_layer_category(layer) {
+            ComponentCategory::ConcreteWall => (
+                format!("混凝土墙体积({name_hint})"),
+                "混凝土墙闭合环为平面截面，体积=截面×层高；注意：墙线在门窗处断开时，窗下墙与过梁以上部分不在此截面面积内，须另行补算；抹灰为 m² 另建行",
+            ),
             ComponentCategory::Wall => (
                 format!("砌体墙体积({name_hint})"),
                 "墙闭合环为平面截面，体积=截面×层高；注意：墙线在门窗处断开时，窗下墙与过梁以上部分不在此截面面积内，须另行补算；抹灰为 m² 另建行",
@@ -3874,11 +4137,37 @@ impl GcspApp {
     /// beta.17 当前算量范围图纸：选定分幅时裁到该幅（识别/算量
     /// 只算选定范围），未选定时整图。返回 (图纸, 分幅说明)。
     fn scoped_cad(&self) -> Option<(CadDocument, Option<SheetScope>)> {
+        self.scoped_cad_for(self.active_scope)
+    }
+
+    /// 指定分幅（None=整图）的算量范围图纸，批量逐幅生成用，
+    /// 不改变当前选定分幅。
+    fn scoped_cad_for(
+        &self,
+        scope_idx: Option<usize>,
+    ) -> Option<(CadDocument, Option<SheetScope>)> {
         let cad = self.cad_doc.as_ref()?;
-        match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+        match scope_idx.and_then(|i| self.sheet_scopes.get(i)) {
             Some(scope) => Some((filter_doc_to_scope(cad, scope), Some(scope.clone()))),
             None => Some((cad.clone(), None)),
         }
+    }
+
+    /// 几何候选默认勾选（扫描列表与批量逐幅生成共用同一口径）：
+    /// 置信度阈值（反馈微调）或墙图层墙候选 ≥50%。
+    fn default_geo_checked(&self, cands: &[GeoCandidate]) -> Vec<bool> {
+        cands
+            .iter()
+            .map(|c: &GeoCandidate| {
+                c.confidence >= self.geo_feedback.threshold(c.kind)
+                    // beta.18：墙图层（WALL/墙，含天正复合图层名）上的
+                    // 墙候选默认勾选，不被非常用墙厚/反馈阈值挡掉，
+                    // 保证自动算量生成墙 m³ 行（仍可人工取消勾选）
+                    || (c.kind == GeoKind::Wall
+                        && classify_layer_category(&c.layer).is_wall()
+                        && c.confidence >= 0.50)
+            })
+            .collect()
     }
 
     fn scan_geometry(&mut self) {
@@ -3898,18 +4187,7 @@ impl GcspApp {
                 .partial_cmp(&a.confidence)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        self.geo_checked = cands
-            .iter()
-            .map(|c: &GeoCandidate| {
-                c.confidence >= self.geo_feedback.threshold(c.kind)
-                    // beta.18：墙图层（WALL/墙，含天正复合图层名）上的
-                    // 墙候选默认勾选，不被非常用墙厚/反馈阈值挡掉，
-                    // 保证自动算量生成砌体 m³ 行（仍可人工取消勾选）
-                    || (c.kind == GeoKind::Wall
-                        && classify_layer_category(&c.layer) == ComponentCategory::Wall
-                        && c.confidence >= 0.50)
-            })
-            .collect();
+        self.geo_checked = self.default_geo_checked(&cands);
         self.geo_feedback_marks = vec![None; cands.len()];
         let n: usize = cands.len();
         let n_checked: usize = self.geo_checked.iter().filter(|&&c| c).count();
@@ -3931,10 +4209,10 @@ impl GcspApp {
             "；未识别到墙候选（墙线可能在代理实体/隐藏层或未分幅，请看导入诊断与标红线）"
                 .to_string()
         } else if wall_checked == 0 {
-            format!("；墙候选 {n_wall} 段但未勾选，自动算量不会生成砌体 m³，请勾选墙候选")
+            format!("；墙候选 {n_wall} 段但未勾选，自动算量不会生成墙 m³，请勾选墙候选")
         } else {
             format!(
-                "；墙已勾选 {wall_checked}/{n_wall} 段、中心线合计 {wall_centerline:.2}m，自动算量将生成砌体 m³ 行"
+                "；墙已勾选 {wall_checked}/{n_wall} 段、中心线合计 {wall_centerline:.2}m，自动算量将生成墙 m³ 行（砌体/混凝土按图层指认分部）"
             )
         };
         // beta.26 标红只在扫描完成算一次（scoped 图纸坐标与整图
@@ -3978,16 +4256,39 @@ impl GcspApp {
     /// 墙长只来自几何识别的中心线。旧 [几何识别]/[自动生成:构件汇总]
     /// 两套标记行由 core 一并清理，两个入口合并防重复计量。
     fn generate_auto_rows(&mut self, selected: &[GeoCandidate]) {
+        let outcome = self.generate_auto_rows_for_scope(self.active_scope, selected, true, true);
+        self.status_text = outcome.status;
+    }
+
+    /// 一幅（scope_idx=Some）或整图（None）的自动算量。
+    /// beta.29 A1 层高拦截：预填后分幅层高仍缺失则不生成（不拿
+    /// 工程参数/默认 3.0 静默代替），状态提示填层高；整图层高
+    /// （工程参数或默认 3.0）未经用户确认同样不生成，确认标记
+    /// 见 whole_storey_confirmed_m。批量逐幅时 push_undo=false
+    /// （调用方统一记一次撤销）、switch_tab=false（汇总后再切页）。
+    fn generate_auto_rows_for_scope(
+        &mut self,
+        scope_idx: Option<usize>,
+        selected: &[GeoCandidate],
+        push_undo: bool,
+        switch_tab: bool,
+    ) -> AutoGenOutcome {
         let d_id: String = self.active_drawing_id();
         // beta.27 算量前按选定分幅楼层整图层高表预填层高（导入后
-        // 改过楼层/恢复旧工程也生效；冲突候选只提示不预填）
-        let storey_note = match self.active_scope {
+        // 改过楼层/恢复旧工程也生效；冲突候选只提示不预填）；
+        // beta.29 整图无分幅时同样预填（层高表/文件名楼层）
+        let storey_note = match scope_idx {
             Some(i) => self.prefill_storey_heights(Some(i), false),
+            None if self.sheet_scopes.is_empty() => self.prefill_storey_heights(None, true),
             None => String::new(),
         };
-        let Some((cad, scope)) = self.scoped_cad() else {
-            self.status_text = "请先导入图纸，再自动算量".into();
-            return;
+        let storey_suffix = if storey_note.is_empty() {
+            String::new()
+        } else {
+            format!("；{storey_note}")
+        };
+        let Some((cad, scope)) = self.scoped_cad_for(scope_idx) else {
+            return AutoGenOutcome::blocked("请先导入图纸，再自动算量".into());
         };
         let scale: f64 = self.cad_scale_len();
         let pv = |name: &str, default: f64| -> f64 {
@@ -4002,30 +4303,80 @@ impl GcspApp {
                 .filter(|v: &f64| v.is_finite() && *v > 0.0)
                 .map(|_| name.to_string())
         };
+        // ---- beta.29 A1 层高确认拦截（预填之后）----
+        let (storey_height_m, storey_height_expr) = match &scope {
+            Some(sc) => match sc.storey_height_m.filter(|v| v.is_finite() && *v > 0.0) {
+                Some(h) => (h, None),
+                None => {
+                    return AutoGenOutcome::blocked(format!(
+                        "自动算量未生成：「{}」层高缺失（层高表未预填到该幅），请选定该幅后在分幅栏「层高m」框填该幅层高（如3.0）再算量；未用工程参数/默认3.0静默代替{storey_suffix}",
+                        sc.name
+                    ));
+                }
+            },
+            None => {
+                let (h, from_param) = self.whole_storey_height();
+                if !self.whole_storey_confirmed() {
+                    return AutoGenOutcome::blocked(format!(
+                        "自动算量未生成：整图{}未经确认，请核对后点分幅栏「确认整图层高{h}m」按钮（或在工程参数中改「层高」）再算量；未静默按{h}m生成{storey_suffix}",
+                        if from_param {
+                            format!("层高（工程参数「层高」{h}m）")
+                        } else {
+                            "默认层高3.0m（工程参数「层高」缺失）".to_string()
+                        }
+                    ));
+                }
+                (h, pexpr("层高"))
+            }
+        };
+        // ---- 楼层/层数/scope_tag（beta.29 A2）----
+        let drawing_floor_txt: String = self
+            .active_drawing_idx
+            .and_then(|i: usize| self.doc.drawings.get(i))
+            .map(|d: &SavedCadDrawing| d.floor.trim().to_string())
+            .unwrap_or_default();
+        let (floor_label, floor_count, scope_tag) = match &scope {
+            Some(sc) => {
+                // 分幅指定楼层优先，其次幅内图名推断，再次图纸楼层
+                let label = if !sc.floor.trim().is_empty() {
+                    sc.floor.trim().to_string()
+                } else if let Some((f, _)) = infer_scope_floor(&cad, sc) {
+                    f.label()
+                } else {
+                    drawing_floor_txt.clone()
+                };
+                // 层数：分幅手改/预填值优先，其次楼层区间推断
+                let count = sc
+                    .floor_count
+                    .filter(|c| *c > 0)
+                    .or_else(|| floor_mention_in_text(&label).map(|f| f.floor_count()))
+                    .unwrap_or(1);
+                (label, count, scope_tag_for(sc))
+            }
+            None => {
+                // 整图：图纸楼层优先，推不出时文件名楼层后备
+                let mention = floor_mention_in_text(&drawing_floor_txt)
+                    .or_else(|| self.drawing_filename_floor().map(|(f, _)| f));
+                let label = if !drawing_floor_txt.is_empty() {
+                    drawing_floor_txt.clone()
+                } else {
+                    mention.map(|f| f.label()).unwrap_or_default()
+                };
+                let count = mention.map(|f| f.floor_count()).unwrap_or(1);
+                // 整图 scope_tag 为空：core 旧格式标记，清整图旧行
+                (label, count, String::new())
+            }
+        };
         let mut input = AutoTakeoffInput {
             params: AutoTakeoffParams {
                 drawing_id: d_id.clone(),
-                // beta.17 分幅指定楼层/层高优先于图纸楼层/工程参数
-                floor: scope
-                    .as_ref()
-                    .map(|sc| sc.floor.trim().to_string())
-                    .filter(|f| !f.is_empty())
-                    .unwrap_or_else(|| {
-                        self.active_drawing_idx
-                            .and_then(|i: usize| self.doc.drawings.get(i))
-                            .map(|d: &SavedCadDrawing| d.floor.trim().to_string())
-                            .unwrap_or_default()
-                    }),
-                storey_height_m: scope
-                    .as_ref()
-                    .and_then(|sc| sc.storey_height_m)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or_else(|| pv("层高", 3.0)),
-                storey_height_expr: if scope.as_ref().and_then(|sc| sc.storey_height_m).is_some() {
-                    None
-                } else {
-                    pexpr("层高")
-                },
+                // beta.29 A2 分幅固定标识/标准层层数传 core：
+                // 同图多幅互不删行，层数>1 时件数列乘层数
+                scope_tag,
+                floor_count,
+                floor: floor_label,
+                storey_height_m,
+                storey_height_expr,
                 default_wall_thickness_m: pv("墙厚", 0.24),
                 default_wall_thickness_expr: pexpr("墙厚"),
                 column_height_m: self
@@ -4037,6 +4388,7 @@ impl GcspApp {
                 skirting_height_expr: pexpr("踢脚高"),
                 include_wall_plaster: true,
                 plaster_sides: 2.0,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -4076,11 +4428,19 @@ impl GcspApp {
             }
         }
         let (mut mounted_dw, mut unmounted_dw) = (0usize, 0usize);
+        // beta.29 A3 墙材质按图层指认：指认为「混凝土墙」的图层
+        // 墙段传 Concrete 进混凝土墙分部，其余砌体
+        let assignments: Vec<LayerAssignment> = self.effective_assignments();
         if network.segments.is_empty() {
             for c in &walls_sel {
                 let mut w = AutoWallInput::new(c.length_m, c.width_m);
                 w.layer = c.layer.clone();
                 w.source_label = c.label.clone();
+                w.material = if c.is_concrete_wall {
+                    WallMaterial::Concrete
+                } else {
+                    wall_material_for_layer(&c.layer, &assignments)
+                };
                 input.walls.push(w);
             }
         } else {
@@ -4088,6 +4448,7 @@ impl GcspApp {
             for seg in &network.segments {
                 let mut w = AutoWallInput::new(seg.length_m, seg.thickness_m);
                 w.layer = seg.layer.clone();
+                w.material = wall_material_for_layer(&seg.layer, &assignments);
                 w.source_label = format!(
                     "墙中心线段 长{:.2}m 厚{:.2}m{}",
                     seg.length_m,
@@ -4116,6 +4477,17 @@ impl GcspApp {
             if extra > 0.01 {
                 let mut w = AutoWallInput::new(extra, pv("墙厚", 0.24));
                 w.source_label = "无端点墙候选中心线长（fallback）".into();
+                // fallback 段无图层归属：入选墙候选全部为混凝土墙
+                // 指认时才按混凝土计，混合/未指认按砌体（状态栏明示段数）
+                if !walls_sel.is_empty()
+                    && walls_sel.iter().all(|c| {
+                        c.is_concrete_wall
+                            || wall_material_for_layer(&c.layer, &assignments)
+                                == WallMaterial::Concrete
+                    })
+                {
+                    w.material = WallMaterial::Concrete;
+                }
                 input.walls.push(w);
             }
         }
@@ -4209,12 +4581,40 @@ impl GcspApp {
         input.estimated_building_area_m2 = coverage
             .estimated_building_area_m2
             .filter(|a| a.is_finite() && *a > 0.0);
+        // beta.29 房间桥接缺口：围合时桥接的无墙段（bridged_length_m）
+        // 不计踢脚/墙面，周长先扣桥接长再传 core（门宽另扣踢脚）
+        let mut bridged_total_m: f64 = 0.0;
+        let mut bridged_rooms: usize = 0;
         if !faces.is_empty() {
             for f in &faces {
-                let mut r = AutoRoomInput::new(f.name.clone(), f.net_area_m2, f.net_perimeter_m);
-                r.door_width_total_m = f.door_width_total_m;
+                let bridged = if f.bridged_length_m.is_finite() {
+                    f.bridged_length_m.clamp(0.0, f.net_perimeter_m.max(0.0))
+                } else {
+                    0.0
+                };
+                let perimeter_m = (f.net_perimeter_m - bridged).max(0.0);
+                if perimeter_m <= 0.05 {
+                    continue;
+                }
+                if bridged > 0.01 {
+                    bridged_total_m += bridged;
+                    bridged_rooms += 1;
+                }
+                let mut r = AutoRoomInput::new(f.name.clone(), f.net_area_m2, perimeter_m);
+                // 桥接长含门洞间隙：踢脚扣减取 max(桥接, 门宽)，
+                // 门宽只扣桥接未覆盖部分，防同一门洞双扣；
+                // 且不得 ≥ 扣桥接后周长（core 校验），封顶留 0.01
+                r.door_width_total_m = (f.door_width_total_m - f.door_width_total_m.min(bridged))
+                    .max(0.0)
+                    .min((perimeter_m - 0.01).max(0.0));
                 r.opening_area_m2 = f.opening_area_m2;
                 r.layer = "墙线围合".into();
+                if bridged > 0.01 {
+                    r.source_label = format!(
+                        "墙线围合周长{:.2}m扣桥接缺口{bridged:.2}m（踢脚/墙面按{perimeter_m:.2}m计）",
+                        f.net_perimeter_m
+                    );
+                }
                 input.rooms.push(r);
             }
         } else {
@@ -4288,12 +4688,14 @@ impl GcspApp {
             && input.door_windows.is_empty()
             && input.rooms.is_empty()
         {
-            self.status_text =
-                "自动算量：未生成计算行——未勾选任何墙/柱/门窗候选且无梁/房间图层（砌体 m³ 需勾选墙候选；先点「几何识别」看墙段数与勾选状态）"
-                    .into();
-            return;
+            return AutoGenOutcome::blocked(
+                "自动算量：未生成计算行——未勾选任何墙/柱/门窗候选且无梁/房间图层（墙 m³ 需勾选墙候选；先点「几何识别」看墙段数与勾选状态）"
+                    .into(),
+            );
         }
-        self.push_undo();
+        if push_undo {
+            self.push_undo();
+        }
         match apply_auto_takeoff(&mut self.doc, &input) {
             Ok(out) => {
                 let start: usize = self
@@ -4303,7 +4705,9 @@ impl GcspApp {
                     .rposition(|r: &CalcRow| r.level == 0)
                     .unwrap_or(0);
                 self.selected_row_idx = Some(start);
-                self.tab = WorkspaceTab::TreeTable;
+                if switch_tab {
+                    self.tab = WorkspaceTab::TreeTable;
+                }
                 self.recalc_cache();
                 self.load_row_into_draft(start);
                 self.is_dirty = true;
@@ -4346,8 +4750,44 @@ impl GcspApp {
                 } else {
                     String::new()
                 };
-                self.status_text = format!(
-                    "自动算量已生成 {} 项（砌体墙 {} 段、中心线 {:.2}m、墙体积 {:.2}m³ 按墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}{}{}{}{}",
+                let (concrete_seg_count, concrete_len_m) = input
+                    .walls
+                    .iter()
+                    .filter(|w| w.material == WallMaterial::Concrete)
+                    .fold((0usize, 0.0f64), |(n, l), w| {
+                        (n + 1, l + w.centerline_length_m)
+                    });
+                let scope_note = match &scope {
+                    Some(sc) => format!(
+                        "；本幅「{}」层高{storey_height_m}m{}",
+                        sc.name,
+                        if floor_count > 1 {
+                            format!("、按{floor_count}层计（件数列×{floor_count}）")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    None if floor_count > 1 => {
+                        format!("；整图按{floor_count}层计（件数列×{floor_count}）")
+                    }
+                    None => String::new(),
+                };
+                let concrete_note = if concrete_seg_count > 0 {
+                    format!(
+                        "；混凝土墙{concrete_seg_count}段/{concrete_len_m:.2}m按图层指认进混凝土墙分部"
+                    )
+                } else {
+                    String::new()
+                };
+                let bridged_note = if bridged_total_m > 0.01 {
+                    format!(
+                        "；房间周长已扣桥接缺口{bridged_total_m:.2}m（{bridged_rooms}间，踢脚/墙面不计无墙段）"
+                    )
+                } else {
+                    String::new()
+                };
+                let status = format!(
+                    "自动算量已生成 {} 项（墙 {} 段、中心线 {:.2}m、墙体积 {:.2}m³ 按材质/墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}{}{}{}{}{}{}{}",
                     out.item_count,
                     wall_seg_count,
                     wall_centerline_m,
@@ -4363,7 +4803,7 @@ impl GcspApp {
                         String::new()
                     },
                     if wall_seg_count == 0 {
-                        "；注意：本次无墙段入选，未生成砌体 m³ 行（请在几何识别列表勾选墙候选，或确认墙图层未被指认排除/未分幅外）"
+                        "；注意：本次无墙段入选，未生成墙 m³ 行（请在几何识别列表勾选墙候选，或确认墙图层未被指认排除/未分幅外）"
                     } else {
                         ""
                     },
@@ -4374,22 +4814,20 @@ impl GcspApp {
                     },
                     mount_note,
                     coverage_note,
-                    if storey_note.is_empty() {
-                        String::new()
-                    } else {
-                        format!("；{storey_note}")
-                    }
+                    scope_note,
+                    concrete_note,
+                    bridged_note,
+                    storey_suffix
                 );
+                AutoGenOutcome {
+                    generated: true,
+                    item_count: out.item_count,
+                    wall_volume_m3: out.wall_volume_m3,
+                    status,
+                }
             }
             Err(e) => {
-                self.status_text = format!(
-                    "自动算量失败，未改动计算书：{e}{}",
-                    if storey_note.is_empty() {
-                        String::new()
-                    } else {
-                        format!("；{storey_note}")
-                    }
-                );
+                AutoGenOutcome::blocked(format!("自动算量失败，未改动计算书：{e}{storey_suffix}"))
             }
         }
     }
@@ -4433,6 +4871,162 @@ impl GcspApp {
             .map(|(c, _)| c.clone())
             .collect();
         self.generate_auto_rows(&selected);
+    }
+
+    /// beta.29 A2 计算全部平面图幅：逐幅扫描（默认勾选口径）+
+    /// 逐幅生成，每幅 scope_tag 独立、互不删行；排除幅（封面/
+    /// 说明/立面等）与未知幅跳过，层高缺失的平面幅跳过并汇总
+    /// 提示填层高（不静默用默认层高），其余幅照常生成。
+    /// 当前选定分幅/几何勾选列表不被批量过程改动。
+    fn generate_all_plan_scopes(&mut self) {
+        let Some(cad) = self.cad_doc.clone() else {
+            self.status_text = "请先导入图纸，再计算全部平面图幅".into();
+            return;
+        };
+        if self.sheet_scopes.is_empty() {
+            self.status_text =
+                "计算全部平面图幅：尚未分幅，请先点「自动分幅」（或整图确认层高后点「自动算量」）"
+                    .into();
+            return;
+        }
+        // 先全幅预填楼层/层数/层高，再逐幅生成（层高缺失幅在
+        // 生成入口被拦截跳过，原因进汇总）
+        let storey_note = self.prefill_storey_heights(None, true);
+        let kinds: Vec<SheetKind> = self
+            .sheet_scopes
+            .iter()
+            .map(|sc| classify_sheet_kind(&cad, sc).0)
+            .collect();
+        let plan_indices: Vec<usize> = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| **k == SheetKind::Plan)
+            .map(|(i, _)| i)
+            .collect();
+        let excluded_n = kinds.iter().filter(|k| **k == SheetKind::Excluded).count();
+        let unknown_n = kinds.iter().filter(|k| **k == SheetKind::Unknown).count();
+        if plan_indices.is_empty() {
+            self.status_text = format!(
+                "计算全部平面图幅：未检出平面图幅（排除幅{excluded_n}、未知幅{unknown_n}），未知幅请逐幅选定核对后单幅算量{}",
+                if storey_note.is_empty() {
+                    String::new()
+                } else {
+                    format!("；{storey_note}")
+                }
+            );
+            return;
+        }
+        // 至少一幅层高齐全才记撤销快照（全批一次撤销）
+        let any_ready = plan_indices.iter().any(|&i| {
+            self.sheet_scopes[i]
+                .storey_height_m
+                .is_some_and(|h| h.is_finite() && h > 0.0)
+        });
+        if any_ready {
+            self.push_undo();
+        }
+        let assignments: Vec<LayerAssignment> = self.effective_assignments();
+        let mut done: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let (mut total_items, mut total_wall_vol) = (0usize, 0.0f64);
+        for &i in &plan_indices {
+            let scope_name = self.sheet_scopes[i].name.clone();
+            let Some((scoped, _)) = self.scoped_cad_for(Some(i)) else {
+                skipped.push(format!("「{scope_name}」图纸不可用"));
+                continue;
+            };
+            let mut cands = detect_geometry_candidates_assigned(&scoped, &assignments);
+            cands.sort_by(|a: &GeoCandidate, b: &GeoCandidate| {
+                b.confidence
+                    .partial_cmp(&a.confidence)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let checked = self.default_geo_checked(&cands);
+            let selected: Vec<GeoCandidate> = cands
+                .iter()
+                .zip(checked.iter())
+                .filter(|&(_, &c)| c)
+                .map(|(c, _)| c.clone())
+                .collect();
+            let outcome = self.generate_auto_rows_for_scope(Some(i), &selected, false, false);
+            if outcome.generated {
+                total_items += outcome.item_count;
+                total_wall_vol += outcome.wall_volume_m3;
+                done.push(format!(
+                    "「{scope_name}」{}项/墙{:.2}m³",
+                    outcome.item_count, outcome.wall_volume_m3
+                ));
+            } else {
+                skipped.push(outcome.status);
+            }
+        }
+        self.sync_sheet_scopes_into_doc();
+        if !done.is_empty() {
+            self.is_dirty = true;
+            self.tab = WorkspaceTab::TreeTable;
+            self.recalc_cache();
+            if let Some(start) = self.selected_row_idx {
+                self.load_row_into_draft(start);
+            }
+        }
+        self.status_text = format!(
+            "计算全部平面图幅：生成 {}/{} 幅（共{total_items}项、墙体积{total_wall_vol:.2}m³）{}{}{}{}",
+            done.len(),
+            plan_indices.len(),
+            if done.is_empty() {
+                String::new()
+            } else {
+                format!("；逐幅：{}", done.join("、"))
+            },
+            if excluded_n + unknown_n > 0 {
+                format!(
+                    "；跳过排除幅{excluded_n}幅{}",
+                    if unknown_n > 0 {
+                        format!("、未知幅{unknown_n}幅（逐幅核对后单幅算）")
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                String::new()
+            },
+            if skipped.is_empty() {
+                String::new()
+            } else {
+                format!("；未生成：{}", skipped.join("；"))
+            },
+            if storey_note.is_empty() {
+                String::new()
+            } else {
+                format!("；{storey_note}")
+            }
+        );
+    }
+
+    /// beta.29 A1 确认整图层高：把当前整图层高（工程参数或
+    /// 默认 3.0）记为已确认；参数缺失时同时补建参数「层高」，
+    /// 使生成公式引用参数而非静默字面量。改参数值后确认失效
+    /// （手改参数本身视为确认，见 EditProjectParam）。
+    fn confirm_whole_storey_height(&mut self) {
+        let (h, from_param) = self.whole_storey_height();
+        if !from_param {
+            let param = ProjectParameter::new("层高", h, "m")
+                .with_group("建筑")
+                .with_note("整图层高经用户确认（默认值），请按实际核对");
+            if self.doc.upsert_parameter(param).is_ok() {
+                self.is_dirty = true;
+                self.refresh_param_drafts();
+            }
+        }
+        self.whole_storey_confirmed_m = Some(h);
+        self.status_text = format!(
+            "整图层高{h}m已确认{}，可点「自动算量」按整图生成；改工程参数「层高」后以新值为准",
+            if from_param {
+                "（工程参数「层高」）"
+            } else {
+                "（已补建工程参数「层高」）"
+            }
+        );
     }
     fn cad_scale_len(&self) -> f64 {
         // beta.3: 以图纸 scale（$INSUNITS/推断/手动）为准，旧 mm/m 开关仅作无图纸时回退
@@ -4651,6 +5245,8 @@ impl Component for GcspApp {
             active_scope: None,
             scope_floor_input: String::new(),
             scope_height_input: String::new(),
+            scope_floor_count_input: String::new(),
+            whole_storey_confirmed_m: None,
             storey_prefill_note: String::new(),
             storey_prefilled_heights: HashMap::new(),
             scope_drag_start: None,
@@ -5331,6 +5927,10 @@ impl Component for GcspApp {
                         if v.is_finite() {
                             if let Some(param) = self.doc.parameters.get_mut(idx) {
                                 param.value = v;
+                                // beta.29 手改「层高」即确认整图层高
+                                if param.name.trim() == "层高" && v > 0.0 {
+                                    self.whole_storey_confirmed_m = Some(v);
+                                }
                                 self.is_dirty = true;
                                 self.recalc_cache();
                             }
@@ -5388,10 +5988,13 @@ impl Component for GcspApp {
                                     .storey_height_m
                                     .map(|v| format!("{v}"))
                                     .unwrap_or_default();
+                                self.scope_floor_count_input =
+                                    sc.floor_count.map(|v| format!("{v}")).unwrap_or_default();
                             }
                             None => {
                                 self.scope_floor_input.clear();
                                 self.scope_height_input.clear();
+                                self.scope_floor_count_input.clear();
                             }
                         }
                         // 分幅随图纸存入工程，保存 .gcsp 后重开不需重新分幅
@@ -5400,7 +6003,7 @@ impl Component for GcspApp {
                         self.geo_candidates.clear();
                         self.geo_scanned_for = None;
                         self.status_text = format!(
-                            "自动分幅检出 {} 幅：{}；已选定平面图幅，识别/算量只算该幅，逐幅核对楼层/层高后分别算量；分幅随图纸存入工程，保存后重开保留{}",
+                            "自动分幅检出 {} 幅：{}；已选定平面图幅，识别/算量只算该幅，逐幅核对楼层/层高/层数后单幅算量或点「计算全部平面图幅」；分幅随图纸存入工程，保存后重开保留{}",
                             self.sheet_scopes.len(),
                             desc.join("、"),
                             if self.storey_prefill_note.is_empty() {
@@ -5427,8 +6030,10 @@ impl Component for GcspApp {
                         .storey_height_m
                         .map(|v| format!("{v}"))
                         .unwrap_or_default();
+                    self.scope_floor_count_input =
+                        sc.floor_count.map(|v| format!("{v}")).unwrap_or_default();
                     self.status_text = format!(
-                        "已选定{}「{}」：识别/算量只算此范围（楼层{}，层高{}）{}",
+                        "已选定{}「{}」：识别/算量只算此范围（楼层{}，层高{}，层数{}）{}",
                         sc.source.label(),
                         sc.name,
                         if sc.floor.is_empty() {
@@ -5438,7 +6043,11 @@ impl Component for GcspApp {
                         },
                         sc.storey_height_m
                             .map(|v| format!("{v}m"))
-                            .unwrap_or_else(|| "沿用工程参数".into()),
+                            .unwrap_or_else(|| "未填（算量前请填，不自动用默认层高）".into()),
+                        sc.floor_count
+                            .filter(|c| *c > 0)
+                            .map(|c| format!("{c}层"))
+                            .unwrap_or_else(|| "1层".into()),
                         if storey_note.is_empty() {
                             String::new()
                         } else {
@@ -5448,7 +6057,10 @@ impl Component for GcspApp {
                 } else {
                     self.scope_floor_input.clear();
                     self.scope_height_input.clear();
-                    self.status_text = "已取消分幅：识别/算量按整图进行".into();
+                    self.scope_floor_count_input.clear();
+                    self.status_text =
+                        "已取消分幅：识别/算量按整图进行（整图层高须先确认，见分幅栏确认按钮）"
+                            .into();
                 }
                 // 选定分幅（含选整图）随图纸保存，重开恢复到同一幅；
                 // 无分幅时点「整图」不算修改，不标脏
@@ -5464,11 +6076,23 @@ impl Component for GcspApp {
             AppMsg::EditScopeField(field, val) => {
                 match field {
                     0 => self.scope_floor_input = val.clone(),
+                    2 => self.scope_floor_count_input = val.clone(),
                     _ => self.scope_height_input = val.clone(),
                 }
                 if let Some(i) = self.active_scope.filter(|&i| i < self.sheet_scopes.len()) {
                     if field == 0 {
+                        // beta.29 改楼层前记旧推断层数：层数仍为旧
+                        // 推断值时随新楼层重推，手改层数不覆盖
+                        let prev_inferred = floor_mention_in_text(&self.sheet_scopes[i].floor)
+                            .map(|f| f.floor_count());
                         self.sheet_scopes[i].floor = val.trim().to_string();
+                        if self.sheet_scopes[i].floor_count.is_none_or(|c| c == 0)
+                            || self.sheet_scopes[i].floor_count == prev_inferred
+                        {
+                            self.sheet_scopes[i].floor_count =
+                                floor_mention_in_text(&self.sheet_scopes[i].floor)
+                                    .map(|f| f.floor_count());
+                        }
                         // beta.27 改楼层即按新楼层整图层高表预填：
                         // 层高仍为自动预填值时先清掉再重算（逐字
                         // 输入 16F 不会卡在 1F 的预填值），手填层高
@@ -5487,6 +6111,18 @@ impl Component for GcspApp {
                             .storey_height_m
                             .map(|v| format!("{v}"))
                             .unwrap_or_default();
+                        self.scope_floor_count_input = self.sheet_scopes[i]
+                            .floor_count
+                            .map(|v| format!("{v}"))
+                            .unwrap_or_default();
+                    } else if field == 2 {
+                        // beta.29 层数手改（标准层层数，1-200）；
+                        // 清空回退按楼层区间推断（生成时兜底）
+                        self.sheet_scopes[i].floor_count = val
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|c| (1..=200).contains(c));
                     } else {
                         self.sheet_scopes[i].storey_height_m = val
                             .trim()
@@ -5496,10 +6132,17 @@ impl Component for GcspApp {
                         // 手改层高后不再是自动预填，改楼层不覆盖
                         self.storey_prefilled_heights.remove(&i);
                     }
-                    // 楼层/层高随分幅存入工程，保存后重开保留
+                    // 楼层/层高/层数随分幅存入工程，保存后重开保留
                     self.sync_sheet_scopes_into_doc();
                     self.is_dirty = true;
                 }
+            }
+            AppMsg::GenerateAllPlanScopes => {
+                self.generate_all_plan_scopes();
+                self.rerender_cad_preview();
+            }
+            AppMsg::ConfirmWholeStoreyHeight => {
+                self.confirm_whole_storey_height();
             }
             AppMsg::ToggleReviewColoring => {
                 self.review_coloring = !self.review_coloring;
@@ -5912,6 +6555,7 @@ impl Component for GcspApp {
                 self.active_scope = None;
                 self.scope_floor_input.clear();
                 self.scope_height_input.clear();
+                self.scope_floor_count_input.clear();
                 self.storey_prefill_note.clear();
                 self.storey_prefilled_heights.clear();
                 self.scope_drag_start = None;
@@ -6462,6 +7106,8 @@ impl Component for GcspApp {
                                 .storey_height_m
                                 .map(|v| format!("{v}"))
                                 .unwrap_or_default();
+                            self.scope_floor_count_input =
+                                sc.floor_count.map(|v| format!("{v}")).unwrap_or_default();
                             // 框选分幅随图纸存入工程，保存后重开保留
                             self.sync_sheet_scopes_into_doc();
                             self.is_dirty = true;
@@ -6746,7 +7392,7 @@ impl Component for GcspApp {
                     self.layer_assignments = list;
                     self.show_layer_assign = true;
                     self.status_text =
-                        "图层指认：按名称预选墙/柱/门窗/梁/家具/忽略，点类别按钮修正，确认后识别只在指认图层配对".into();
+                        "图层指认：按名称预选墙体/混凝土墙/柱/门窗/梁/家具/忽略，点类别按钮修正，确认后识别只在指认图层配对，混凝土墙单独计量".into();
                 } else {
                     self.status_text = "请先导入图纸，再进行图层指认".into();
                 }
@@ -6786,8 +7432,8 @@ impl Component for GcspApp {
                 self.show_layer_assign = false;
             }
             AppMsg::ImportCadLayerLength(lname) => {
-                // beta.19：墙层禁止图层总长入表（双线约两倍）
-                if classify_layer_category(&lname) == ComponentCategory::Wall {
+                // beta.19：墙层（含混凝土墙）禁止图层总长入表（双线约两倍）
+                if classify_layer_category(&lname).is_wall() {
                     self.status_text =
                         "墙层不提供「+长度」：双线墙图层总长约为中心线两倍，请用自动算量/映射墙规则（中心线网络）"
                             .into();
@@ -7312,6 +7958,14 @@ impl Component for GcspApp {
                     // 门窗按规格以樘计量（不按面积），其余按面积 m²
                     let (item_name, unit, formula_template, note): (&str, &str, &str, String) =
                         match cat {
+                            ComponentCategory::ConcreteWall => (
+                                "混凝土墙体积",
+                                "m³",
+                                "{LEN}[墙长]*3.0[层高,请按实际改]*0.2[墙厚,请按实际改]",
+                                format!(
+                                    "由图层 [{lname}] 保存；混凝土墙按 m³（中心线长×层高×墙厚，洞口请另行扣减；抹灰为 m² 另建行）"
+                                ),
+                            ),
                             ComponentCategory::Wall => (
                                 "墙体砌筑体积",
                                 "m³",
@@ -7521,8 +8175,7 @@ impl Component for GcspApp {
                         }
                         // beta.19 评审：墙规则调墙中心线网络（不再把闭合环
                         // 面积套进 {LEN} 生成 0，也不取图层双线总长）
-                        if classify_layer_category(lname) == ComponentCategory::Wall
-                            || rule.category.contains('墙')
+                        if classify_layer_category(lname).is_wall() || rule.category.contains('墙')
                         {
                             let (scoped, _scope) =
                                 self.scoped_cad().unwrap_or_else(|| (cad.clone(), None));
@@ -7534,8 +8187,7 @@ impl Component for GcspApp {
                                     c.kind == GeoKind::Wall
                                         && &c.layer == lname
                                         && (c.confidence >= 0.60
-                                            || (classify_layer_category(&c.layer)
-                                                == ComponentCategory::Wall
+                                            || (classify_layer_category(&c.layer).is_wall()
                                                 && c.confidence >= 0.50))
                                 })
                                 .cloned()
@@ -9960,7 +10612,7 @@ impl Component for GcspApp {
                                     TextBlock::new().text("筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
                                     Button::new().background(Brush::Solid(if self.cad_category_filter.is_none() { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("全部", pal.text_pri)).on_click(context.message(AppMsg::SetCadCategoryFilter(None))).into(),
                                 ];
-                                for cat in [ComponentCategory::Wall, ComponentCategory::Column, ComponentCategory::Beam, ComponentCategory::DoorWindow, ComponentCategory::Axis, ComponentCategory::Annotation] {
+                                for cat in [ComponentCategory::Wall, ComponentCategory::ConcreteWall, ComponentCategory::Column, ComponentCategory::Beam, ComponentCategory::DoorWindow, ComponentCategory::Axis, ComponentCategory::Annotation] {
                                     let active = self.cad_category_filter == Some(cat);
                                     btns.push(Button::new().background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(cat.label(), if active { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::SetCadCategoryFilter(Some(cat)))).into());
                                 }
@@ -9976,9 +10628,26 @@ impl Component for GcspApp {
                                 }
                                 if self.active_scope.is_some() {
                                     btns.push(TextBlock::new().text("楼层").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
-                                    btns.push(themed_text_box(&pal).placeholder_text("如1F").text(self.scope_floor_input.as_str()).on_text_changed(context.callback(msg_scope_floor)).width(64.0).into());
+                                    btns.push(themed_text_box(&pal).placeholder_text("如6-12F").text(self.scope_floor_input.as_str()).on_text_changed(context.callback(msg_scope_floor)).width(64.0).into());
                                     btns.push(TextBlock::new().text("层高m").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
                                     btns.push(themed_text_box(&pal).placeholder_text("如3.0").text(self.scope_height_input.as_str()).on_text_changed(context.callback(msg_scope_height)).width(64.0).into());
+                                    // beta.29 标准层层数：X至Y层自动推断，可手改
+                                    btns.push(TextBlock::new().text("层数").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
+                                    btns.push(themed_text_box(&pal).placeholder_text("如7").text(self.scope_floor_count_input.as_str()).on_text_changed(context.callback(msg_scope_floor_count)).width(44.0).into());
+                                } else {
+                                    // beta.29 A1 整图层高确认标记：未确认时
+                                    // 整图自动算量被拦截，点此确认现值
+                                    let (whole_h, _) = self.whole_storey_height();
+                                    let confirmed = self.whole_storey_confirmed();
+                                    btns.push(Button::new().background(Brush::Solid(if confirmed { pal.btn_bg } else { pal.btn_active_bg }))
+                                        .content(btn_txt(&format!("{}整图层高{whole_h}m", if confirmed { "✓已确认" } else { "确认" }), if confirmed { pal.text_pri } else { pal.text_acc }))
+                                        .on_click(context.message(AppMsg::ConfirmWholeStoreyHeight)).into());
+                                }
+                                if !self.sheet_scopes.is_empty() {
+                                    // beta.29 A2 逐幅计算全部平面图幅
+                                    btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg))
+                                        .content(btn_txt("计算全部平面图幅", pal.text_acc))
+                                        .on_click(context.message(AppMsg::GenerateAllPlanScopes)).into());
                                 }
                                 btns.push(Button::new().background(Brush::Solid(if self.review_coloring { pal.btn_active_bg } else { pal.btn_bg }))
                                     .content(btn_txt(if self.review_coloring { "复核着色:开(未认领标红)" } else { "复核着色:关" }, if self.review_coloring { pal.text_acc } else { pal.text_pri }))
@@ -10130,7 +10799,7 @@ impl Component for GcspApp {
                                     .on_click(context.message(AppMsg::CloseLayerAssign)),
                             )).into(),
                             TextBlock::new()
-                                .text("确认后识别只在指认图层/图块配对：墙只来自墙体层、柱只来自柱子层、门窗只来自门窗层，家具/忽略层排除；指认存入工程随 .gcsp 保存")
+                                .text("确认后识别只在指认图层/图块配对：墙只来自墙体/混凝土墙层（混凝土墙单独进混凝土墙分部）、柱只来自柱子层、门窗只来自门窗层，家具/忽略层排除；指认存入工程随 .gcsp 保存")
                                 .foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into(),
                         ];
                         for (ai, a) in self.layer_assignments.iter().take(120).enumerate() {
@@ -10555,7 +11224,7 @@ impl Component for GcspApp {
                         header_btns.push(Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadLayer(lname.clone()))).grid_column(3).into());
                         // beta.19：墙层去掉「+长度」（双线墙图层总长约两倍，
                         // 墙长只来自中心线网络/自动算量）
-                        if is_q && len_m > 1e-4 && cat != ComponentCategory::Wall {
+                        if is_q && len_m > 1e-4 && !cat.is_wall() {
                             header_btns.push(Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("+长度({}m)", fmt_qty(len_m, d)), pal.text_acc)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).grid_column(4).into());
                         }
                         if is_q {

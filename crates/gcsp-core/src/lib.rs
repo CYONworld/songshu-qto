@@ -15,8 +15,9 @@ pub mod templates;
 pub use auto_takeoff::{
     AUTO_TAKEOFF_MARK, AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput,
     AutoTakeoffInput, AutoTakeoffOutput, AutoTakeoffParams, AutoWallInput, ClearAutoRowsResult,
-    LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK, apply_auto_takeoff, build_auto_takeoff,
-    clear_all_auto_takeoff_rows, clear_auto_takeoff_rows, is_auto_takeoff_row,
+    DEFAULT_SHAFT_AREA_THRESHOLD_M2, LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK, WallMaterial,
+    apply_auto_takeoff, auto_takeoff_mark_prefix, build_auto_takeoff, clear_all_auto_takeoff_rows,
+    clear_auto_takeoff_rows, clear_auto_takeoff_rows_scoped, is_auto_takeoff_row,
 };
 pub use check::{Issue, IssueKind, IssueSeverity, check_project};
 pub use diff::{
@@ -229,6 +230,10 @@ pub struct SheetScopeRecord {
     /// 该幅指定层高（米），None=沿用工程参数层高
     #[serde(default)]
     pub storey_height_m: Option<f64>,
+    /// 该幅同型楼层件数（标准层，beta.29 A4），None=1 层；
+    /// 生成时传 AutoTakeoffParams.floor_count。旧文件默认 None。
+    #[serde(default)]
+    pub floor_count: Option<u32>,
     /// 来源标签："图框分幅" / "自动聚类" / "框选"
     #[serde(default)]
     pub source: String,
@@ -1578,6 +1583,7 @@ mod tests {
                     bounds: (500.0, 500.0, 15500.0, 10500.0),
                     floor: "1F".into(),
                     storey_height_m: Some(3.6),
+                    floor_count: Some(3),
                     source: "图框分幅".into(),
                 },
                 SheetScopeRecord {
@@ -1585,6 +1591,7 @@ mod tests {
                     bounds: (20500.0, 500.0, 35500.0, 10500.0),
                     floor: "2F".into(),
                     storey_height_m: None,
+                    floor_count: None,
                     source: "框选".into(),
                 },
             ],
@@ -1599,6 +1606,7 @@ mod tests {
                 bounds: (0.0, 0.0, 8000.0, 6000.0),
                 floor: String::new(),
                 storey_height_m: Some(3.0),
+                floor_count: None,
                 source: "自动聚类".into(),
             }],
             active_sheet_scope: None,
@@ -1619,6 +1627,7 @@ mod tests {
         let doc = ProjectDoc::from_json_str(partial).expect("分幅字段缺省应可加载");
         assert_eq!(doc.drawings[0].sheet_scopes[0].floor, "");
         assert_eq!(doc.drawings[0].sheet_scopes[0].storey_height_m, None);
+        assert_eq!(doc.drawings[0].sheet_scopes[0].floor_count, None);
         assert_eq!(doc.drawings[0].sheet_scopes[0].source, "");
         assert_eq!(doc.drawings[0].active_sheet_scope, Some(0));
     }

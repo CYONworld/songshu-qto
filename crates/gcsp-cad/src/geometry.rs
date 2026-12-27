@@ -123,6 +123,15 @@ pub struct GeoCandidate {
     /// `wall_network`）。
     #[serde(default)]
     pub spec_height_mm: Option<f64>,
+    /// 是否混凝土墙（beta.29）：仅 `kind == GeoKind::Wall` 时有
+    /// 意义——混凝土墙候选 kind 仍为 Wall（墙网络/房间围合等
+    /// 既有墙逻辑不漏），靠本标志与砌体墙区分计量。识别时按
+    /// 来源图层分类预判（剪力墙/核心筒/SHEAR 等，见
+    /// `classify_layer_category`）；图层指认确认后由
+    /// `detect_geometry_candidates_assigned` 按用户指认回写。
+    /// 合并墙段取长度加权多数。旧数据默认 false。
+    #[serde(default)]
+    pub is_concrete_wall: bool,
 }
 
 impl Default for GeoCandidate {
@@ -143,6 +152,7 @@ impl Default for GeoCandidate {
             spec_code: None,
             spec_width_mm: None,
             spec_height_mm: None,
+            is_concrete_wall: false,
         }
     }
 }
@@ -562,7 +572,7 @@ fn apply_layer_boost(conf: f64, kind: GeoKind, layers: &[&str]) -> (f64, String,
     for &layer in layers {
         let cat = classify_layer_category(layer);
         let (adj, boosted) = match (kind, cat) {
-            (GeoKind::Wall, ComponentCategory::Wall)
+            (GeoKind::Wall, ComponentCategory::Wall | ComponentCategory::ConcreteWall)
             | (GeoKind::Column, ComponentCategory::Column)
             | (GeoKind::Door | GeoKind::Window, ComponentCategory::DoorWindow) => (0.12, true),
             (_, ComponentCategory::Other) => (0.0, false),
@@ -603,6 +613,9 @@ fn make_candidate(
     } else {
         label
     };
+    // 混凝土墙预判：墙候选且选定图层分类为混凝土墙（beta.29）
+    let is_concrete_wall =
+        kind == GeoKind::Wall && classify_layer_category(&layer) == ComponentCategory::ConcreteWall;
     let mut cand = GeoCandidate {
         kind,
         confidence,
@@ -624,6 +637,7 @@ fn make_candidate(
         spec_code: None,
         spec_width_mm: None,
         spec_height_mm: None,
+        is_concrete_wall,
     };
     // 墙段长度/墙厚合理性：超长封顶不默认勾选、归并待核对
     annotate_wall_candidate(&mut cand);
@@ -1247,9 +1261,7 @@ fn detect_walls_and_pair_windows(
         // 如 3950/4050mm 双线换算间距 0.099999…m 不得漏判），重叠 ≥0.6m 且 ≥ 短线长 50%；
         // beta.18 双线同在墙图层时放宽到重叠 ≥0.4m 且 ≥ 短线长 40%
         // （天正墙轮廓在转角/洞口处被打断成碎段，严格阈值漏墙）
-        let both_on_wall_layer = layers
-            .iter()
-            .all(|l| classify_layer_category(l) == ComponentCategory::Wall);
+        let both_on_wall_layer = layers.iter().all(|l| classify_layer_category(l).is_wall());
         let (min_overlap, min_ratio) = if both_on_wall_layer {
             (0.4, 0.4)
         } else {
@@ -1639,7 +1651,7 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                                 // 默认勾选线下，墙图层上不扣分（beta.18）
                                 0.72 + wall_thickness_adj_on(
                                     short,
-                                    classify_layer_category(layer) == ComponentCategory::Wall,
+                                    classify_layer_category(layer).is_wall(),
                                 ),
                                 center,
                                 bounds,
@@ -1874,7 +1886,7 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                 );
             } else if (0.08..=0.45).contains(&short)
                 && long >= 0.6
-                && (fill >= 0.8 || (cat == ComponentCategory::Wall && fill >= 0.55))
+                && (fill >= 0.8 || (cat.is_wall() && fill >= 0.55))
             {
                 // 细长闭合环：墙肢（门窗图层的细长环交给门窗判读，不判墙）
                 if cat != ComponentCategory::DoorWindow {
@@ -1883,11 +1895,8 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                             GeoKind::Wall,
                             // 常用墙厚 0.70；非常用墙厚未知图层压到线下，
                             // 墙图层闭合环不扣分且基础分更高（beta.18）
-                            (if cat == ComponentCategory::Wall {
-                                0.66
-                            } else {
-                                0.58
-                            }) + wall_thickness_adj_on(short, cat == ComponentCategory::Wall),
+                            (if cat.is_wall() { 0.66 } else { 0.58 })
+                                + wall_thickness_adj_on(short, cat.is_wall()),
                             center_m,
                             bounds_m,
                             long,
@@ -2399,6 +2408,15 @@ fn merge_collinear_walls(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandida
             spec_code: None,
             spec_width_mm: None,
             spec_height_mm: None,
+            // 合并段混凝土墙标志取长度加权多数（beta.29）
+            is_concrete_wall: {
+                let concrete_len: f64 = idxs
+                    .iter()
+                    .filter(|&&i| walls[i].is_concrete_wall)
+                    .map(|&i| walls[i].length_m)
+                    .sum();
+                total_len > 0.0 && concrete_len * 2.0 >= total_len
+            },
         });
     }
     out
@@ -3006,6 +3024,7 @@ mod tests {
             spec_code: None,
             spec_width_mm: None,
             spec_height_mm: None,
+            is_concrete_wall: false,
         }
     }
 
@@ -3137,6 +3156,7 @@ mod tests {
             spec_code: None,
             spec_width_mm: None,
             spec_height_mm: None,
+            is_concrete_wall: false,
         }
     }
 

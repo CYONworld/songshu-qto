@@ -54,6 +54,9 @@ impl SheetScopeSource {
 /// 一个分幅范围（图纸原始坐标 bounds = min_x, min_y, max_x, max_y）。
 /// `floor`/`storey_height_m` 为用户给该幅指定的楼层与层高，自动
 /// 算量时覆盖图纸楼层与工程参数层高；未指定时为空/None 沿用全局。
+/// `floor_count`（beta.29）为该幅代表的标准层层数（同一平面重复
+/// 楼层数，算量按此倍乘），未指定为 None（按 1 层）；旧数据无此
+/// 字段时 serde 默认 None。
 /// 持久化：随所属图纸存入 .gcsp（core 的 SheetScopeRecord，app 层转换）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SheetScope {
@@ -63,6 +66,9 @@ pub struct SheetScope {
     pub floor: String,
     #[serde(default)]
     pub storey_height_m: Option<f64>,
+    /// 该幅代表的标准层层数（beta.29，见结构体文档）；None 按 1 层
+    #[serde(default)]
+    pub floor_count: Option<u32>,
     pub source: SheetScopeSource,
 }
 
@@ -73,6 +79,7 @@ impl SheetScope {
             bounds: normalize_bounds(bounds),
             floor: String::new(),
             storey_height_m: None,
+            floor_count: None,
             source: SheetScopeSource::Manual,
         }
     }
@@ -312,7 +319,7 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
     let wall_len_m: f64 = doc
         .primitives
         .iter()
-        .filter(|p| classify_layer_category(p.layer()) == ComponentCategory::Wall)
+        .filter(|p| classify_layer_category(p.layer()).is_wall())
         .filter(|p| {
             prim_center(p)
                 .map(|(x, y)| scope.contains(x, y))
@@ -549,6 +556,7 @@ fn name_scopes(
                 bounds,
                 floor: String::new(),
                 storey_height_m: None,
+                floor_count: None,
                 source,
             };
             let detail = classify_sheet_detail(doc, &scope);
@@ -780,7 +788,7 @@ pub fn unclaimed_wall_primitives(doc: &CadDocument, candidates: &[GeoCandidate])
         .collect();
     let mut out = Vec::new();
     for (i, prim) in doc.primitives.iter().enumerate() {
-        if classify_layer_category(prim.layer()) != ComponentCategory::Wall {
+        if !classify_layer_category(prim.layer()).is_wall() {
             continue;
         }
         let segs: Vec<((f64, f64), (f64, f64))> = match prim {
@@ -968,11 +976,24 @@ mod tests {
             bounds: (500.0, 500.0, 15500.0, 10500.0),
             floor: "1F".into(),
             storey_height_m: Some(3.6),
+            floor_count: Some(5),
             source: SheetScopeSource::AutoFrame,
         };
         let txt = serde_json::to_string(&scope).unwrap();
         let back: SheetScope = serde_json::from_str(&txt).unwrap();
         assert_eq!(back, scope);
+        assert_eq!(back.floor_count, Some(5));
+        // 旧数据无 floor_count 字段：serde 默认 None（按 1 层），不丢分幅
+        let old: SheetScope = serde_json::from_str(
+            r#"{"name":"旧幅","bounds":[0.0,0.0,1000.0,1000.0],"floor":"2F","storey_height_m":3.0,"source":"Manual"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.floor_count, None);
+        // 自动分幅/框选构造默认未指定层数
+        assert_eq!(
+            SheetScope::manual("x".into(), (0.0, 0.0, 1.0, 1.0)).floor_count,
+            None
+        );
     }
 
     fn add_text(doc: &mut CadDocument, x: f64, y: f64, text: &str) {

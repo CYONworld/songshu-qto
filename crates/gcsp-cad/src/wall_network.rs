@@ -71,6 +71,13 @@ pub(crate) struct CenterSeg {
     pub b: Pt,
     pub thickness_m: f64,
     pub layer: String,
+    /// 本段内由桥接产生的虚拟子段（米制端点，beta.29）：共线
+    /// 合并跨越的间隙、悬挂端桥接/吸附整段、悬挂端延伸部分。
+    /// `room_face` 据此统计每间房边界上的桥接虚拟总长
+    /// （`RoomFace.bridged_length_m`）；墙网络计量不读此字段。
+    /// 转角/T 交点 ≤0.5m 的交点延伸（`extend_segments_to_
+    /// intersections`）是正常补齐，不记虚拟段。
+    pub bridged_spans: Vec<(Pt, Pt)>,
 }
 
 impl CenterSeg {
@@ -108,6 +115,7 @@ pub(crate) fn wall_center_segments<'a>(
                         b,
                         thickness_m,
                         layer: w.layer.clone(),
+                        bridged_spans: Vec::new(),
                     })
                 } else {
                     None
@@ -129,6 +137,7 @@ pub(crate) fn wall_center_segments<'a>(
                         b: add(center, mul(dir, w.length_m / 2.0)),
                         thickness_m,
                         layer: w.layer.clone(),
+                        bridged_spans: Vec::new(),
                     })
                 } else {
                     None
@@ -202,6 +211,18 @@ pub(crate) fn merge_collinear_segments(
                 let c = (dot(si.mid(), normal) * li + dot(sj.mid(), normal) * lj) / total;
                 let t0 = ia.0.min(ib.0);
                 let t1 = ia.1.max(ib.1);
+                // 虚拟子段并集 + 本次跨越的间隙段（gap>0 时，
+                // 落在合并后中心线上；重叠合并 gap≤0 不产生）
+                let mut bridged_spans = si.bridged_spans.clone();
+                bridged_spans.extend(sj.bridged_spans.iter().copied());
+                if gap > 0.001 {
+                    let g0 = ia.1.min(ib.1);
+                    let g1 = ia.0.max(ib.0);
+                    bridged_spans.push((
+                        add(mul(dir, g0), mul(normal, c)),
+                        add(mul(dir, g1), mul(normal, c)),
+                    ));
+                }
                 let merged = CenterSeg {
                     a: add(mul(dir, t0), mul(normal, c)),
                     b: add(mul(dir, t1), mul(normal, c)),
@@ -209,6 +230,7 @@ pub(crate) fn merge_collinear_segments(
                         (si.thickness_m * li + sj.thickness_m * lj) / total,
                     ),
                     layer: base.layer.clone(),
+                    bridged_spans,
                 };
                 segs[i] = merged;
                 segs.remove(j);
@@ -342,6 +364,7 @@ fn split_crossings(segs: &mut Vec<CenterSeg>) {
                         b: p1,
                         thickness_m: s.thickness_m,
                         layer: s.layer.clone(),
+                        bridged_spans: s.bridged_spans.clone(),
                     });
                 }
                 if dist(p2, s.b) > 0.05 {
@@ -350,6 +373,7 @@ fn split_crossings(segs: &mut Vec<CenterSeg>) {
                         b: s.b,
                         thickness_m: s.thickness_m,
                         layer: s.layer.clone(),
+                        bridged_spans: s.bridged_spans.clone(),
                     });
                 }
                 if !pieces.is_empty() {

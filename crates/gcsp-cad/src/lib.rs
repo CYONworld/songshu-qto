@@ -265,23 +265,28 @@ pub struct BlockInstance {
 /// 不再展开，防自引用/循环块无限递归（诊断 `skipped_block_depth_count`）。
 pub const MAX_BLOCK_EXPAND_DEPTH: usize = 8;
 
-/// 构件类别：按图层名关键词识别墙/柱/梁/门窗/轴线/标注，
+/// 构件类别：按图层名关键词识别墙/混凝土墙/柱/梁/门窗/轴线/标注，
 /// 画布按类别着色、筛选，右侧列表按类别分组，闭合环标注类别。
+/// beta.29：混凝土墙（剪力墙/核心筒等）单列 `ConcreteWall` 与
+/// 砌体墙 `Wall` 区分计量；凡「是否墙类」的判定请用
+/// [`ComponentCategory::is_wall`]（含两者），勿只比 `Wall`。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ComponentCategory {
-    Wall,       // 墙体
-    Column,     // 柱子
-    Beam,       // 梁
-    DoorWindow, // 门窗
-    Axis,       // 轴线/轴网
-    Annotation, // 标注/文字/尺寸
-    Other,      // 其他
+    Wall,         // 墙体（砌体墙等普通墙）
+    ConcreteWall, // 混凝土墙（剪力墙/核心筒，beta.29）
+    Column,       // 柱子
+    Beam,         // 梁
+    DoorWindow,   // 门窗
+    Axis,         // 轴线/轴网
+    Annotation,   // 标注/文字/尺寸
+    Other,        // 其他
 }
 
 impl ComponentCategory {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Wall => "墙体",
+            Self::ConcreteWall => "混凝土墙",
             Self::Column => "柱子",
             Self::Beam => "梁",
             Self::DoorWindow => "门窗",
@@ -294,6 +299,8 @@ impl ComponentCategory {
     pub fn color_rgb(&self) -> (u8, u8, u8) {
         match self {
             Self::Wall => (255, 122, 26),
+            // 混凝土墙深红，与普通墙橙红区分但同属暖色墙系
+            Self::ConcreteWall => (220, 38, 38),
             Self::Column => (255, 45, 149),
             Self::Beam => (56, 189, 248),
             Self::DoorWindow => (74, 222, 128),
@@ -302,9 +309,15 @@ impl ComponentCategory {
             Self::Other => (203, 213, 225),
         }
     }
-    pub fn all() -> [Self; 7] {
+    /// 是否墙类（普通墙或混凝土墙）：墙线统计、未认领标红、
+    /// 几何墙置信度加成等「墙」判定统一走此口径。
+    pub fn is_wall(&self) -> bool {
+        matches!(self, Self::Wall | Self::ConcreteWall)
+    }
+    pub fn all() -> [Self; 8] {
         [
             Self::Wall,
+            Self::ConcreteWall,
             Self::Column,
             Self::Beam,
             Self::DoorWindow,
@@ -316,9 +329,16 @@ impl ComponentCategory {
 }
 
 /// 按图层名识别构件类别。顺序：轴线/标注优先（避免「墙标注」误判为墙），
-/// 再门窗、柱、梁、墙。中文用包含匹配；英文长词包含匹配；
+/// 再门窗、柱、梁、混凝土墙、墙（混凝土柱/梁先被柱/梁截获，
+/// 剪力墙/核心筒不落入普通墙）。中文用包含匹配；英文长词包含匹配；
 /// 短代码（KZ/GZ/MC/KL 等）按分词前缀匹配，避免误伤（如 "SKETCH" 含 K...）。
+///
+/// beta.29 A8：外部参照/天正复合图层名形如「参照名$0$WALL」
+/// 「建筑$0$[WALL]」，只取 `$0$` 后末段判读——参照名前缀里的
+/// 关键词（如「墙体参照$0$AXIS」）不得污染本层类别；末段含
+/// `[WALL]` 等括号包裹名仍可识别（包含/分词匹配天然容忍）。
 pub fn classify_layer_category(layer_name: &str) -> ComponentCategory {
+    let layer_name = layer_name.rsplit("$0$").next().unwrap_or(layer_name);
     let up = layer_name.to_ascii_uppercase();
     let has_cn = |keys: &[&str]| keys.iter().any(|k| layer_name.contains(k));
     let has_word = |keys: &[&str]| keys.iter().any(|k| up.contains(k));
@@ -376,6 +396,22 @@ pub fn classify_layer_category(layer_name: &str) -> ComponentCategory {
     if has_cn(&["梁"]) || has_word(&["BEAM", "LIANG"]) || has_code(&["KL", "WKL", "LL", "XL", "GL"])
     {
         return ComponentCategory::Beam;
+    }
+    // 混凝土墙（beta.29）：剪力墙/核心筒/混凝土/砼/SHEAR 等；
+    // 「混凝土板/基础/垫层」是水平构件不是墙，排除后落 Other。
+    // CORE/CONC 用分词匹配，避免 SCORE 等含 CORE 子串误伤。
+    if (has_cn(&["剪力墙", "核心筒", "筒体", "混凝土", "砼"]) && !has_cn(&["板", "基础", "垫层"]))
+        || has_word(&[
+            "SHEAR",
+            "CONCRETE",
+            "COREWALL",
+            "RCWALL",
+            "HUNNINGTU",
+            "JIANLIQIANG",
+        ])
+        || has_code(&["CORE", "CONC"])
+    {
+        return ComponentCategory::ConcreteWall;
     }
     if has_cn(&["墙"]) || has_word(&["WALL", "QIANG"]) || has_code(&["QT", "JQ", "NQ", "WQ"]) {
         return ComponentCategory::Wall;
@@ -1823,6 +1859,20 @@ pub fn load_cad_file_typed(path: &Path) -> Result<CadDocument, PdfImportError> {
     load_cad_file(path).map_err(PdfImportError::Other)
 }
 
+/// DXF 文本编码探测（beta.29 A7）：内容是合法 UTF-8（含纯 ASCII、
+/// 带 BOM）按 UTF-8 解，否则按 GBK 解——国内 AutoCAD/天正导出的
+/// DXF 多为 GBK（ANSI 代码页 936），dxf crate 默认 WINDOWS_1252
+/// 会把中文图层名/文字解成乱码，图层分类与房名全失效。二进制
+/// DXF 字节通常非合法 UTF-8 落 GBK，其字符串段本就是 ANSI/GBK，
+/// 同样适用。
+fn detect_dxf_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::GBK
+    }
+}
+
 pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     let ext = path
         .extension()
@@ -1857,7 +1907,11 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         );
     };
 
-    let drawing = Drawing::load_file(&dxf_path)
+    // A7 编码探测：先读字节判 UTF-8/GBK 再按编码解析（见
+    // detect_dxf_encoding）；读不到字节时退回 UTF-8 让 load 报错
+    let dxf_bytes = std::fs::read(&dxf_path).unwrap_or_default();
+    let dxf_encoding = detect_dxf_encoding(&dxf_bytes);
+    let drawing = Drawing::load_file_with_encoding(&dxf_path, dxf_encoding)
         .map_err(|e| format!("DXF 解析失败（建议在 AutoCAD 中另存为 2013/2018 DXF）: {e}"))?;
 
     // DWG 内置转换已把代理图形提取为标准实体注入 DXF，并写旁路统计；
@@ -1870,10 +1924,16 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
     } else {
         None
     };
-    // DXF 文本只读一次：图层冻结 flags 扫描（dxf crate 丢弃 70 组码）
-    // 与代理标记兜底计数共用。二进制 DXF 读不到文本时冻结过滤降级
+    // DXF 文本只解码一次：图层冻结 flags 扫描（dxf crate 丢弃 70 组码）
+    // 与代理标记兜底计数共用，按 A7 探测编码解码（GBK 图纸旧版
+    // read_to_string 直接失败、冻结/代理扫描全降级）。二进制 DXF
+    // （AutoCAD Binary DXF 哨兵头）无文本可扫，冻结过滤降级
     // （关闭图层仍由 drawing.layers() 的 is_layer_on 判断）。
-    let dxf_text = std::fs::read_to_string(&dxf_path).ok();
+    let dxf_text = if dxf_bytes.starts_with(b"AutoCAD Binary DXF") {
+        None
+    } else {
+        Some(dxf_encoding.decode(&dxf_bytes).0.into_owned())
+    };
 
     // 统一实体发射：顶层实体 + INSERT 递归展开（beta.15），含图纸
     // 空间/冻结/关闭图层过滤、bulge 弧段、0 层与 ByBlock 继承。
@@ -5199,6 +5259,29 @@ mod tests {
         assert_eq!(classify_layer_category("DIM-尺寸"), Annotation);
         assert_eq!(classify_layer_category("ROOM"), Other);
         assert_eq!(classify_layer_category("SKETCH"), Other); // 短代码不误伤
+        // beta.29 混凝土墙：剪力墙/核心筒/混凝土/SHEAR 预选混凝土墙，
+        // 普通 WALL/墙体仍墙体；混凝土柱/梁/板不误判混凝土墙
+        assert_eq!(classify_layer_category("剪力墙"), ConcreteWall);
+        assert_eq!(classify_layer_category("S-核心筒"), ConcreteWall);
+        assert_eq!(classify_layer_category("混凝土墙"), ConcreteWall);
+        assert_eq!(classify_layer_category("砼墙"), ConcreteWall);
+        assert_eq!(classify_layer_category("S-SHEAR-WALL"), ConcreteWall);
+        assert_eq!(classify_layer_category("SHEARWALL"), ConcreteWall);
+        assert_eq!(classify_layer_category("CORE-WALL"), ConcreteWall);
+        assert_eq!(classify_layer_category("混凝土柱"), Column);
+        assert_eq!(classify_layer_category("混凝土梁"), Beam);
+        assert_eq!(classify_layer_category("混凝土板"), Other);
+        assert_eq!(classify_layer_category("剪力墙标注"), Annotation);
+        assert!(ConcreteWall.is_wall() && Wall.is_wall() && !Column.is_wall());
+        assert_eq!(ConcreteWall.label(), "混凝土墙");
+        assert_eq!(ComponentCategory::all().len(), 8);
+        // beta.29 A8：天正/外部参照复合名只看 $0$ 后末段
+        assert_eq!(classify_layer_category("建筑参照$0$WALL"), Wall);
+        assert_eq!(classify_layer_category("建筑$0$[WALL]"), Wall);
+        assert_eq!(classify_layer_category("xref$0$剪力墙"), ConcreteWall);
+        assert_eq!(classify_layer_category("墙体参照$0$AXIS"), Axis); // 前缀不污染
+        assert_eq!(classify_layer_category("A$0$B$0$S-COLUMN"), Column); // 多段取末段
+        assert_eq!(classify_layer_category("$0$"), Other);
     }
 
     #[test]
@@ -7254,6 +7337,52 @@ mod tests {
         // 序列化往返保留文字
         let restored = CadDocument::from_json(&doc.to_json().unwrap()).unwrap();
         assert_eq!(restored.text_items, doc.text_items);
+    }
+
+    #[test]
+    fn dxf_gbk_and_utf8_chinese_layer_and_text() {
+        // beta.29 A7：同一中文图纸分别以 GBK / UTF-8 写盘，导入后
+        // 图层名与文字都必须是真中文（旧版 dxf 默认 WINDOWS_1252
+        // 解成乱码，剪力墙分类与房名全失效）
+        let dxf = concat!(
+            "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nTABLES\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nBLOCKS\n  0\nENDSEC\n",
+            "  0\nSECTION\n  2\nENTITIES\n",
+            "  0\nLINE\n  8\n剪力墙\n 10\n0.0\n 20\n0.0\n 11\n9000.0\n 21\n0.0\n",
+            "  0\nTEXT\n  8\n文字\n 10\n100.0\n 20\n200.0\n 40\n300.0\n  1\n客厅\n",
+            "  0\nENDSEC\n  0\nEOF\n",
+        );
+        assert_eq!(detect_dxf_encoding(dxf.as_bytes()), encoding_rs::UTF_8);
+        assert_eq!(detect_dxf_encoding(b"plain ascii"), encoding_rs::UTF_8);
+        let (gbk_bytes, _, had_errors) = encoding_rs::GBK.encode(dxf);
+        assert!(!had_errors);
+        assert_eq!(detect_dxf_encoding(&gbk_bytes), encoding_rs::GBK);
+        for (name, bytes) in [
+            ("gcsp_gbk_test.dxf", gbk_bytes.into_owned()),
+            ("gcsp_utf8_test.dxf", dxf.as_bytes().to_vec()),
+        ] {
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let doc = load_cad_file(&path).expect("load chinese dxf");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                doc.primitives.iter().any(|p| p.layer() == "剪力墙"),
+                "{name}: {:?}",
+                doc.primitives
+            );
+            assert_eq!(
+                classify_layer_category("剪力墙"),
+                ComponentCategory::ConcreteWall
+            );
+            assert!(
+                doc.text_items
+                    .iter()
+                    .any(|t| t.text == "客厅" && t.layer == "文字"),
+                "{name}: {:?}",
+                doc.text_items
+            );
+        }
     }
 
     #[test]

@@ -38,6 +38,12 @@
 //! - `door_width_total_m` 为落在该面边界附近（≤0.45m）的门宽
 //!   合计（规格宽优先），踢脚线按净周长扣实际门宽用；内墙门
 //!   同时计入两侧房间（两侧踢脚都扣）；
+//! - `bridged_length_m`（beta.29）为该面边界上桥接虚拟段总长：
+//!   共线合并跨越的门窗洞口间隙、悬挂端共线桥接/近距吸附整段、
+//!   悬挂端沿墙向延伸部分，凡落在该面边界上的都计入（内墙
+//!   桥接段两侧房间都计，同门宽口径）；转角/T 交点 ≤0.5m 的
+//!   交点延伸属正常补齐不计。供上层判断围合可信度/扣减
+//!   虚拟墙面，桥接越长越需人工核对；
 //! - `opening_area_m2` 为落在该面边界附近（≤0.45m）的门窗洞口
 //!   面积合计（宽取规格宽优先、否则几何长；高取规格高优先、
 //!   否则门 2.1m/窗 1.5m 默认），墙面抹灰/涂料按间扣洞口用；
@@ -72,6 +78,10 @@ pub struct RoomFace {
     /// 该面边界上门窗洞口面积合计（m²，墙面扣洞口用；口径见模块文档）
     #[serde(default)]
     pub opening_area_m2: f64,
+    /// 该面边界上桥接虚拟段总长（m，beta.29；口径见模块文档）。
+    /// 无桥接为 0，旧数据默认 0。
+    #[serde(default)]
+    pub bridged_length_m: f64,
     /// 面形心（图纸原始坐标）
     pub center: (f64, f64),
     /// 面范围 (min_x, min_y, max_x, max_y)（图纸原始坐标）
@@ -212,6 +222,7 @@ pub fn detect_room_faces(
             net_perimeter_m: net_perimeter,
             door_width_total_m,
             opening_area_m2,
+            bridged_length_m: face.bridged_length_m,
             center: (center_m.0 / scale, center_m.1 / scale),
             bounds: (
                 bounds_m.0 / scale,
@@ -501,6 +512,7 @@ fn collinear_dangling_bridges(segs: &mut Vec<CenterSeg>) -> usize {
             b: pb,
             thickness_m: (segs[ia].thickness_m + segs[ib].thickness_m) / 2.0,
             layer: segs[ia].layer.clone(),
+            bridged_spans: vec![(pa, pb)], // 整段为桥接虚拟段
         });
     }
     let n = added.len();
@@ -548,6 +560,7 @@ fn snap_dangling_ends(segs: &mut Vec<CenterSeg>) -> usize {
             b: pb,
             thickness_m: segs[ia].thickness_m.min(segs[ib].thickness_m),
             layer: segs[ia].layer.clone(),
+            bridged_spans: vec![(pa, pb)], // 整段为吸附虚拟段
         });
     }
     let n = added.len();
@@ -606,6 +619,8 @@ fn extend_dangling_ends(segs: &mut [CenterSeg]) -> usize {
             if crosses {
                 continue;
             }
+            // 延伸部分记为桥接虚拟段（beta.29）
+            segs[i].bridged_spans.push((p, hit));
             if end == 0 {
                 segs[i].a = hit;
             } else {
@@ -621,14 +636,18 @@ struct Face {
     polygon_m: Vec<Pt>,
     /// Σ 边长×墙厚（求加权平均墙厚用）
     edge_thickness_weighted: f64,
+    /// 该面边界上桥接虚拟段总长（m，beta.29）
+    bridged_length_m: f64,
 }
 
-/// 平面图边（节点坐标米制 + 墙厚）。
+/// 平面图边（节点坐标米制 + 墙厚 + 本边内桥接虚拟长）。
 #[derive(Clone, Copy)]
 struct Edge {
     a: Pt,
     b: Pt,
     thickness_m: f64,
+    /// 本边长度中由桥接虚拟段覆盖的部分（m，≤边长）
+    bridged_m: f64,
 }
 
 /// 墙中心线段在全部交点（交叉/T 形/共线重叠端点）处打断，
@@ -704,13 +723,30 @@ fn build_planar_edges(segs: &[CenterSeg]) -> Vec<Edge> {
             if na == nb {
                 continue;
             }
+            // 本子边 [w0,w1] 与该段虚拟子段（投影到段方向）的
+            // 重叠长即虚拟部分；虚拟段可能略偏离段线（合并横向
+            // 加权），只按纵向投影计
+            let bridged_m: f64 = s
+                .bridged_spans
+                .iter()
+                .map(|&(va, vb)| {
+                    let (ta, tb) = (dot(sub(va, s.a), d), dot(sub(vb, s.a), d));
+                    let (lo, hi) = (ta.min(tb), ta.max(tb));
+                    (hi.min(w[1]) - lo.max(w[0])).max(0.0)
+                })
+                .sum::<f64>()
+                .min(w[1] - w[0]);
             let key = (na.min(nb), na.max(nb));
             let e = edge_map.entry(key).or_insert(Edge {
                 a: nodes[na],
                 b: nodes[nb],
                 thickness_m: s.thickness_m,
+                bridged_m,
             });
             e.thickness_m = e.thickness_m.max(s.thickness_m);
+            // 同边由多段重合产生时取虚拟长最小者：任一段是真墙
+            // 则该边有真墙覆盖，不算虚拟
+            e.bridged_m = e.bridged_m.min(bridged_m);
         }
     }
     edge_map.into_values().collect()
@@ -748,25 +784,25 @@ fn traverse_faces(edges: &[Edge]) -> Vec<Face> {
             nodes.len() - 1
         })
     };
-    // 半边：(from, to, thickness)
-    let mut half: Vec<(usize, usize, f64)> = Vec::new();
+    // 半边：(from, to, thickness, bridged_m)
+    let mut half: Vec<(usize, usize, f64, f64)> = Vec::new();
     for e in edges {
         let (a, b) = (idx_of(e.a), idx_of(e.b));
         if a == b {
             continue;
         }
-        half.push((a, b, e.thickness_m));
-        half.push((b, a, e.thickness_m));
+        half.push((a, b, e.thickness_m, e.bridged_m));
+        half.push((b, a, e.thickness_m, e.bridged_m));
     }
     // 每节点出边按角度升序
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for (h, &(from, _, _)) in half.iter().enumerate() {
+    for (h, &(from, _, _, _)) in half.iter().enumerate() {
         outgoing[from].push(h);
     }
     for outs in outgoing.iter_mut() {
         outs.sort_by(|&x, &y| {
             let ang = |h: usize| {
-                let (f, t, _) = half[h];
+                let (f, t, _, _) = half[h];
                 let d = sub(nodes[t], nodes[f]);
                 d.1.atan2(d.0)
             };
@@ -792,15 +828,17 @@ fn traverse_faces(edges: &[Edge]) -> Vec<Face> {
         }
         let mut polygon = Vec::new();
         let mut weighted = 0.0;
+        let mut bridged = 0.0;
         let mut h = start;
         loop {
             if visited[h] {
                 break;
             }
             visited[h] = true;
-            let (from, to, thickness) = half[h];
+            let (from, to, thickness, bridged_m) = half[h];
             polygon.push(nodes[from]);
             weighted += dist(nodes[from], nodes[to]) * thickness;
+            bridged += bridged_m;
             h = next_of(h);
             if h == start {
                 break;
@@ -813,6 +851,7 @@ fn traverse_faces(edges: &[Edge]) -> Vec<Face> {
             faces.push(Face {
                 polygon_m: polygon,
                 edge_thickness_weighted: weighted,
+                bridged_length_m: bridged,
             });
         }
     }
@@ -1632,6 +1671,100 @@ mod tests {
     }
 
     #[test]
+    fn bridged_length_recorded_per_room() {
+        // beta.29：桥接虚拟段总长按间记录
+        let doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        // 完整闭合无桥接 → 0
+        let walls = vec![
+            wall_seg((0.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 3000.0)),
+            wall_seg((4000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        assert_eq!(rooms[0].bridged_length_m, 0.0);
+
+        // 南墙门洞间隙 0.9m 共线合并桥接 → 虚拟长 0.9
+        let walls = vec![
+            wall_seg((0.0, 0.0), (1500.0, 0.0)),
+            wall_seg((2400.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 3000.0)),
+            wall_seg((4000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        assert!(
+            (rooms[0].bridged_length_m - 0.9).abs() < 0.01,
+            "{}",
+            rooms[0].bridged_length_m
+        );
+
+        // 悬挂隔墙延伸 1.2m 到北墙：内墙虚拟段两侧房间都计 1.2
+        let walls = vec![
+            wall_seg((0.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 3000.0)),
+            wall_seg((4000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+            wall_seg((2000.0, 0.0), (2000.0, 1800.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 2, "{rooms:?}");
+        for r in &rooms {
+            assert!(
+                (r.bridged_length_m - 1.2).abs() < 0.01,
+                "{}",
+                r.bridged_length_m
+            );
+        }
+
+        // 大窗洞共线间隙 3.4m 悬挂端桥接整段虚拟 → 3.4
+        let walls = vec![
+            wall_seg((0.0, 0.0), (300.0, 0.0)),
+            wall_seg((3700.0, 0.0), (4000.0, 0.0)),
+            wall_seg((4000.0, 0.0), (4000.0, 3000.0)),
+            wall_seg((4000.0, 3000.0), (0.0, 3000.0)),
+            wall_seg((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        assert!(
+            (rooms[0].bridged_length_m - 3.4).abs() < 0.01,
+            "{}",
+            rooms[0].bridged_length_m
+        );
+
+        // 近距吸附整段虚拟：两悬挂端斜距 √(0.3²+0.3²)≈0.424m，
+        // bridge_dangling_ends 后虚拟子段总长即吸附段长
+        let seg = |a: Pt, b: Pt| CenterSeg {
+            a,
+            b,
+            thickness_m: 0.24,
+            layer: "墙体".into(),
+            bridged_spans: Vec::new(),
+        };
+        let mut segs = vec![seg((0.0, 0.0), (2.0, 0.0)), seg((2.3, 0.3), (2.3, 2.0))];
+        bridge_dangling_ends(&mut segs);
+        let bridged_total: f64 = segs
+            .iter()
+            .flat_map(|s| s.bridged_spans.iter())
+            .map(|&(a, b)| dist(a, b))
+            .sum();
+        assert!((bridged_total - 0.4243).abs() < 0.01, "{bridged_total}");
+
+        // 旧数据无 bridged_length_m 字段 → serde 默认 0
+        let old: RoomFace = serde_json::from_str(
+            r#"{"name":"房间1","polygon":[[0.0,0.0],[1.0,0.0],[1.0,1.0]],"net_area_m2":1.0,"net_perimeter_m":4.0,"door_width_total_m":0.0,"center":[0.5,0.5],"bounds":[0.0,0.0,1.0,1.0]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.bridged_length_m, 0.0);
+    }
+
+    #[test]
     fn corner_short_walls_snap_together() {
         // 转角两墙各短 0.4m：北墙到 x=3.6、东墙到 y=2.6，两
         // 悬挂端相距 0.57m（沿墙向延伸命中点超出目标段 0.4m
@@ -1655,5 +1788,8 @@ mod tests {
             "{}",
             rooms[0].net_area_m2
         );
+        // 本例实际由 ≤0.5m 交点延伸闭合转角（两墙各延 0.4m 到
+        // 交点），属正常补齐不计桥接虚拟长（beta.29 口径）
+        assert_eq!(rooms[0].bridged_length_m, 0.0);
     }
 }

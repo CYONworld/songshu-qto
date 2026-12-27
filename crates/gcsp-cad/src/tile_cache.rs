@@ -344,7 +344,7 @@ fn prim_style(
     } else {
         let (r0, g0, b0) = cat.color_rgb();
         match cat {
-            ComponentCategory::Wall => (r0, g0, b0, 255, 2.6),
+            ComponentCategory::Wall | ComponentCategory::ConcreteWall => (r0, g0, b0, 255, 2.6),
             ComponentCategory::Column => (r0, g0, b0, 255, 2.8),
             ComponentCategory::Beam => (r0, g0, b0, 240, 1.9),
             ComponentCategory::DoorWindow => (r0, g0, b0, 235, 1.6),
@@ -355,12 +355,15 @@ fn prim_style(
             }
         }
     };
-    let fill_alpha =
-        if !filtered_out && matches!(cat, ComponentCategory::Wall | ComponentCategory::Column) {
-            Some(if is_hl { 70 } else { 46 })
-        } else {
-            None
-        };
+    let fill_alpha = if !filtered_out
+        && matches!(
+            cat,
+            ComponentCategory::Wall | ComponentCategory::ConcreteWall | ComponentCategory::Column
+        ) {
+        Some(if is_hl { 70 } else { 46 })
+    } else {
+        None
+    };
     PrimStyle {
         r,
         g,

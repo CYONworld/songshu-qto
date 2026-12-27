@@ -9,7 +9,10 @@
 //! - assignments 为空或无一 confirmed：等同
 //!   `detect_geometry_candidates`（未指认不改变原行为）；
 //! - 有 confirmed 时只保留指认对应的候选：墙候选只来自指认为
-//!   Wall 的图层/图块，柱只 Column，门/窗只 DoorWindow；
+//!   Wall/ConcreteWall 的图层/图块（混凝土墙候选 kind 仍为
+//!   GeoKind::Wall，靠 `GeoCandidate.is_concrete_wall` 区分，
+//!   确认指认会回写该标志覆盖名称预判），柱只 Column，
+//!   门/窗只 DoorWindow；
 //!   Furniture/Ignore/Beam/Other 指认与未指认（无 confirmed
 //!   条目）的图层/图块一律排除；
 //! - 候选带来源图块实例且该图块有 confirmed 指认时，以图块
@@ -26,6 +29,8 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AssignKind {
     Wall,
+    /// 混凝土墙（剪力墙/核心筒，beta.29）：与普通墙分开计量
+    ConcreteWall,
     Column,
     DoorWindow,
     Beam,
@@ -38,6 +43,7 @@ impl AssignKind {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Wall => "墙体",
+            Self::ConcreteWall => "混凝土墙",
             Self::Column => "柱子",
             Self::DoorWindow => "门窗",
             Self::Beam => "梁",
@@ -49,6 +55,7 @@ impl AssignKind {
     pub fn from_label(label: &str) -> Self {
         match label.trim() {
             "墙体" | "墙" => Self::Wall,
+            "混凝土墙" | "剪力墙" => Self::ConcreteWall,
             "柱子" | "柱" => Self::Column,
             "门窗" | "门" | "窗" => Self::DoorWindow,
             "梁" => Self::Beam,
@@ -57,9 +64,10 @@ impl AssignKind {
             _ => Self::Other,
         }
     }
-    pub fn all() -> [Self; 7] {
+    pub fn all() -> [Self; 8] {
         [
             Self::Wall,
+            Self::ConcreteWall,
             Self::Column,
             Self::DoorWindow,
             Self::Beam,
@@ -93,6 +101,7 @@ fn preselect_kind(name: &str, is_block: bool) -> AssignKind {
     }
     match classify_layer_category(name) {
         ComponentCategory::Wall => AssignKind::Wall,
+        ComponentCategory::ConcreteWall => AssignKind::ConcreteWall,
         ComponentCategory::Column => AssignKind::Column,
         ComponentCategory::DoorWindow => AssignKind::DoorWindow,
         ComponentCategory::Beam => AssignKind::Beam,
@@ -162,7 +171,7 @@ pub fn detect_geometry_candidates_assigned(
     }
     cands
         .into_iter()
-        .filter(|c| {
+        .filter_map(|mut c| {
             // 图块指认优先（候选来自图块展开/图块名且块名已指认）
             let assigned = c
                 .block_instance
@@ -170,10 +179,15 @@ pub fn detect_geometry_candidates_assigned(
                 .and_then(|b| confirmed.get(&(true, b.name.as_str())).copied())
                 .or_else(|| confirmed.get(&(false, c.layer.as_str())).copied());
             match (c.kind, assigned) {
-                (GeoKind::Wall, Some(AssignKind::Wall))
-                | (GeoKind::Column, Some(AssignKind::Column))
-                | (GeoKind::Door | GeoKind::Window, Some(AssignKind::DoorWindow)) => true,
-                _ => false,
+                (GeoKind::Wall, Some(kind @ (AssignKind::Wall | AssignKind::ConcreteWall))) => {
+                    // 用户确认指认为准：回写混凝土墙标志（改指认
+                    // 普通墙层为混凝土墙、或反之，都以确认为准）
+                    c.is_concrete_wall = kind == AssignKind::ConcreteWall;
+                    Some(c)
+                }
+                (GeoKind::Column, Some(AssignKind::Column))
+                | (GeoKind::Door | GeoKind::Window, Some(AssignKind::DoorWindow)) => Some(c),
+                _ => None,
             }
         })
         .collect()
@@ -338,5 +352,93 @@ mod tests {
             confirmed: true,
         }];
         assert!(detect_geometry_candidates_assigned(&doc, &ignore_wall).is_empty());
+    }
+
+    #[test]
+    fn concrete_wall_preselect_and_assigned_flag() {
+        // beta.29：剪力墙/核心筒/SHEAR 预选混凝土墙，普通 WALL 仍墙体
+        let mut doc = make_doc();
+        doc.primitives
+            .push(line("剪力墙", 0.0, 4000.0, 3600.0, 4000.0));
+        doc.primitives
+            .push(line("剪力墙", 0.0, 4200.0, 3600.0, 4200.0));
+        doc.primitives
+            .push(line("S-SHEAR", 0.0, 6000.0, 3600.0, 6000.0));
+        doc.primitives
+            .push(line("S-SHEAR", 0.0, 6200.0, 3600.0, 6200.0));
+        let pre = preselect_assignments(&doc);
+        let get = |name: &str| {
+            pre.iter()
+                .find(|a| a.name == name && !a.is_block)
+                .unwrap_or_else(|| panic!("缺 {name}: {pre:?}"))
+                .kind
+        };
+        assert_eq!(get("剪力墙"), AssignKind::ConcreteWall);
+        assert_eq!(get("S-SHEAR"), AssignKind::ConcreteWall);
+        assert_eq!(get("A-WALL"), AssignKind::Wall);
+        assert_eq!(AssignKind::ConcreteWall.label(), "混凝土墙");
+        assert_eq!(AssignKind::from_label("混凝土墙"), AssignKind::ConcreteWall);
+        assert_eq!(AssignKind::all().len(), 8);
+        assert!(AssignKind::all().contains(&AssignKind::ConcreteWall));
+
+        // 未确认：名称预判标志已区分（剪力墙候选 is_concrete_wall）
+        let plain = detect_geometry_candidates_assigned(&doc, &pre);
+        let cw: Vec<_> = plain
+            .iter()
+            .filter(|c| c.kind == GeoKind::Wall && c.is_concrete_wall)
+            .collect();
+        assert_eq!(cw.len(), 2, "{plain:?}");
+        assert!(
+            cw.iter()
+                .all(|c| c.layer == "剪力墙" || c.layer == "S-SHEAR")
+        );
+        assert!(
+            plain
+                .iter()
+                .any(|c| c.layer == "A-WALL" && !c.is_concrete_wall),
+            "{plain:?}"
+        );
+
+        // 确认预选：混凝土墙候选保留且标志为真，普通墙为假
+        let confirmed: Vec<LayerAssignment> = pre
+            .iter()
+            .cloned()
+            .map(|mut a| {
+                a.confirmed = true;
+                a
+            })
+            .collect();
+        let out = detect_geometry_candidates_assigned(&doc, &confirmed);
+        assert_eq!(
+            out.iter()
+                .filter(|c| c.kind == GeoKind::Wall && c.is_concrete_wall)
+                .count(),
+            2,
+            "{out:?}"
+        );
+
+        // 用户改指认覆盖名称预判：剪力墙层改指认普通墙 → 标志清零；
+        // A-WALL 改指认混凝土墙 → 标志置真
+        let swapped = vec![
+            LayerAssignment {
+                name: "剪力墙".into(),
+                is_block: false,
+                kind: AssignKind::Wall,
+                confirmed: true,
+            },
+            LayerAssignment {
+                name: "A-WALL".into(),
+                is_block: false,
+                kind: AssignKind::ConcreteWall,
+                confirmed: true,
+            },
+        ];
+        let out = detect_geometry_candidates_assigned(&doc, &swapped);
+        let shear = out.iter().find(|c| c.layer == "剪力墙").unwrap();
+        assert!(!shear.is_concrete_wall, "{out:?}");
+        let awall = out.iter().find(|c| c.layer == "A-WALL").unwrap();
+        assert!(awall.is_concrete_wall, "{out:?}");
+        // 未指认的 S-SHEAR 墙候选被排除
+        assert!(out.iter().all(|c| c.layer != "S-SHEAR"), "{out:?}");
     }
 }
