@@ -16,7 +16,12 @@
 //!   两空间合并为一面——开放平面误分/误合需人工核对；
 //! - 房间名取落在面内的图纸文字（非标注类内容：纯数字尺寸、
 //!   门窗编号、天窗/门/窗构件文字、标注/标高等不作房名，
-//!   门厅等 legit 复合名保留），无则「房间N」；
+//!   门厅等 legit 复合名保留），无则「房间N」；轴线/设备编号
+//!   噪声（F/S/DT9/FM1/GZ1 等纯 ASCII 编号，beta.27）同样
+//!   不作房名，见 [`is_room_name_noise`]；
+//! - 房间覆盖率自检（beta.27）：[`check_room_coverage`] 以外墙
+//!   候选包围盒估算图幅建筑面积，房间净面积占比 <60% 警告
+//!   漏房间（不拿图框面积冒充建筑面积）。
 //! - `door_width_total_m` 为落在该面边界附近（≤0.45m）的门宽
 //!   合计（规格宽优先），踢脚线按净周长扣实际门宽用；内墙门
 //!   同时计入两侧房间（两侧踢脚都扣）；
@@ -212,6 +217,146 @@ pub fn detect_room_faces(
         }
     }
     rooms
+}
+
+/// 房间覆盖率警告阈值（与 gcsp-core 同口径）：低于此值警告漏房间。
+pub const ROOM_COVERAGE_WARN_THRESHOLD: f64 = 0.60;
+
+/// 房间覆盖率自检结果（数据层，app 据此提示/着色）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomCoverageReport {
+    pub room_count: usize,
+    /// 房间净面积合计（m²）
+    pub room_net_area_m2: f64,
+    /// 图幅建筑面积估算（m²，最大墙簇包围盒）；无墙候选为 None
+    #[serde(default)]
+    pub estimated_building_area_m2: Option<f64>,
+    /// 估算口径说明（如「最大墙簇包围盒 32.0×18.0m」）
+    #[serde(default)]
+    pub estimate_basis: String,
+    /// 覆盖率 = 房间净面积 / 建筑面积估算；无估算为 None
+    #[serde(default)]
+    pub coverage_ratio: Option<f64>,
+    pub threshold: f64,
+    /// 覆盖率 <60%（或 >105%）时的警告文案
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// 图幅建筑面积估算：最大连通墙簇 bounds 包围盒面积（外墙外包
+/// 范围近似建筑平面占地；L 形平面会偏大，故只作覆盖率自检
+/// 的粗估并在报告中明示口径）。无墙候选/范围异常返回 None，
+/// 不拿图框/分幅面积冒充（图框含边距图签，必然误报）。
+pub fn estimate_building_area_m2(
+    doc: &CadDocument,
+    walls: &[GeoCandidate],
+) -> Option<(f64, String)> {
+    let scale = doc_scale(doc);
+    let boxes: Vec<(f64, f64, f64, f64)> = walls
+        .iter()
+        .filter(|c| c.kind == GeoKind::Wall)
+        .map(|w| {
+            (
+                w.bounds.0.min(w.bounds.2),
+                w.bounds.1.min(w.bounds.3),
+                w.bounds.0.max(w.bounds.2),
+                w.bounds.1.max(w.bounds.3),
+            )
+        })
+        .filter(|b| [b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()))
+        .collect();
+    if boxes.is_empty() {
+        return None;
+    }
+    // 最大连通墙簇：包围盒间距 ≤2m 的墙候选连成一簇，取墙段
+    // 最多的一簇估算——裁幅边缘混入的邻幅墙碎片/远处标注墙
+    // 不把包围盒撑大（真图整幅并集曾估到 2184m²）
+    let gap_raw = if scale > 0.0 { 2.0 / scale } else { 2000.0 };
+    let n = boxes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (a, b) = (boxes[i], boxes[j]);
+            if a.0 - gap_raw <= b.2
+                && b.0 - gap_raw <= a.2
+                && a.1 - gap_raw <= b.3
+                && b.1 - gap_raw <= a.3
+            {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut clusters: std::collections::BTreeMap<usize, (usize, (f64, f64, f64, f64))> =
+        std::collections::BTreeMap::new();
+    for (i, b) in boxes.iter().enumerate() {
+        let root = find(&mut parent, i);
+        let e = clusters.entry(root).or_insert((0, *b));
+        e.0 += 1;
+        e.1.0 = e.1.0.min(b.0);
+        e.1.1 = e.1.1.min(b.1);
+        e.1.2 = e.1.2.max(b.2);
+        e.1.3 = e.1.3.max(b.3);
+    }
+    let (_, b) = clusters.into_values().max_by_key(|(count, _)| *count)?;
+    let (w_m, h_m) = ((b.2 - b.0) * scale, (b.3 - b.1) * scale);
+    if w_m < 2.0 || h_m < 2.0 {
+        return None;
+    }
+    Some((w_m * h_m, format!("最大墙簇包围盒 {w_m:.1}×{h_m:.1}m")))
+}
+
+/// 房间覆盖率自检：房间净面积合计 / 图幅建筑面积估算 <60%
+/// 产生警告（漏房间/墙线未闭合/开放空间未求面，或估算偏大）；
+/// >105% 警告房间重叠/估算偏小。`walls` 应为本幅墙候选
+/// （与求面同一批），估算口径见 [`estimate_building_area_m2`]。
+pub fn check_room_coverage(
+    doc: &CadDocument,
+    rooms: &[RoomFace],
+    walls: &[GeoCandidate],
+) -> RoomCoverageReport {
+    let room_net_area_m2: f64 = rooms
+        .iter()
+        .map(|r| r.net_area_m2)
+        .filter(|a| a.is_finite() && *a > 0.0)
+        .sum();
+    let estimate = estimate_building_area_m2(doc, walls);
+    let (estimated_building_area_m2, estimate_basis) = match estimate {
+        Some((area, basis)) => (Some(area), basis),
+        None => (None, "无墙候选，无法估算建筑面积".to_string()),
+    };
+    let coverage_ratio = estimated_building_area_m2.map(|a| room_net_area_m2 / a);
+    let warning = match (estimated_building_area_m2, coverage_ratio) {
+        (Some(building), Some(ratio)) if ratio < ROOM_COVERAGE_WARN_THRESHOLD => Some(format!(
+            "房间覆盖率自检：房间净面积合计 {room_net_area_m2:.2}m²（{} 间）仅为图幅建筑面积估算 {building:.2}m²（{estimate_basis}）的 {:.1}%，低于 60%——可能漏房间（墙线未闭合/开放空间未求面/只识别了部分平面）或建筑面积估算偏大，请复核房间识别完整性",
+            rooms.len(),
+            ratio * 100.0
+        )),
+        (Some(building), Some(ratio)) if ratio > 1.05 => Some(format!(
+            "房间覆盖率自检：房间净面积合计 {room_net_area_m2:.2}m²（{} 间）为图幅建筑面积估算 {building:.2}m²（{estimate_basis}）的 {:.1}%，超过 105%——可能房间重叠重复计量或建筑面积估算偏小，请复核",
+            rooms.len(),
+            ratio * 100.0
+        )),
+        _ => None,
+    };
+    RoomCoverageReport {
+        room_count: rooms.len(),
+        room_net_area_m2,
+        estimated_building_area_m2,
+        estimate_basis,
+        coverage_ratio,
+        threshold: ROOM_COVERAGE_WARN_THRESHOLD,
+        warning,
+    }
 }
 
 struct Face {
@@ -507,10 +652,30 @@ fn point_in_polygon(p: Pt, poly: &[Pt]) -> bool {
 /// 天窗/门/窗类构件文字（天窗、窗、门、防火门、窗洞等落在面内
 /// 也不是房名；门厅/门廊/门房/门卫室等 legit 房间复合名保留）、
 /// 标高/比例/轴线/标注等标注词、钢筋平法符号。
+/// 房名噪声判定（beta.27）：轴线/设备/门窗编号（F、S、DT9、
+/// FM1、GZ1、M0921 等纯 ASCII 编号）、纯数字尺寸、标注词、
+/// 门/窗构件文字都不是房名；WC/KTV 与中文房名保留。
+/// 与 gcsp-core `is_room_name_noise` 同口径（cad 不依赖 core）。
+pub fn is_room_name_noise(text: &str) -> bool {
+    is_annotation_text(text)
+}
+
 fn is_annotation_text(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.chars().count() > 24 {
         return true;
+    }
+    // 单字中文（丙/上/下等标注字）不是房名
+    if t.chars().count() == 1 {
+        return true;
+    }
+    // 纯 ASCII 编号噪声：F/S/DT9/FM1/GZ1/A101（WC/KTV 保留）
+    if t.is_ascii()
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_/.".contains(c))
+        && t.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return !matches!(t.to_ascii_uppercase().as_str(), "WC" | "KTV");
     }
     if parse_door_window_spec(t).is_some() {
         return true;
@@ -552,6 +717,11 @@ fn is_annotation_text(text: &str) -> bool {
         "窗洞",
         "窗户",
         "窗台",
+        "高度",
+        "算起",
+        "调整",
+        "加厚",
+        "完成面",
         "Φ",
         "φ",
     ];
@@ -1052,5 +1222,73 @@ mod tests {
             "{}",
             right.door_width_total_m
         );
+    }
+
+    #[test]
+    fn room_name_noise_codes_and_coverage_warning() {
+        // 编号噪声不作房名（真图 F/S/DT9/FM1/GZ1），真房名保留
+        for t in ["F", "S", "DT9", "DT2", "FM1", "GZ1", "M0921"] {
+            assert!(is_room_name_noise(t), "{t} 应为噪声");
+        }
+        for t in ["客厅", "门厅", "卫生间", "WC", "合用前室"] {
+            assert!(!is_room_name_noise(t), "{t} 应保留");
+        }
+        // 面内只有编号噪声文字时回退「房间1」，不拿 F/FM1 当房名
+        let mut doc = CadDocument {
+            text_items: Vec::new(),
+            ..golden_doc()
+        };
+        for (text, x, y) in [
+            ("F", 2000.0, 1500.0),
+            ("FM1", 2100.0, 1500.0),
+            ("S", 1900.0, 1500.0),
+        ] {
+            doc.text_items.push(CadTextItem {
+                layer: "TEXT".into(),
+                text: text.into(),
+                x,
+                y,
+                block_instance: None,
+            });
+        }
+        let wall = |a: Pt, b: Pt| GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: 0.9,
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            bounds: (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+            length_m: dist(a, b) / 1000.0,
+            width_m: 0.24,
+            label: "墙".into(),
+            layer: "墙体".into(),
+            endpoints: Some((a, b)),
+            ..Default::default()
+        };
+        // 命名：4×3 小间内只有编号噪声 → 房间1
+        let small_walls = vec![
+            wall((0.0, 0.0), (4000.0, 0.0)),
+            wall((4000.0, 0.0), (4000.0, 3000.0)),
+            wall((4000.0, 3000.0), (0.0, 3000.0)),
+            wall((0.0, 3000.0), (0.0, 0.0)),
+        ];
+        let rooms = detect_room_faces(&doc, &small_walls, &[]);
+        assert_eq!(rooms.len(), 1, "{rooms:?}");
+        assert_eq!(rooms[0].name, "房间1");
+        // 覆盖率：外墙 20×10m 包围盒估算 200m²，房间净面积
+        // 只有约 10m²（漏房间情形）→ <60% 警告
+        let outer_walls = vec![
+            wall((0.0, 0.0), (20000.0, 0.0)),
+            wall((20000.0, 0.0), (20000.0, 10000.0)),
+            wall((20000.0, 10000.0), (0.0, 10000.0)),
+            wall((0.0, 10000.0), (0.0, 0.0)),
+        ];
+        let report = check_room_coverage(&doc, &rooms, &outer_walls);
+        assert_eq!(report.estimated_building_area_m2, Some(200.0));
+        assert!(report.coverage_ratio.unwrap() < 0.60, "{report:?}");
+        let w = report.warning.expect("应警告漏房间");
+        assert!(w.contains("低于 60%") && w.contains("包围盒"), "{w}");
+        // 无墙候选不估算、不误报
+        let report = check_room_coverage(&doc, &rooms, &[]);
+        assert!(report.estimated_building_area_m2.is_none());
+        assert!(report.warning.is_none());
     }
 }

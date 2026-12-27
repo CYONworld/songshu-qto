@@ -129,7 +129,11 @@ struct SheetClassDetail {
 /// - 其余按标题权重取最强命中（不累加注脚）：「平面图/楼层平面」记平面分，
 ///   「图例/立面图/剖面图/详图/大样」记排除分，单独的「说明」
 ///   只记弱排除分（平面图上常带说明注脚与图例框，同分时平面
-///   优先）；长正文或「见…」引用式提及只记弱分。
+///   优先）；长正文、「见…」引用式提及与注释句（如「8、楼梯及
+///   核心筒与大样有冲突时，以大样为准。」）只记弱分（beta.27
+///   降权：注释含「大样」不是图名，不得误排平面图）；
+/// - 图名优先：强图名（≥2 分）直接定类；只有弱分命中时不凭
+///   注释定类，交几何兜底（墙线密集仍判平面图）。
 ///
 /// 无图名命中时几何兜底：墙图层线总长（米）与幅周长之比高
 /// （≥1.2）→ 平面图；墙线少（比 <0.5）且文字密集（≥10 条或
@@ -161,10 +165,32 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
         let is_reference = text[..byte].contains('见');
         Some((pos, is_reference))
     };
+    // 注释句判定（beta.27）：编号条文、句读、引用/为准式表述
+    // 是注释不是图名——真图「8、楼梯及核心筒与大样有冲突时，
+    // 以大样为准。」曾把平面图误排为排除幅(大样)
+    let is_annotation_sentence = |text: &str| -> bool {
+        let starts_enumerated = {
+            let mut chars = text.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_digit())
+                && matches!(chars.next(), Some('、' | '.' | ')' | '）'))
+        };
+        starts_enumerated
+            || text.contains('。')
+            || text.contains('；')
+            || text.contains(';')
+            || text.contains('见')
+            || text.contains("为准")
+            || text.contains("参见")
+            || text.contains("参考")
+            || text.contains("另详")
+            || text.contains("另出图")
+            || text.starts_with("注:")
+            || text.starts_with("注：")
+    };
     // 标题式命中记 3 分（短文本，或长 MTEXT 里关键词靠前如
-    // 「设计说明一、工程概况…」），正文/引用式提及只记 1 分
+    // 「设计说明一、工程概况…」），正文/引用/注释句只记 1 分
     let weight = |text: &str, pos: usize, is_reference: bool| -> i32 {
-        if is_reference {
+        if is_reference || is_annotation_sentence(text) {
             1
         } else if text.chars().count() <= 24 || pos <= 8 {
             3
@@ -176,7 +202,10 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
     for text in &texts {
         for kw in DECISIVE_EXCLUDED {
             if let Some((pos, is_reference)) = keyword_pos(text, kw) {
-                if !is_reference && (text.chars().count() <= 30 || pos <= 8) {
+                if !is_reference
+                    && !is_annotation_sentence(text)
+                    && (text.chars().count() <= 30 || pos <= 8)
+                {
                     return SheetClassDetail {
                         kind: SheetKind::Excluded,
                         tag: kw.to_string(),
@@ -221,11 +250,13 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
             // 单独「说明」：标题式记 2 分（压不过平面图名 3 分，
             // 平面图带说明注脚不误排），正文提及记 1 分
             if let Some((_pos, is_reference)) = keyword_pos(text, "说明") {
-                let w = if !is_reference && text.chars().count() <= 12 {
-                    2
-                } else {
-                    1
-                };
+                let w =
+                    if !is_reference && !is_annotation_sentence(text) && text.chars().count() <= 12
+                    {
+                        2
+                    } else {
+                        1
+                    };
                 if w > excluded_score {
                     excluded_score = w;
                     excluded_hit = Some(("说明", text));
@@ -233,7 +264,10 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
             }
         }
     }
-    if plan_score > 0 && plan_score >= excluded_score {
+    // 图名优先：强图名（≥2 分）直接定类，同分平面优先；
+    // 只有弱分（注释/引用式提及）时不凭注释定类，交下方
+    // 几何兜底——注释含「大样」的真平面靠墙线密集判回平面
+    if plan_score >= 2 && plan_score >= excluded_score {
         let (kw, text) = plan_hit.unwrap();
         return SheetClassDetail {
             kind: SheetKind::Plan,
@@ -241,7 +275,7 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
             reason: format!("图名含「{kw}」：{}", snippet(text)),
         };
     }
-    if excluded_score > plan_score {
+    if excluded_score >= 2 && excluded_score > plan_score {
         let (kw, text) = excluded_hit.unwrap();
         return SheetClassDetail {
             kind: SheetKind::Excluded,
@@ -249,6 +283,15 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
             reason: format!("图名含「{kw}」：{}", snippet(text)),
         };
     }
+    let weak_note = match (plan_hit, excluded_hit) {
+        (_, Some((kw, text))) if excluded_score > 0 => {
+            format!("注释/引用提及「{kw}」已降权（非图名）：{}；", snippet(text))
+        }
+        (Some((kw, text)), _) if plan_score > 0 => {
+            format!("注释/引用提及「{kw}」已降权（非图名）：{}；", snippet(text))
+        }
+        _ => String::new(),
+    };
 
     // 无图名：几何兜底——墙线总长/密度 vs 文字密度
     let scale = if doc.scale.is_finite() && doc.scale > 0.0 {
@@ -282,7 +325,7 @@ fn classify_sheet_detail(doc: &CadDocument, scope: &SheetScope) -> SheetClassDet
     let text_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
     let text_density = text_chars as f64 / area_m2;
     let metrics = format!(
-        "无图名：墙线总长{wall_len_m:.1}m（为幅周长{wall_ratio:.2}倍、{:.2}m/m²），文字{text_count}条{text_chars}字（{text_density:.2}字/m²）",
+        "{weak_note}无强图名：墙线总长{wall_len_m:.1}m（为幅周长{wall_ratio:.2}倍、{:.2}m/m²），文字{text_count}条{text_chars}字（{text_density:.2}字/m²）",
         wall_len_m / area_m2
     );
     if wall_ratio >= PLAN_WALL_PERIMETER_RATIO {
@@ -1068,5 +1111,59 @@ mod tests {
         // 无图名但墙线密集：几何兜底判平面，名称带分类
         assert_eq!(scopes[0].name, "平面图幅1");
         assert_eq!(scopes[1].name, "平面图幅2");
+    }
+
+    #[test]
+    fn annotation_dayang_does_not_exclude_plan() {
+        let scope = scope_of((0.0, 0.0, 15000.0, 10000.0));
+        // 真图误排原句：注释含「大样」但不是图名；无平面图名时
+        // 靠墙线密集几何判回平面图（降权+几何兜底）
+        let prims: Vec<_> = (0..20)
+            .map(|k| {
+                let y = 1000.0 + k as f64 * 400.0;
+                line("WALL", 1000.0, y, 13000.0, y)
+            })
+            .collect();
+        let mut doc = doc_with(prims);
+        add_text(
+            &mut doc,
+            1000.0,
+            9500.0,
+            "8、楼梯及核心筒与大样有冲突时，以大样为准。",
+        );
+        let (kind, reason) = classify_sheet_kind(&doc, &scope);
+        assert_eq!(kind, SheetKind::Plan, "{reason}");
+        assert!(reason.contains("降权"), "{reason}");
+
+        // 图名优先：平面图名 + 大样注释/图例框，仍是平面图
+        let mut doc = doc_with(vec![]);
+        add_text(&mut doc, 1000.0, 9000.0, "六至十一层平面图");
+        add_text(
+            &mut doc,
+            1000.0,
+            1000.0,
+            "8、楼梯及核心筒与大样有冲突时，以大样为准。",
+        );
+        add_text(&mut doc, 12000.0, 1000.0, "节点大样见详图");
+        assert_eq!(classify_sheet_kind(&doc, &scope).0, SheetKind::Plan);
+
+        // 真大样图图名仍排除（强图名不被几何翻案）
+        let mut doc = doc_with(vec![]);
+        add_text(&mut doc, 1000.0, 9000.0, "卫生间大样图");
+        assert_eq!(classify_sheet_kind(&doc, &scope).0, SheetKind::Excluded);
+        // 注释句提及设计说明不触发决定性排除
+        let mut doc = doc_with(vec![]);
+        add_text(&mut doc, 1000.0, 9000.0, "一层平面图");
+        add_text(
+            &mut doc,
+            1000.0,
+            1000.0,
+            "3、与设计说明有冲突时，以设计说明为准。",
+        );
+        assert_eq!(classify_sheet_kind(&doc, &scope).0, SheetKind::Plan);
+        // 只有弱注释、无几何特征：未知待确认，不凭注释排除
+        let mut doc = doc_with(vec![]);
+        add_text(&mut doc, 1000.0, 1000.0, "节点大样见详图");
+        assert_eq!(classify_sheet_kind(&doc, &scope).0, SheetKind::Unknown);
     }
 }

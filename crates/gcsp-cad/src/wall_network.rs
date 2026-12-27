@@ -451,6 +451,15 @@ pub struct WallOpening {
     pub spec_code: Option<String>,
     /// 洞口定位点（图纸原始坐标，候选 center：门为铰点、窗为窗中心）
     pub center: (f64, f64),
+    /// 挂载墙厚（m，beta.27）：挂载到的墙段厚度，洞口面积按此
+    /// 归组扣减；未挂载为 None（不扣墙体积/抹灰）
+    #[serde(default)]
+    pub wall_thickness_m: Option<f64>,
+    /// 来源候选在 `build_wall_network` 的 `openings` 入参中的下标
+    /// （beta.27）：app 据此把挂载墙厚/未挂载状态精确回填到对应
+    /// 门窗输入，不靠中心点/编号猜测配对。旧数据为 None。
+    #[serde(default)]
+    pub source_index: Option<usize>,
 }
 
 /// 墙网络中的一段墙（中心线 a→b，图纸原始坐标）。
@@ -484,6 +493,16 @@ pub struct WallNetwork {
     /// 墙柱重叠扣减体积（m³）≈ Σ 柱 bounds 与墙中心线相交长
     /// ×墙厚×层高，封顶不超过墙毛体积。层高无效（≤0）时为 0。
     pub column_overlap_deduction_m3: f64,
+    /// 未挂载到任何墙段的门窗洞口（beta.27，距墙 ≥0.6m 或洞宽
+    /// 无效）：不扣墙体积/抹灰，app 标 `unmounted` 后仍按樘计数
+    /// 并警告复核。旧数据默认空。
+    #[serde(default)]
+    pub unmounted_openings: Vec<WallOpening>,
+    /// 已挂载洞口面积按挂载墙厚分组（beta.27）：(墙厚 m, 洞口
+    /// 面积 m²)，按墙厚升序；抹灰按组扣面积、体积扣减 =
+    /// Σ 面积×墙厚 = `opening_deduction_m3`。旧数据默认空。
+    #[serde(default)]
+    pub mounted_opening_area_by_thickness: Vec<(f64, f64)>,
 }
 
 /// 洞口候选的参考点（米制）：center 与 endpoints 中点，
@@ -531,9 +550,10 @@ pub fn build_wall_network(
     storey_height_m: f64,
 ) -> WallNetwork {
     let scale = doc_scale(doc);
-    let opening_cands: Vec<&GeoCandidate> = openings
+    let opening_cands: Vec<(usize, &GeoCandidate)> = openings
         .iter()
-        .filter(|c| matches!(c.kind, GeoKind::Door | GeoKind::Window))
+        .enumerate()
+        .filter(|(_, c)| matches!(c.kind, GeoKind::Door | GeoKind::Window))
         .collect();
 
     let (segs, fallback) = wall_center_segments(walls, scale, false);
@@ -546,7 +566,7 @@ pub fn build_wall_network(
             return false;
         }
         let normal = (-dir.1, dir.0);
-        opening_cands.iter().any(|c| {
+        opening_cands.iter().any(|(_, c)| {
             let width = opening_width_m(c);
             if !width.is_finite() || gap > width + 0.6 {
                 return false;
@@ -566,12 +586,30 @@ pub fn build_wall_network(
     trim_t_junctions(&mut segs);
     segs.retain(|s| s.len() > 0.05);
 
-    // 洞口挂载到最近墙段（距离 <0.6m）
+    // 洞口挂载到最近墙段（距离 <0.6m）；未挂载单列返回，
+    // 不扣墙体积/抹灰（beta.27，app 据此标 unmounted 并警告）
     let mut seg_openings: Vec<Vec<WallOpening>> = vec![Vec::new(); segs.len()];
+    let mut unmounted_openings: Vec<WallOpening> = Vec::new();
+    let mut mounted_area_groups: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
     let mut opening_deduction_m3 = 0.0;
-    for c in &opening_cands {
+    for &(source_index, c) in &opening_cands {
         let width_m = opening_width_m(c);
+        let height_m = opening_height_m(c);
+        let mut opening = WallOpening {
+            kind_label: c.kind.label().to_string(),
+            width_m: if width_m.is_finite() && width_m > 0.0 {
+                width_m
+            } else {
+                0.0
+            },
+            height_m,
+            spec_code: c.spec_code.clone(),
+            center: c.center,
+            wall_thickness_m: None,
+            source_index: Some(source_index),
+        };
         if !width_m.is_finite() || width_m <= 0.0 {
+            unmounted_openings.push(opening);
             continue;
         }
         let refs = opening_ref_points(c, scale);
@@ -585,19 +623,20 @@ pub fn build_wall_network(
                 best = Some((d, i));
             }
         }
-        let Some((d, i)) = best else { continue };
-        if d >= 0.6 {
-            continue; // 距墙太远：不挂载、不扣减（候选本身仍可按樘计数）
-        }
-        let height_m = opening_height_m(c);
-        opening_deduction_m3 += width_m * height_m * segs[i].thickness_m;
-        seg_openings[i].push(WallOpening {
-            kind_label: c.kind.label().to_string(),
-            width_m,
-            height_m,
-            spec_code: c.spec_code.clone(),
-            center: c.center,
-        });
+        let mounted_seg = best.and_then(|(d, i)| (d < 0.6).then_some(i));
+        let Some(i) = mounted_seg else {
+            // 距墙太远/无墙段：不挂载、不扣减（仍可按樘计数）
+            unmounted_openings.push(opening);
+            continue;
+        };
+        let thickness_m = segs[i].thickness_m;
+        opening_deduction_m3 += width_m * height_m * thickness_m;
+        opening.wall_thickness_m = Some(thickness_m);
+        let group = mounted_area_groups
+            .entry((thickness_m * 1000.0).round() as i64)
+            .or_insert((thickness_m, 0.0));
+        group.1 += width_m * height_m;
+        seg_openings[i].push(opening);
     }
 
     // 按墙厚分组（网络段 + 无 endpoints 的 fallback 墙）
@@ -687,6 +726,8 @@ pub fn build_wall_network(
         by_thickness,
         opening_deduction_m3,
         column_overlap_deduction_m3,
+        unmounted_openings,
+        mounted_opening_area_by_thickness: mounted_area_groups.into_values().collect(),
     }
 }
 
@@ -947,5 +988,69 @@ mod tests {
             "{}",
             net.total_centerline_m
         );
+    }
+
+    #[test]
+    fn mounted_thickness_grouping_and_unmounted_listed() {
+        // 240 外墙 + 120 内墙：门挂 120、窗挂 240、远处外窗未挂载
+        let doc = make_doc(0.001);
+        let mut inner = wall((0.0, 3000.0), (8000.0, 3000.0));
+        inner.width_m = 0.12;
+        let walls = vec![wall((0.0, 0.0), (8000.0, 0.0)), inner];
+        let openings = vec![
+            opening(
+                GeoKind::Window,
+                (2000.0, 0.0),
+                1.5,
+                Some(("C1515", 1500.0, 1500.0)),
+            ),
+            opening(
+                GeoKind::Door,
+                (4000.0, 3000.0),
+                0.9,
+                Some(("M0921", 900.0, 2100.0)),
+            ),
+            // 未挂载外窗：距两墙均 >0.6m
+            opening(
+                GeoKind::Window,
+                (6000.0, 1500.0),
+                3.0,
+                Some(("C3015", 3000.0, 1500.0)),
+            ),
+        ];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        // 扣减只含挂载洞口：窗 2.25×0.24 + 门 1.89×0.12
+        let expect = 2.25 * 0.24 + 1.89 * 0.12;
+        assert!(
+            (net.opening_deduction_m3 - expect).abs() < 1e-9,
+            "{} vs {expect}",
+            net.opening_deduction_m3
+        );
+        // 按挂载墙厚分组面积（升序）：120 组门洞、240 组窗洞
+        assert_eq!(net.mounted_opening_area_by_thickness.len(), 2);
+        assert!((net.mounted_opening_area_by_thickness[0].0 - 0.12).abs() < 1e-9);
+        assert!((net.mounted_opening_area_by_thickness[0].1 - 1.89).abs() < 1e-9);
+        assert!((net.mounted_opening_area_by_thickness[1].0 - 0.24).abs() < 1e-9);
+        assert!((net.mounted_opening_area_by_thickness[1].1 - 2.25).abs() < 1e-9);
+        // 挂载洞口带墙厚与来源下标，app 可精确回填
+        let mounted: Vec<&WallOpening> = net
+            .segments
+            .iter()
+            .flat_map(|s| s.openings.iter())
+            .collect();
+        assert_eq!(mounted.len(), 2);
+        let door = mounted
+            .iter()
+            .find(|o| o.spec_code.as_deref() == Some("M0921"))
+            .unwrap();
+        assert_eq!(door.wall_thickness_m, Some(0.12));
+        assert_eq!(door.source_index, Some(1));
+        // 未挂载外窗单列：无墙厚、来源下标可回填标 unmounted
+        assert_eq!(net.unmounted_openings.len(), 1);
+        let un = &net.unmounted_openings[0];
+        assert_eq!(un.spec_code.as_deref(), Some("C3015"));
+        assert_eq!(un.wall_thickness_m, None);
+        assert_eq!(un.source_index, Some(2));
+        assert!((un.width_m * un.height_m - 4.5).abs() < 1e-9);
     }
 }

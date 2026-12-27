@@ -15,6 +15,7 @@ mod proxy;
 pub mod rebar;
 pub mod room_face;
 pub mod sheet_scope;
+pub mod storey_height;
 mod tile_cache;
 mod underlay;
 pub mod wall_network;
@@ -34,11 +35,15 @@ pub use pdf::{
 };
 pub use proxy::tangent_class_label;
 pub use rebar::{RebarAnnotation, RebarKind, parse_rebar_annotations, rebar_unit_weight_kg_per_m};
-pub use room_face::{RoomFace, detect_room_faces};
+pub use room_face::{
+    ROOM_COVERAGE_WARN_THRESHOLD, RoomCoverageReport, RoomFace, check_room_coverage,
+    detect_room_faces, estimate_building_area_m2, is_room_name_noise,
+};
 pub use sheet_scope::{
     SheetKind, SheetScope, SheetScopeSource, classify_sheet_kind, detect_sheet_frames,
     filter_doc_to_scope, unclaimed_wall_primitives,
 };
+pub use storey_height::{storey_height_texts, storey_height_texts_in_scope};
 pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};
 
 /// 一条可计量/可绘制图元（图纸原始坐标）。

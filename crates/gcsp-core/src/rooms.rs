@@ -217,6 +217,164 @@ pub fn is_room_linked_row(row: &CalcRow) -> bool {
     row.note.contains("房间闭合环联动")
 }
 
+/// 房间覆盖率警告阈值：房间净面积合计 / 建筑面积估算低于此值
+/// 提示漏房间（墙线未闭合/开放空间未求面/只识别了部分平面）。
+pub const ROOM_COVERAGE_WARN_THRESHOLD: f64 = 0.60;
+
+/// 房名噪声判定（beta.27）：图纸文字里混入的轴线/设备/门窗编号
+/// 不是房名，如 `F`、`S`、`DT9`、`FM1`、`M0921`、纯数字尺寸、
+/// 标高/图例/大样等标注词。`WC`/`KTV` 等约定俗成的房间缩写保留；
+/// 含中文的正常房名（客厅/门厅/卫生间…）保留。
+pub fn is_room_name_noise(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t.chars().count() > 24 {
+        return true;
+    }
+    // 单字中文（丙/上/下等标注字）不是房名
+    if t.chars().count() == 1 {
+        return true;
+    }
+    // 纯 ASCII 编号：字母段 + 可选分隔 + 数字段（F/S/DT9/FM1/M1/A101）
+    let up = t.to_ascii_uppercase();
+    if t.is_ascii()
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_/.".contains(c))
+        && t.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return !matches!(up.as_str(), "WC" | "KTV");
+    }
+    // 纯数字/标点/单位（尺寸、标高数值）
+    let has_cjk = t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if !has_cjk
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || ".,+-±:：/×xX*()（）mM²㎡ ".contains(c))
+    {
+        return true;
+    }
+    const ANNO_WORDS: &[&str] = &[
+        "标高",
+        "比例",
+        "轴线",
+        "轴网",
+        "图名",
+        "图框",
+        "详图",
+        "大样",
+        "节点",
+        "剖面",
+        "立面",
+        "平面图",
+        "说明",
+        "备注",
+        "标注",
+        "引注",
+        "尺寸",
+        "做法",
+        "材料",
+        "墙厚",
+        "层高",
+        "净高",
+        "天窗",
+        "门窗",
+        "门洞",
+        "窗洞",
+        "窗户",
+        "窗台",
+        "高度",
+        "算起",
+        "调整",
+        "加厚",
+        "完成面",
+    ];
+    if ANNO_WORDS.iter().any(|w| t.contains(w)) {
+        return true;
+    }
+    // 门/窗类构件文字不作房名；门厅/门廊/门房/门卫等复合房名保留
+    const ROOM_COMPOUNDS_WITH_DOOR: &[&str] = &["门厅", "门廊", "门房", "门卫"];
+    (t.contains('门') || t.contains('窗'))
+        && !ROOM_COMPOUNDS_WITH_DOOR.iter().any(|w| t.contains(w))
+}
+
+/// 房间覆盖率自检结果（数据层，app 据此提示/着色）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomCoverageCheck {
+    pub room_count: usize,
+    /// 房间净面积合计（m²）
+    pub room_net_area_m2: f64,
+    /// 图幅建筑面积估算（m²，如外墙包围盒面积）；无估算为 None
+    #[serde(default)]
+    pub estimated_building_area_m2: Option<f64>,
+    /// 覆盖率 = 房间净面积 / 建筑面积估算；无估算为 None
+    #[serde(default)]
+    pub coverage_ratio: Option<f64>,
+    /// 警告阈值（默认 [`ROOM_COVERAGE_WARN_THRESHOLD`]）
+    pub threshold: f64,
+    /// 覆盖率 <60%（或 >105% 疑似重叠/估算偏小）时的警告文案
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// 房间覆盖率自检：房间净面积合计与图幅建筑面积估算之比。
+/// 低于 60% 产生警告（漏房间/未闭合/开放空间未求面，或建筑
+/// 面积估算偏大）；高于 105% 同样警告（房间重叠重复计量或
+/// 估算偏小）。无建筑面积估算时不判（`warning=None`），
+/// 不拿图框面积冒充建筑面积。
+pub fn check_room_coverage(
+    room_areas_m2: &[f64],
+    estimated_building_area_m2: Option<f64>,
+) -> RoomCoverageCheck {
+    let room_net_area_m2: f64 = room_areas_m2
+        .iter()
+        .filter(|a| a.is_finite() && **a > 0.0)
+        .sum();
+    coverage_check(
+        room_net_area_m2,
+        room_areas_m2.len(),
+        estimated_building_area_m2,
+    )
+}
+
+fn coverage_check(
+    room_net_area_m2: f64,
+    room_count: usize,
+    estimated_building_area_m2: Option<f64>,
+) -> RoomCoverageCheck {
+    let estimate = estimated_building_area_m2.filter(|a| a.is_finite() && *a > 0.0);
+    let coverage_ratio = estimate.map(|a| room_net_area_m2 / a);
+    let count_txt = if room_count > 0 {
+        format!("（{room_count} 间）")
+    } else {
+        String::new()
+    };
+    let warning = match (estimate, coverage_ratio) {
+        (Some(building), Some(ratio)) if ratio < ROOM_COVERAGE_WARN_THRESHOLD => Some(format!(
+            "房间覆盖率自检：房间净面积合计 {room_net_area_m2:.2}m²{count_txt}仅为图幅建筑面积估算 {building:.2}m² 的 {:.1}%，低于 60%——可能漏房间（墙线未闭合/开放空间未求面/只识别了部分平面）或建筑面积估算偏大，请复核房间识别完整性",
+            ratio * 100.0
+        )),
+        (Some(building), Some(ratio)) if ratio > 1.05 => Some(format!(
+            "房间覆盖率自检：房间净面积合计 {room_net_area_m2:.2}m²{count_txt}为图幅建筑面积估算 {building:.2}m² 的 {:.1}%，超过 105%——可能房间重叠重复计量或建筑面积估算偏小，请复核",
+            ratio * 100.0
+        )),
+        _ => None,
+    };
+    RoomCoverageCheck {
+        room_count,
+        room_net_area_m2,
+        estimated_building_area_m2: estimate,
+        coverage_ratio,
+        threshold: ROOM_COVERAGE_WARN_THRESHOLD,
+        warning,
+    }
+}
+
+/// 覆盖率警告文案快捷入口（无警告/无估算返回 None）。
+pub fn room_coverage_warning(
+    room_net_area_m2: f64,
+    estimated_building_area_m2: Option<f64>,
+) -> Option<String> {
+    coverage_check(room_net_area_m2, 0, estimated_building_area_m2).warning
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RoomRowKind {
     Floor,
@@ -365,5 +523,35 @@ mod tests {
         assert!(res.rows[ROOM_ROW_WALL].formula.starts_with("MAX(0,"));
         assert_eq!(res.skirting_area_m2, Some(0.0));
         assert_eq!(res.wall_area_m2, Some(0.0));
+    }
+
+    #[test]
+    fn room_name_noise_and_coverage_check() {
+        // 房名噪声：轴线/设备/门窗编号不是房名
+        for t in [
+            "F", "S", "DT9", "FM1", "M0921", "C1515", "A101", "3600", "标高", "天窗",
+        ] {
+            assert!(is_room_name_noise(t), "{t} 应为噪声");
+        }
+        for t in ["客厅", "卧室", "门厅", "卫生间", "WC", "房间1", "办公室"] {
+            assert!(!is_room_name_noise(t), "{t} 应保留");
+        }
+        // 覆盖率 <60% 警告；≥60% 不警告；无估算不判
+        let low = check_room_coverage(&[20.0, 15.0], Some(100.0));
+        assert_eq!(low.room_count, 2);
+        assert!((low.coverage_ratio.unwrap() - 0.35).abs() < 1e-9);
+        let w = low.warning.expect("35% 应警告");
+        assert!(w.contains("35.0%") && w.contains("低于 60%"), "{w}");
+        let ok = check_room_coverage(&[40.0, 35.0], Some(100.0));
+        assert!(ok.warning.is_none(), "{:?}", ok.warning);
+        let edge = check_room_coverage(&[60.0], Some(100.0));
+        assert!(edge.warning.is_none(), "恰 60% 不警告");
+        let none = check_room_coverage(&[10.0], None);
+        assert!(none.coverage_ratio.is_none() && none.warning.is_none());
+        // >105% 疑似重叠同样警告
+        let over = check_room_coverage(&[120.0], Some(100.0));
+        assert!(over.warning.is_some_and(|w| w.contains("105%")));
+        assert!(room_coverage_warning(30.0, Some(100.0)).is_some());
+        assert!(room_coverage_warning(80.0, Some(100.0)).is_none());
     }
 }

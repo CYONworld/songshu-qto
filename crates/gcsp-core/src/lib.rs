@@ -8,6 +8,7 @@ pub mod openings;
 pub mod package;
 pub mod params;
 pub mod rooms;
+pub mod storey_height;
 pub mod summary;
 pub mod templates;
 
@@ -35,9 +36,10 @@ pub use feedback::{
     MIN_FEEDBACK_SAMPLES, adjust_threshold, should_default_check,
 };
 pub use openings::{
-    OpeningIssue, OpeningIssueKind, OpeningRect, WallDeductionOptions, WallFormulaResult,
-    WallSegment, build_wall_deduction_formula, build_wall_row, detect_opening_overlaps,
-    detect_wall_crossings,
+    MountedOpening, OpeningGrouping, OpeningIssue, OpeningIssueKind, OpeningRect,
+    WallDeductionOptions, WallFormulaResult, WallSegment, build_wall_deduction_formula,
+    build_wall_row, detect_opening_overlaps, detect_wall_crossings,
+    group_openings_by_mounted_thickness,
 };
 pub use package::{
     MergeStrategy, PACKAGE_FORMAT_VERSION, PACKAGE_KIND, PackageConflict, PackageConflictKind,
@@ -49,8 +51,14 @@ pub use params::{
     validate_parameters,
 };
 pub use rooms::{
-    ROOM_ROW_FLOOR, ROOM_ROW_SKIRTING, ROOM_ROW_WALL, RoomLinkInput, RoomRowKind, RoomRowsResult,
-    build_room_rows, is_room_linked_row,
+    ROOM_COVERAGE_WARN_THRESHOLD, ROOM_ROW_FLOOR, ROOM_ROW_SKIRTING, ROOM_ROW_WALL,
+    RoomCoverageCheck, RoomLinkInput, RoomRowKind, RoomRowsResult, build_room_rows,
+    check_room_coverage, is_room_linked_row, is_room_name_noise, room_coverage_warning,
+};
+pub use storey_height::{
+    StoreyHeightEntry, parse_floor_label, parse_storey_height_table,
+    parse_storey_heights_from_text, storey_height_candidates_for_floor, storey_height_for_floor,
+    storey_height_for_floor_label,
 };
 pub use summary::{
     ProjectSummary, SummaryCache, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR, row_floor,

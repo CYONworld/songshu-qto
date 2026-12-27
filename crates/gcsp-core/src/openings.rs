@@ -288,6 +288,92 @@ pub fn build_wall_row(
     Ok((row, result))
 }
 
+/// 一个洞口及其挂载信息（beta.27）：挂载到哪面墙（墙厚）决定
+/// 洞口面积扣到哪个墙厚组；未挂载（如外窗未落到任何墙段）
+/// 不得扣墙体积/抹灰，只能按樘计数并提示复核。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MountedOpening {
+    pub measurement: MeasurementRecord,
+    /// 挂载墙厚（m）；None = 未指明（旧口径，调用方推定归组）
+    #[serde(default)]
+    pub wall_thickness_m: Option<f64>,
+    /// 明确未挂载到任何墙段：不扣墙体积/抹灰（优先于墙厚字段）
+    #[serde(default)]
+    pub unmounted: bool,
+}
+
+impl MountedOpening {
+    pub fn mounted(measurement: MeasurementRecord, wall_thickness_m: f64) -> Self {
+        Self {
+            measurement,
+            wall_thickness_m: Some(wall_thickness_m),
+            unmounted: false,
+        }
+    }
+    pub fn unmounted(measurement: MeasurementRecord) -> Self {
+        Self {
+            measurement,
+            wall_thickness_m: None,
+            unmounted: true,
+        }
+    }
+}
+
+/// 洞口按挂载墙厚归组结果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpeningGrouping {
+    /// 按挂载墙厚 mm 分组的洞口量测（扣到对应墙厚组）
+    pub by_thickness_mm: std::collections::BTreeMap<i64, Vec<MeasurementRecord>>,
+    /// 未指明挂载墙厚的洞口（旧口径，调用方推定归组并提示）
+    pub unspecified: Vec<MeasurementRecord>,
+    /// 明确未挂载的洞口：不扣墙体积/抹灰
+    pub unmounted: Vec<MeasurementRecord>,
+}
+
+impl OpeningGrouping {
+    /// 某墙厚组洞口面积合计（m²，仅面积类量测）。
+    pub fn area_for_thickness_mm(&self, thickness_mm: i64) -> f64 {
+        self.by_thickness_mm
+            .get(&thickness_mm)
+            .map(|v| {
+                v.iter()
+                    .filter(|m| m.kind == MeasureKind::Area)
+                    .map(|m| m.raw_value)
+                    .sum()
+            })
+            .unwrap_or(0.0)
+    }
+    /// 未挂载洞口面积合计（m²，未扣除量，提示复核用）。
+    pub fn unmounted_area_m2(&self) -> f64 {
+        self.unmounted
+            .iter()
+            .filter(|m| m.kind == MeasureKind::Area)
+            .map(|m| m.raw_value)
+            .sum()
+    }
+}
+
+/// 洞口按挂载墙厚归组：未挂载单列（不进任何墙厚组），
+/// 未指明单列（不擅自塞进默认墙厚组，由调用方决定推定口径）。
+pub fn group_openings_by_mounted_thickness(openings: &[MountedOpening]) -> OpeningGrouping {
+    let mut grouping = OpeningGrouping::default();
+    for op in openings {
+        if op.unmounted {
+            grouping.unmounted.push(op.measurement.clone());
+        } else if let Some(t) = op.wall_thickness_m.filter(|t| t.is_finite() && *t > 0.0) {
+            let mm = (t * 1000.0).round() as i64;
+            grouping
+                .by_thickness_mm
+                .entry(mm)
+                .or_default()
+                .push(op.measurement.clone());
+        } else {
+            grouping.unspecified.push(op.measurement.clone());
+        }
+    }
+    grouping
+}
+
 fn short_label(label: &str) -> String {
     // 注释里不能含 []，去掉并截断，避免破坏公式注释语法
     let cleaned: String = label
@@ -652,5 +738,29 @@ mod tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].kind, OpeningIssueKind::WallCollinearOverlap);
         assert!((issues[0].overlap_length_m.unwrap() - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn openings_grouped_by_mounted_thickness_unmounted_separate() {
+        let door = meas("D01_M010", MeasureKind::Area, 1.89, "m²", "门洞");
+        let win_in = meas("D01_M011", MeasureKind::Area, 2.25, "m²", "内窗洞");
+        let win_out = meas("D01_M012", MeasureKind::Area, 3.0, "m²", "未挂载外窗");
+        let unknown = meas("D01_M013", MeasureKind::Area, 1.0, "m²", "未指明洞口");
+        let grouping = group_openings_by_mounted_thickness(&[
+            MountedOpening::mounted(door, 0.12),
+            MountedOpening::mounted(win_in, 0.24),
+            MountedOpening::unmounted(win_out),
+            MountedOpening {
+                measurement: unknown,
+                wall_thickness_m: None,
+                unmounted: false,
+            },
+        ]);
+        assert_eq!(grouping.by_thickness_mm.len(), 2);
+        assert!((grouping.area_for_thickness_mm(120) - 1.89).abs() < 1e-9);
+        assert!((grouping.area_for_thickness_mm(240) - 2.25).abs() < 1e-9);
+        assert_eq!(grouping.unmounted.len(), 1);
+        assert!((grouping.unmounted_area_m2() - 3.0).abs() < 1e-9);
+        assert_eq!(grouping.unspecified.len(), 1);
     }
 }

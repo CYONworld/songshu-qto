@@ -73,6 +73,14 @@ static WHEEL_LAST_DELTA: AtomicI32 = AtomicI32::new(0);
 static MIDDLE_SEEN: AtomicU64 = AtomicU64::new(0);
 static PREV_MBTN: AtomicBool = AtomicBool::new(false);
 static WHEEL_LAST_TICK: AtomicU64 = AtomicU64::new(0);
+/// 上次接受滚轮的来源（1=GETMESSAGE 2=MOUSE_LL）与光标位置：
+/// 双钩子去重只认「不同来源 + 同 delta + 同光标 + 25ms 内」
+/// 的同一物理事件。旧版先覆盖 WHEEL_LAST_DELTA 再与之比较
+/// 恒相等，25ms 内任何合法滚轮（快滚/高精度滚轮）都被误杀，
+/// 缩放步进忽有忽无、停稳计时被误触发，是残余闪烁源之一。
+static WHEEL_LAST_SOURCE: AtomicU8 = AtomicU8::new(0);
+static WHEEL_LAST_CURSOR_X10: AtomicI32 = AtomicI32::new(0);
+static WHEEL_LAST_CURSOR_Y10: AtomicI32 = AtomicI32::new(0);
 static MIDDLE_LAST_X10: AtomicI32 = AtomicI32::new(0);
 static MIDDLE_LAST_Y10: AtomicI32 = AtomicI32::new(0);
 
@@ -165,10 +173,10 @@ fn cursor_client_dip() -> Option<(f64, f64)> {
 }
 
 /// 处理一条滚轮消息：光标在画布内则累积 delta+光标位置并返回 true（消费）
-fn push_wheel(wparam: WPARAM, lparam: LPARAM) -> bool {
+/// source: 1=WH_GETMESSAGE 2=WH_MOUSE_LL（双钩子去重用）
+fn push_wheel(wparam: WPARAM, lparam: LPARAM, source: u8) -> bool {
     WHEEL_SEEN.fetch_add(1, Ordering::Relaxed);
     let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
-    WHEEL_LAST_DELTA.store(delta, Ordering::Relaxed);
     if delta == 0 {
         return false;
     }
@@ -191,12 +199,24 @@ fn push_wheel(wparam: WPARAM, lparam: LPARAM) -> bool {
         if !cursor_in_canvas(lx, ly) {
             return false;
         }
-        // 双钩子去重：MOUSE_LL 与 GETMESSAGE 可能报同一格滚轮
+        // 双钩子去重：仅不同来源在 25ms 内报同 delta+同光标
+        // 才判同一物理滚轮；同源连续滚轮一律接受累积。
         let now = GetTickCount64();
-        let last = WHEEL_LAST_TICK.swap(now, Ordering::SeqCst);
-        if now.saturating_sub(last) < 25 && WHEEL_LAST_DELTA.load(Ordering::Relaxed) == delta {
+        let last_tick = WHEEL_LAST_TICK.load(Ordering::SeqCst);
+        let dup = WHEEL_LAST_SOURCE.load(Ordering::Relaxed) != 0
+            && WHEEL_LAST_SOURCE.load(Ordering::Relaxed) != source
+            && now.saturating_sub(last_tick) < 25
+            && WHEEL_LAST_DELTA.load(Ordering::Relaxed) == delta
+            && (WHEEL_LAST_CURSOR_X10.load(Ordering::Relaxed) - (lx * 10.0) as i32).abs() <= 2
+            && (WHEEL_LAST_CURSOR_Y10.load(Ordering::Relaxed) - (ly * 10.0) as i32).abs() <= 2;
+        if dup {
             return true;
         }
+        WHEEL_LAST_TICK.store(now, Ordering::SeqCst);
+        WHEEL_LAST_SOURCE.store(source, Ordering::Relaxed);
+        WHEEL_LAST_CURSOR_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
+        WHEEL_LAST_CURSOR_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
+        WHEEL_LAST_DELTA.store(delta, Ordering::Relaxed);
         WHEEL_DELTA_ACC.fetch_add(delta, Ordering::SeqCst);
         WHEEL_CURSOR_X10.store((lx * 10.0) as i32, Ordering::Relaxed);
         WHEEL_CURSOR_Y10.store((ly * 10.0) as i32, Ordering::Relaxed);
@@ -211,7 +231,7 @@ unsafe extern "system" fn input_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     if code >= 0 && wp as u32 == PM_REMOVE && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
         let msg = unsafe { &mut *(lp as *mut MSG) };
         if (msg.message == WM_POINTERWHEEL || msg.message == WM_MOUSEWHEEL)
-            && push_wheel(msg.wParam, msg.lParam)
+            && push_wheel(msg.wParam, msg.lParam, 1)
         {
             msg.message = WM_NULL; // 已处理，右栏不跟着滚
         } else if msg.message == WM_KEYDOWN {
@@ -247,7 +267,7 @@ unsafe extern "system" fn mouse_ll_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             let lparam =
                 ((info.pt.y as u32 & 0xffff) << 16 | (info.pt.x as u32 & 0xffff)) as LPARAM;
             // 复用 push_wheel 的坐标换算/画布判定（wparam 高字=delta）
-            push_wheel(((delta as u32 & 0xffff) << 16) as WPARAM, lparam);
+            push_wheel(((delta as u32 & 0xffff) << 16) as WPARAM, lparam, 2);
         } else if wp as u32 == WM_MBUTTONDOWN {
             MIDDLE_SEEN.fetch_add(1, Ordering::Relaxed);
         }
@@ -570,7 +590,12 @@ pub fn sample_edge_drag() -> DragTickResult {
         let mut mode = DRAG_MODE.load(Ordering::Relaxed);
         let mut hit = 0u8;
 
-        if ly >= top_end && ly <= bot_start {
+        // 光标在画布内时不判分隔条命中：画布边缘与分隔条
+        // ±10px 命中带重叠，旧版画布拖拽中光标扫过边缘会
+        // 高亮/抢占分隔条，布局跳变叠加画布平移闪烁。
+        // 已在分隔条拖拽中（mode!=0）不受影响，照常跟随。
+        let in_canvas = WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) && cursor_in_canvas(lx, ly);
+        if !in_canvas && ly >= top_end && ly <= bot_start {
             if (lx - (pad + lw + 4.0)).abs() <= 10.0 {
                 hit = 1;
             }

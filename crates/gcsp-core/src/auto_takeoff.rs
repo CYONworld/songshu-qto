@@ -34,7 +34,14 @@
 //!   ≤30mm 时归并该常用厚（如 270→250、320→300，等距取较小者），
 //!   远离常用厚保留原厚分组，两者均警告「待核对」；
 //! - 门窗规格宽按 50mm 模数归并（如 731→750、975/981→1000），
-//!   洞口面积按归并后规格宽计，行备注保留原宽。
+//!   洞口面积按归并后规格宽计，行备注保留原宽；
+//! - 洞口按挂载墙厚归组（beta.27）：`wall_thickness_m` 为挂载
+//!   墙厚，洞口只扣该墙厚组（无该组墙时不串扣其他组、警告
+//!   未扣）；`unmounted=true` 为明确未挂载到任何墙段（如外窗
+//!   未落墙），仍按樘计数但不扣墙体积/抹灰并警告；
+//! - 房间覆盖率自检（beta.27）：输入带图幅建筑面积估算时，
+//!   房间净面积合计占比 <60% 警告漏房间；房名噪声
+//!   （F/S/DT9/FM1 等编号）改「房间N」并警告。
 //!
 //! 防双入口重复计量：所有生成行备注统一带 [`AUTO_TAKEOFF_MARK`]；
 //! [`clear_auto_takeoff_rows`] 同时清理新标记与旧两入口标记
@@ -44,7 +51,9 @@
 use crate::door_window::{
     DoorWindowKind, normalize_spec_code, parse_door_window_code, spec_code_key,
 };
-use crate::rooms::{RoomLinkInput, build_room_rows};
+use crate::rooms::{
+    RoomCoverageCheck, RoomLinkInput, build_room_rows, check_room_coverage, is_room_name_noise,
+};
 use crate::{CalcRow, MeasureKind, MeasurementRecord, ProjectDoc, RowKind, Specialty};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -194,10 +203,16 @@ pub struct AutoDoorWindowInput {
     /// 樘数
     #[serde(default = "default_one_u32")]
     pub count: u32,
-    /// 所在墙厚（m）：洞口面积扣到该墙厚组；None = 扣默认墙厚组
-    /// （无此组时扣中心线最长组并在 warnings 明示）
+    /// 挂载墙厚（m）：洞口面积只扣该墙厚组；无该组墙时不串扣
+    /// 其他组、警告未扣。None = 未指明挂载墙厚（旧口径：扣默认
+    /// 墙厚组，无此组扣中心线最长组并在 warnings 明示）
     #[serde(default)]
     pub wall_thickness_m: Option<f64>,
+    /// 明确未挂载到任何墙段（beta.27，如外窗距墙过远/墙未识别）：
+    /// 仍按规格以樘计数，但洞口面积不扣墙体积/抹灰并警告复核。
+    /// 与 `wall_thickness_m=None`（未指明、旧口径推定归组）不同。
+    #[serde(default)]
+    pub unmounted: bool,
     #[serde(default)]
     pub layer: String,
     #[serde(default)]
@@ -220,6 +235,7 @@ impl AutoDoorWindowInput {
             height_m,
             count,
             wall_thickness_m: None,
+            unmounted: false,
             layer: String::new(),
             source_label: String::new(),
             spec_code: None,
@@ -229,6 +245,20 @@ impl AutoDoorWindowInput {
     pub fn with_spec_code(mut self, spec_code: impl Into<String>) -> Self {
         let code = normalize_spec_code(&spec_code.into());
         self.spec_code = if code.is_empty() { None } else { Some(code) };
+        self
+    }
+
+    /// 标挂载墙厚（m）：洞口只扣该墙厚组（墙网络挂载结果）。
+    pub fn with_mounted_wall_thickness(mut self, thickness_m: f64) -> Self {
+        self.wall_thickness_m = Some(thickness_m);
+        self.unmounted = false;
+        self
+    }
+
+    /// 标未挂载：不扣墙体积/抹灰（见 `unmounted` 字段）。
+    pub fn mark_unmounted(mut self) -> Self {
+        self.unmounted = true;
+        self.wall_thickness_m = None;
         self
     }
 
@@ -424,6 +454,11 @@ pub struct AutoTakeoffInput {
     pub door_windows: Vec<AutoDoorWindowInput>,
     #[serde(default)]
     pub rooms: Vec<AutoRoomInput>,
+    /// 图幅建筑面积估算（m²，如 cad 外墙包围盒面积）：房间覆盖率
+    /// 自检用，房间净面积合计占比 <60% 警告漏房间。None = 不自检
+    /// （不得拿图框面积冒充）。旧数据默认 None。
+    #[serde(default)]
+    pub estimated_building_area_m2: Option<f64>,
 }
 
 /// 生成结果：计算行树 + 量测量测（app 可直接落 doc；或用
@@ -446,6 +481,8 @@ pub struct AutoTakeoffOutput {
     pub door_window_count: u32,
     /// 需人工核对的提示（洞口超墙、洞口归组推定、无墙可扣等）
     pub warnings: Vec<String>,
+    /// 房间覆盖率自检结果（输入带建筑面积估算且有房间时有值）
+    pub room_coverage: Option<RoomCoverageCheck>,
     /// [`apply_auto_takeoff`] 清掉的旧自动行数（纯 build 时为 0）
     pub removed_old_rows: usize,
     /// 因人工覆盖/锁定保留的旧自动行数（纯 build 时为 0）
@@ -530,6 +567,9 @@ pub fn build_auto_takeoff(
         code_mismatch: bool,
         /// 归并前原宽（mm，去重）：与规格宽不同时行备注保留原宽
         original_widths_mm: Vec<i64>,
+        /// 本组未挂载樘数/洞口面积（不扣墙体积/抹灰，行备注明示）
+        unmounted_count: u32,
+        unmounted_area_m2: f64,
         layers: Vec<String>,
         sources: Vec<String>,
     }
@@ -538,6 +578,8 @@ pub fn build_auto_takeoff(
     let mut dw_groups: BTreeMap<(DoorWindowKind, i64, i64, String), DwGroup> = BTreeMap::new();
     // 洞口面积按目标墙厚 mm 归集；None 键 = 未指明所在墙厚，待墙分组后定组
     let mut opening_by_thickness: BTreeMap<Option<i64>, f64> = BTreeMap::new();
+    // 未挂载洞口合计（警告一次，不扣墙体积/抹灰）
+    let (mut unmounted_opening_count, mut unmounted_opening_area) = (0u32, 0.0f64);
     for (i, dw) in input.door_windows.iter().enumerate() {
         // 宽/高为 0 时按编号推算补齐（编号读表），仍无才报错
         let width_m = dw.effective_width_m();
@@ -587,10 +629,16 @@ pub fn build_auto_takeoff(
             spec_code: None,
             code_mismatch: false,
             original_widths_mm: Vec::new(),
+            unmounted_count: 0,
+            unmounted_area_m2: 0.0,
             layers: Vec::new(),
             sources: Vec::new(),
         });
         g.count += dw.count;
+        if dw.unmounted {
+            g.unmounted_count += dw.count;
+            g.unmounted_area_m2 += (spec_width_mm as f64 / 1000.0) * height_m * dw.count as f64;
+        }
         if g.spec_code.is_none() {
             g.spec_code = spec_code;
         }
@@ -601,19 +649,31 @@ pub fn build_auto_takeoff(
         }
         push_unique(&mut g.layers, dw.layer.trim());
         push_unique(&mut g.sources, dw.source_label.trim());
-        // 所在墙厚与墙段同口径归并，洞口才扣得到归并后的墙组
-        let opening_key = dw.wall_thickness_m.map(|t| {
-            let norm = normalize_wall_thickness_mm(mm(t));
-            push_thickness_note(&mut warnings, &mut thickness_notes_seen, &norm);
-            norm.group_mm
-        });
-        *opening_by_thickness.entry(opening_key).or_insert(0.0) +=
-            (spec_width_mm as f64 / 1000.0) * height_m * dw.count as f64;
+        // 洞口按挂载墙厚归组：挂载墙厚与墙段同口径归并，洞口
+        // 只扣该墙厚组；未挂载不进任何组（不扣墙体积/抹灰）
+        let opening_area = (spec_width_mm as f64 / 1000.0) * height_m * dw.count as f64;
+        if dw.unmounted {
+            unmounted_opening_count += dw.count;
+            unmounted_opening_area += opening_area;
+        } else {
+            let opening_key = dw.wall_thickness_m.map(|t| {
+                let norm = normalize_wall_thickness_mm(mm(t));
+                push_thickness_note(&mut warnings, &mut thickness_notes_seen, &norm);
+                norm.group_mm
+            });
+            *opening_by_thickness.entry(opening_key).or_insert(0.0) += opening_area;
+        }
         match dw.kind {
             DoorWindowKind::Door => out.door_count += dw.count,
             DoorWindowKind::Window => out.window_count += dw.count,
             DoorWindowKind::DoorWindow => out.door_window_count += dw.count,
         }
+    }
+
+    if unmounted_opening_count > 0 {
+        warnings.push(format!(
+            "未挂载门窗 {unmounted_opening_count} 樘（洞口面积 {unmounted_opening_area:.3}m²）未落到任何墙段，已按樘计数但不扣墙体积/抹灰，请核对墙识别或门窗位置"
+        ));
     }
 
     // ---------- 墙：按墙厚 mm 分组，中心线长合计 ----------
@@ -701,8 +761,10 @@ pub fn build_auto_takeoff(
         String::new()
     };
 
-    // 洞口归组：指明墙厚但无该组墙时并入未指明组并提示；未指明组扣
-    // 默认墙厚组，无此组扣中心线最长组（多组时提示人工核对）。
+    // 洞口归组：指明挂载墙厚但无该组墙时不串扣其他组（挂载
+    // 墙段未被识别/未勾选，串扣会扣错墙厚组体积与抹灰），警告
+    // 未扣；未指明组扣默认墙厚组，无此组扣中心线最长组（旧口径，
+    // 多组时提示人工核对）。
     let mut opening_for_wall: BTreeMap<i64, f64> = BTreeMap::new();
     let mut unassigned_opening = 0.0;
     for (key, area) in &opening_by_thickness {
@@ -712,9 +774,8 @@ pub fn build_auto_takeoff(
             }
             Some(t) => {
                 warnings.push(format!(
-                    "门窗洞口 {area:.3}m² 指明所在墙厚 {t}mm，但无该墙厚墙段，已改扣其他墙组，请核对"
+                    "门窗洞口 {area:.3}m² 挂载墙厚 {t}mm，但无该墙厚墙段，未扣墙体积/抹灰（不串扣其他墙组），请核对墙识别/勾选"
                 ));
-                unassigned_opening += area;
             }
             None => unassigned_opening += area,
         }
@@ -1204,6 +1265,14 @@ pub fn build_auto_takeoff(
                 .filter(|w| *w != w_mm)
                 .map(|w| format!("{w}mm"))
                 .collect();
+            let unmounted_txt = if g.unmounted_count > 0 {
+                format!(
+                    "；其中未挂载 {} 樘（洞口面积 {:.3}m²）未落到任何墙段，不扣墙体积/抹灰，请核对",
+                    g.unmounted_count, g.unmounted_area_m2
+                )
+            } else {
+                String::new()
+            };
             let width_merge_txt = if merged_originals.is_empty() {
                 String::new()
             } else {
@@ -1219,7 +1288,7 @@ pub fn build_auto_takeoff(
                 format!("{}[{}{code_txt}{spec}个数]", meas.id, kind.label()),
                 "樘",
                 format!(
-                    "{mark_prefix}；{} {code_txt}{spec} 共 {} 樘{src}；按规格以樘计量（不按面积结算）；洞口面积合计 {opening_area:.3}m² 仅供墙体/抹灰扣减{mismatch_txt}{width_merge_txt}",
+                    "{mark_prefix}；{} {code_txt}{spec} 共 {} 樘{src}；按规格以樘计量（不按面积结算）；洞口面积合计 {opening_area:.3}m² 仅供墙体/抹灰扣减{unmounted_txt}{mismatch_txt}{width_merge_txt}",
                     kind.label(),
                     g.count
                 ),
@@ -1230,6 +1299,10 @@ pub fn build_auto_takeoff(
                 Some(code) => format!("{}编号{code}，规格 {spec}，按樘计量", kind.label()),
                 None => format!("{}规格 {spec}，按樘计量", kind.label()),
             };
+            if g.unmounted_count > 0 {
+                row.item_feature
+                    .push_str(&format!("；未挂载{}樘不扣墙", g.unmounted_count));
+            }
             if g.code_mismatch {
                 row.item_feature.push_str("；编号与规格不一致待核对");
             }
@@ -1255,10 +1328,22 @@ pub fn build_auto_takeoff(
         ));
         let mut name_seen: BTreeMap<String, usize> = BTreeMap::new();
         for (i, room) in input.rooms.iter().enumerate() {
-            let name = room.name.trim();
-            if name.is_empty() {
+            let raw_name = room.name.trim();
+            if raw_name.is_empty() {
                 return Err(format!("第{}个房间名不能为空", i + 1));
             }
+            // 房名噪声（F/S/DT9/FM1 等编号）不是房名：改「房间N」
+            // 生成并警告，面积/周长照常计量（空间本身可能真实存在）
+            let renamed;
+            let name = if is_room_name_noise(raw_name) {
+                renamed = format!("房间{}", i + 1);
+                warnings.push(format!(
+                    "房间名「{raw_name}」疑似轴线/设备/门窗编号噪声，已改名为「{renamed}」生成，请核对房名"
+                ));
+                renamed.as_str()
+            } else {
+                raw_name
+            };
             check_positive(&format!("房间「{name}」面积"), room.area_m2)?;
             check_positive(&format!("房间「{name}」周长"), room.perimeter_m)?;
             check_non_negative(
@@ -1332,6 +1417,19 @@ pub fn build_auto_takeoff(
                 body.push(row);
                 out.item_count += 1;
             }
+        }
+    }
+
+    // 房间覆盖率自检：带建筑面积估算时房间净面积占比 <60% 警告
+    if let Some(estimate) = input.estimated_building_area_m2 {
+        check_positive("图幅建筑面积估算", estimate)?;
+        if !input.rooms.is_empty() {
+            let areas: Vec<f64> = input.rooms.iter().map(|r| r.area_m2).collect();
+            let coverage = check_room_coverage(&areas, Some(estimate));
+            if let Some(w) = &coverage.warning {
+                warnings.push(w.clone());
+            }
+            out.room_coverage = Some(coverage);
         }
     }
 
@@ -2454,5 +2552,136 @@ mod tests {
         .unwrap();
         assert!(params.storey_height_needs_parameter());
         assert!(params.default_wall_thickness_needs_parameter());
+    }
+
+    #[test]
+    fn openings_deduct_by_mounted_thickness_unmounted_not_deducted() {
+        // 240 外墙 20m、120 内墙 10m，层高 3m：
+        // 门挂 120 墙（1.89m² 只扣 120 组）、窗挂 240 墙（2.25m²
+        // 只扣 240 组）、未挂载外窗 3×1.5=4.5m² 不扣任何组
+        let mut input = gold_input();
+        input.walls = vec![
+            AutoWallInput::new(20.0, 0.24),
+            AutoWallInput::new(10.0, 0.12),
+        ];
+        input.door_windows = vec![
+            AutoDoorWindowInput::new(DoorWindowKind::Door, 0.9, 2.1, 1)
+                .with_mounted_wall_thickness(0.12),
+            AutoDoorWindowInput::new(DoorWindowKind::Window, 1.5, 1.5, 1)
+                .with_mounted_wall_thickness(0.24),
+            AutoDoorWindowInput::new(DoorWindowKind::Window, 3.0, 1.5, 1).mark_unmounted(),
+        ];
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        let out = apply_auto_takeoff(&mut doc, &input).unwrap();
+        // 体积：240 组 (60-2.25)×0.24=13.86；120 组 (30-1.89)×0.12=3.3732
+        // 未挂载外窗 4.5m² 若误扣任一组都会改变此值
+        assert!(
+            (out.wall_volume_m3 - (13.86 + 3.3732)).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        // 抹灰：240 组 (60-2.25)×2=115.5；120 组 (30-1.89)×2=56.22
+        let plaster = |t: &str| {
+            let row = doc
+                .rows
+                .iter()
+                .find(|r| r.name.contains("抹灰") && r.name.contains(t))
+                .unwrap();
+            eval_of(&doc, row)
+        };
+        assert!((plaster("240") - 115.5).abs() < 1e-9);
+        assert!((plaster("120") - 56.22).abs() < 1e-9);
+        // 未挂载窗仍按樘计数（窗共 2 樘）并警告/行备注明示
+        assert_eq!(out.window_count, 2);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("未挂载门窗 1 樘") && w.contains("不扣墙体积/抹灰")),
+            "{:?}",
+            out.warnings
+        );
+        let win_row = doc.rows.iter().find(|r| r.name == "窗 3000×1500").unwrap();
+        assert!(win_row.note.contains("未挂载 1 樘"), "{}", win_row.note);
+        assert_eq!(eval_of(&doc, win_row), 1.0);
+        // 洞口量测只有挂载两组，未挂载面积不进扣减量测
+        let opening_total: f64 = doc
+            .measurements
+            .iter()
+            .filter(|m| m.label.contains("洞口面积"))
+            .map(|m| m.raw_value)
+            .sum();
+        assert!(
+            (opening_total - (1.89 + 2.25)).abs() < 1e-9,
+            "{opening_total}"
+        );
+
+        // 挂载墙厚无对应墙组：不串扣其他组
+        let mut input = gold_input();
+        input.walls = vec![AutoWallInput::new(20.0, 0.24)];
+        input.door_windows = vec![
+            AutoDoorWindowInput::new(DoorWindowKind::Door, 0.9, 2.1, 1)
+                .with_mounted_wall_thickness(0.12),
+        ];
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        // 240 组毛体积 20×3×0.24=14.4，120 挂载门洞不串扣
+        assert!(
+            (out.wall_volume_m3 - 14.4).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("挂载墙厚 120mm") && w.contains("未扣")),
+            "{:?}",
+            out.warnings
+        );
+        // 旧 JSON 无 unmounted 字段默认 false（未指明口径不变）
+        let dw: AutoDoorWindowInput =
+            serde_json::from_str(r#"{"kind":"Window","width_m":1.5,"height_m":1.5,"count":1}"#)
+                .unwrap();
+        assert!(!dw.unmounted);
+    }
+
+    #[test]
+    fn room_coverage_warning_and_name_noise_in_takeoff() {
+        let mut input = gold_input();
+        input.rooms = vec![
+            AutoRoomInput::new("客厅", 25.0, 20.0),
+            AutoRoomInput::new("FM1", 10.0, 13.0),
+            AutoRoomInput::new("S", 1.33, 5.5),
+        ];
+        input.estimated_building_area_m2 = Some(100.0);
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        // 覆盖率 (25+10+1.33)/100=36.3% <60% 警告，数据层可读
+        let coverage = out.room_coverage.expect("应有覆盖率自检");
+        assert!((coverage.coverage_ratio.unwrap() - 0.3633).abs() < 1e-9);
+        assert!(coverage.warning.is_some());
+        assert!(
+            out.warnings.iter().any(|w| w.contains("房间覆盖率自检")),
+            "{:?}",
+            out.warnings
+        );
+        // 噪声房名改「房间N」生成，不出现 FM1/S 房间行
+        assert!(out.rows.iter().any(|r| r.name == "房间2地面"));
+        assert!(out.rows.iter().any(|r| r.name == "房间3地面"));
+        assert!(!out.rows.iter().any(|r| r.name.starts_with("FM1")));
+        assert!(
+            out.warnings
+                .iter()
+                .filter(|w| w.contains("编号噪声"))
+                .count()
+                == 2,
+            "{:?}",
+            out.warnings
+        );
+        // 覆盖率达标不警告；无估算不自检
+        input.estimated_building_area_m2 = Some(50.0);
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!(out.room_coverage.unwrap().warning.is_none());
+        input.estimated_building_area_m2 = None;
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!(out.room_coverage.is_none());
     }
 }

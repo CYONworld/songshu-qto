@@ -8,13 +8,14 @@ use gcsp_cad::{
     ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerAssignment,
     LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetKind, SheetScope, SheetScopeSource,
     UncertainItem, UnitSource, block_indices_near, build_demo_drawing, build_wall_network,
-    category_summaries, classify_layer_category, classify_sheet_kind, closed_region_refs,
-    count_blocks, detect_geometry_candidates_assigned, detect_room_faces, detect_sheet_frames,
-    filter_doc_to_scope, layer_bounds, load_cad_file, load_cad_file_typed, measure_closed_area_at,
-    measure_distance, nearest_closed_region, pad_bounds, parse_rebar_annotations,
-    preselect_assignments, rebar_unit_weight_kg_per_m, region_global_number,
-    render_cad_preview_png_with_blocks, scale_sanity_warnings, screen_to_world, snap_point,
-    uncertain_items, unclaimed_wall_primitives, view_transform,
+    category_summaries, check_room_coverage as cad_check_room_coverage, classify_layer_category,
+    classify_sheet_kind, closed_region_refs, count_blocks, detect_geometry_candidates_assigned,
+    detect_room_faces, detect_sheet_frames, filter_doc_to_scope, layer_bounds, load_cad_file,
+    load_cad_file_typed, measure_closed_area_at, measure_distance, nearest_closed_region,
+    pad_bounds, parse_rebar_annotations, preselect_assignments, rebar_unit_weight_kg_per_m,
+    region_global_number, render_cad_preview_png_with_blocks, scale_sanity_warnings,
+    screen_to_world, snap_point, storey_height_texts, uncertain_items, unclaimed_wall_primitives,
+    view_transform,
 };
 use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::templates::{
@@ -25,12 +26,14 @@ use gcsp_core::{
     AutoTakeoffParams, AutoWallInput, CalcRow, CustomTemplate, DoorWindowKind, EvalRowOutput,
     Issue, LayerAssignmentRecord, MappingRule, MeasureKind, MeasurementDiff, MeasurementRecord,
     ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing,
-    SheetScopeRecord, Specialty, SummaryDimension, SummaryEntry, WallDeductionOptions,
-    apply_auto_takeoff, apply_measurement_diff, build_room_rows, build_wall_deduction_formula,
-    builtin_constants, check_project, evaluate_tree, parse_door_window_schedule, summarize,
+    SheetScopeRecord, Specialty, StoreyHeightEntry, SummaryDimension, SummaryEntry,
+    WallDeductionOptions, apply_auto_takeoff, apply_measurement_diff, build_room_rows,
+    build_wall_deduction_formula, builtin_constants, check_project,
+    check_room_coverage as core_check_room_coverage, evaluate_tree, parse_door_window_schedule,
+    parse_floor_label, parse_storey_height_table, storey_height_candidates_for_floor, summarize,
     validate_mapping,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -68,8 +71,29 @@ const CAD_SETTLE_MS: u64 = 300;
 /// 不再无限放大。相对选定分幅/定位范围的倍率。
 const CAD_ZOOM_MIN: f64 = 0.2;
 const CAD_ZOOM_MAX: f64 = 20.0;
-const CAD_PREVIEW_W: u32 = 640;
-const CAD_PREVIEW_H: u32 = 400;
+/// beta.26 残余闪烁治理：停稳帧渲染 1280x800 + 抗锯齿（旧 640x400
+/// fast_preview 关抗锯齿，位图预览 GPU 平滑缩放与停稳帧锯齿/线宽
+/// 差异大，换帧明显跳变）。渲染在后台线程，交互中不渲染，
+/// 成本只落在停稳后单次换帧。
+const CAD_PREVIEW_W: u32 = 1280;
+const CAD_PREVIEW_H: u32 = 800;
+/// tray 中键平移活跃窗口：最近一次中键增量后此时间内视为交互中，
+/// 期间绝不全量渲染/换帧（旧版 tray 路径不设 cad_middle_drag，
+/// 拖拽中光标稍停一帧即触发全量渲染并中途换帧闪烁）。
+const CAD_MIDDLE_ACTIVE_MS: u64 = 280;
+/// 双缓冲后帧 ImageOpened 超时兜底：事件丢失时到期强制翻帧，
+/// 避免新帧永远藏在后缓冲不显示。
+const CAD_FRAME_OPEN_TIMEOUT_MS: u64 = 1500;
+
+/// 双缓冲预览帧：PNG 字节 + 渲染时的视图快照 (960 空间 scale, 中心)。
+/// 显示变换由「当前逻辑视图 vs 帧视图」现算仿射，任何时刻几何
+/// 精确对齐，换帧不清变换、不跳位。
+struct CadFrame {
+    seq: u64,
+    bytes: std::sync::Arc<[u8]>,
+    view: (f64, (f64, f64)),
+    staged_at: Instant,
+}
 /// 后台渲染结果队列：(序号, 结果路径/错误)。轮询线程发现结果后
 /// 唤醒 UI 换帧；旧帧在新帧显示后才删除（双缓冲）。
 static CAD_RENDER_RESULT: Mutex<Option<(u64, Result<PathBuf, String>)>> = Mutex::new(None);
@@ -94,6 +118,223 @@ const PARAM_PRESETS: [(&str, &str, &str, &str); 6] = [
     ("踢脚高", "0.15", "m", "踢脚线高度"),
     ("门宽", "0.9", "m", "房间踢脚/墙面扣门洞用"),
 ];
+
+/// beta.27 分幅楼层：单层或区间（如六至十一层平面图一幅代表多层）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeFloor {
+    Single(i32),
+    Range(i32, i32),
+}
+
+impl ScopeFloor {
+    fn label(self) -> String {
+        match self {
+            ScopeFloor::Single(f) if f < 0 => format!("地下{}层", -f),
+            ScopeFloor::Single(f) => format!("{f}F"),
+            ScopeFloor::Range(a, b) => format!("{a}-{b}F"),
+        }
+    }
+}
+
+/// 从一段文字里提取楼层提及：「六至十一层」「6-11F」「地下一层」
+/// 「6F」「六层」。只认明示楼层（层/F 锚点），裸数字不猜；
+/// 单层解析复用 core `parse_floor_label`。
+fn floor_mention_in_text(text: &str) -> Option<ScopeFloor> {
+    let t: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
+            '～' | '〜' | '—' | '–' | '－' => '~',
+            c => c,
+        })
+        .collect();
+    let chars: Vec<char> = t.chars().collect();
+    // 「B1」地下层（楼层框占位即此式）：B 前非字母数字、B 后数字
+    for (i, &c) in chars.iter().enumerate() {
+        if !matches!(c, 'B' | 'b')
+            || (i > 0 && chars[i - 1].is_ascii_alphanumeric())
+            || !chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
+        {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if chars.get(j).is_some_and(|n| n.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let num: String = chars[i + 1..j].iter().collect();
+        if let Ok(n) = num.parse::<i32>() {
+            if n > 0 && n <= 20 {
+                return Some(ScopeFloor::Single(-n));
+            }
+        }
+    }
+    // 「X层」锚点：取以「层」结尾的后缀（长优先，容「地下一层」
+    // 不被「一层」抢先），区间「A至B层/A~B层」先于单层判定
+    for (i, &c) in chars.iter().enumerate() {
+        if c != '层' {
+            continue;
+        }
+        let start_min = i.saturating_sub(10);
+        for start in start_min..=i {
+            let seg: String = chars[start..=i].iter().collect();
+            for sep in ["至", "到", "~", "-"] {
+                if let Some(pos) = seg.find(sep) {
+                    let (a_txt, b_txt) = (&seg[..pos], &seg[pos + sep.len()..]);
+                    if let (Some(a), Some(b)) = (parse_floor_label(a_txt), parse_floor_label(b_txt))
+                    {
+                        if a != b && (a - b).abs() <= 80 {
+                            return Some(ScopeFloor::Range(a.min(b), a.max(b)));
+                        }
+                    }
+                }
+            }
+        }
+        for start in start_min..i {
+            let seg: String = chars[start..=i].iter().collect();
+            if let Some(f) = parse_floor_label(&seg) {
+                return Some(ScopeFloor::Single(f));
+            }
+        }
+    }
+    // 「XF」锚点：6F / 6-11F / B1（地下）/ -1F
+    for (i, &c) in chars.iter().enumerate() {
+        if c != 'F' && c != 'f' {
+            continue;
+        }
+        if chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && chars[j - 1].is_ascii_digit() {
+            j -= 1;
+        }
+        if j == i {
+            continue;
+        }
+        let num: String = chars[j..i].iter().collect();
+        let Ok(b) = num.parse::<i32>() else { continue };
+        if b == 0 || b.abs() > 200 {
+            continue;
+        }
+        // 区间 6-11F / 6~11F
+        if j >= 2 && matches!(chars[j - 1], '-' | '~') {
+            let mut k = j - 1;
+            while k > 0 && chars[k - 1].is_ascii_digit() {
+                k -= 1;
+            }
+            if k < j - 1 {
+                let a_txt: String = chars[k..j - 1].iter().collect();
+                if let Ok(a) = a_txt.parse::<i32>() {
+                    if a != b && a > 0 && (a - b).abs() <= 80 {
+                        return Some(ScopeFloor::Range(a.min(b), a.max(b)));
+                    }
+                }
+            }
+            // -1F 地下
+            if chars[j - 1] == '-' && (j < 2 || !chars[j - 2].is_ascii_alphanumeric()) {
+                return Some(ScopeFloor::Single(-b));
+            }
+        }
+        // B1F 地下
+        if j >= 1 && matches!(chars[j - 1], 'B' | 'b') {
+            return Some(ScopeFloor::Single(-b));
+        }
+        return Some(ScopeFloor::Single(b));
+    }
+    None
+}
+
+/// 分幅楼层推断：优先用户填的分幅楼层；为空时看幅内图名文字
+/// （「六层平面图」式标题，注释/引用式提及不算图名）。图名给出
+/// 多个不同楼层时不猜，返回 None。
+fn infer_scope_floor(cad: &CadDocument, scope: &SheetScope) -> Option<(ScopeFloor, bool)> {
+    let floor_txt = scope.floor.trim();
+    if !floor_txt.is_empty() {
+        return floor_mention_in_text(floor_txt)
+            .or_else(|| parse_floor_label(floor_txt).map(ScopeFloor::Single))
+            .map(|f| (f, false));
+    }
+    let mut found: Vec<ScopeFloor> = Vec::new();
+    for item in cad.text_items.iter().filter(|t| scope.contains(t.x, t.y)) {
+        let text: String = item.text.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(plan_pos) = text.find("平面图").or_else(|| text.find("楼层平面")) else {
+            continue;
+        };
+        // 图名须靠前且非注释/引用句（同 sheet_scope 分类口径）
+        if text[..plan_pos].chars().count() > 12
+            || text.contains('见')
+            || text.contains('。')
+            || text.contains('；')
+            || text.contains(';')
+        {
+            continue;
+        }
+        if let Some(f) = floor_mention_in_text(&text[..plan_pos]) {
+            if !found.contains(&f) {
+                found.push(f);
+            }
+        }
+    }
+    match found.as_slice() {
+        [f] => Some((*f, true)),
+        _ => None,
+    }
+}
+
+/// 某分幅楼层的层高候选（去重）：区间取各层候选交集（整段同高
+/// 才预填）；楼层未知时只用通用/标准层条目。多个候选 = 多栋/
+/// 多表冲突，调用方提示用户按本栋选，不擅自取首个。
+fn storey_candidates(entries: &[StoreyHeightEntry], floor: Option<ScopeFloor>) -> Vec<f64> {
+    match floor {
+        Some(ScopeFloor::Single(f)) => storey_height_candidates_for_floor(entries, f),
+        Some(ScopeFloor::Range(a, b)) => {
+            let mut common = storey_height_candidates_for_floor(entries, a);
+            for f in (a + 1)..=b {
+                let cands = storey_height_candidates_for_floor(entries, f);
+                common.retain(|h| cands.iter().any(|c| (c - h).abs() < 0.001));
+                if common.is_empty() {
+                    break;
+                }
+            }
+            common
+        }
+        None => {
+            let mut out: Vec<f64> = Vec::new();
+            for e in entries
+                .iter()
+                .filter(|e| e.floor_from.is_none() && e.floor_to.is_none())
+            {
+                if let Some(h) = e.height_m {
+                    if !out.iter().any(|v| (v - h).abs() < 0.001) {
+                        out.push(h);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// 候选层高是否由标高差推导（非图纸明示，预填提示须明示）。
+fn storey_height_is_derived(
+    entries: &[StoreyHeightEntry],
+    floor: Option<ScopeFloor>,
+    height_m: f64,
+) -> bool {
+    entries.iter().any(|e| {
+        e.height_derived_from_elevation
+            && e.height_m.is_some_and(|h| (h - height_m).abs() < 0.001)
+            && match floor {
+                Some(ScopeFloor::Single(f)) => e.covers_floor(f),
+                Some(ScopeFloor::Range(a, b)) => e.covers_floor(a) && e.covers_floor(b),
+                None => e.floor_from.is_none(),
+            }
+    })
+}
 
 /// 导入诊断警告：天正/代理等不支持实体、或无几何时给出醒目提示与处理办法。
 /// 数据来自 gcsp-cad 的 ImportDiagnostics/uncertain_items，app 只负责展示。
@@ -443,6 +684,10 @@ enum AppMsg {
     CadPointerReleased(f64, f64),
     /// beta.23 指针移动事件合并：16ms 内重复移动丢弃（每帧最多一次）
     CadPointerCoalesced,
+    /// 双缓冲后帧解码完成（seq）：翻到前台显示，旧帧留作后缓冲
+    CadFrameOpened(u64),
+    /// 双缓冲后帧解码失败（seq）：丢弃后帧，继续显示旧帧
+    CadFrameFailed(u64),
     CadKey(CadKeyAction),
     SetCadCategoryFilter(Option<ComponentCategory>),
     CadShowFullBounds,
@@ -1324,7 +1569,18 @@ struct GcspApp {
     cad_zoom: f64,
     cad_pan_x: f64,
     cad_pan_y: f64,
-    cad_preview_path: Option<PathBuf>,
+    /// 双缓冲预览帧槽位 [0]/[1]：前台帧显示，后台帧 opacity=0
+    /// 预解码，ImageOpened 后才翻帧（旧版单 Image 换源，WinUI
+    /// 异步解码期间露底色闪空白，是停稳换帧闪烁主因）。
+    cad_frames: [Option<CadFrame>; 2],
+    cad_frame_front: usize,
+    /// 后缓冲中等待 ImageOpened 的帧序号
+    cad_frame_pending_open: Option<u64>,
+    /// 前台帧视图快照是否属于当前图纸（切图/导入后失效，
+    /// 旧图帧只作占位不做仿射变换，防旧图被新视图拉扯跳变）
+    cad_frame_view_valid: bool,
+    /// 后台渲染进行中帧的视图快照（完成时写入后缓冲帧）
+    cad_render_view: (f64, (f64, f64)),
     cad_render_seq: u64,
     /// 类别筛选（只看墙/只看柱…），None=全部
     cad_category_filter: Option<ComponentCategory>,
@@ -1337,15 +1593,18 @@ struct GcspApp {
     cad_hover: Option<(f64, f64, Instant)>,
     /// 中键拖拽平移状态 (上次x, 上次y)；左键留给拾取（评审 beta.17）
     cad_middle_drag: Option<(f64, f64)>,
-    /// 拖动位图偏移预览 DIP：拖动中只偏移已有预览图不重绘（防闪烁），松手清零全量渲染
-    cad_preview_offset: (f64, f64),
-    /// beta.21 滚轮位图缩放预览：相对已渲染位图的缩放倍率+光标锚点(画布DIP)；
-    /// 缩放中只变换已有位图不重绘PNG（防闪烁/跟手），停稳300ms后全量渲染清零
-    cad_preview_scale: f64,
-    cad_preview_anchor: (f64, f64),
+    /// beta.26 残余闪烁治理：预览变换不再存 offset/scale/anchor
+    /// 增量状态（旧版锚点随光标移动而改、scale 钳制 [0.2,20]
+    /// 与相对倍率不符，缩放中光标一动图像就跳）。变换在 view
+    /// 中由帧视图快照与当前逻辑视图现算仿射，恒精确对齐。
     cad_zoom_settle_at: Option<Instant>,
-    /// 上一帧预览PNG：新帧就绪后才删旧帧，避免Image源文件先删后建闪空白
-    cad_preview_old_path: Option<PathBuf>,
+    /// tray 中键平移活跃截止时刻（见 CAD_MIDDLE_ACTIVE_MS）
+    cad_middle_active_until: Option<Instant>,
+    /// 最近一次 WinUI 中键指针移动时刻：tray 中键增量与之去重，
+    /// 两路同时报同一拖拽时只走一路（旧版双路叠加平移跳变）
+    cad_last_middle_move: Option<Instant>,
+    /// 分隔条预览线状态栏文本节流时刻
+    cad_last_drag_preview_at: Option<Instant>,
     /// beta.23 后台渲染进行中的序号（None=空闲）；进行中再请求只记
     /// pending，完成后按最新状态补渲一帧（合并，不排队积压）
     cad_render_inflight: Option<u64>,
@@ -1437,6 +1696,13 @@ struct GcspApp {
     active_scope: Option<usize>,
     scope_floor_input: String,
     scope_height_input: String,
+    /// beta.27 层高表预填提示（预填了哪幅/冲突候选/未匹配），
+    /// 图纸页分幅栏下常显，不随状态栏文案被覆盖而丢失
+    storey_prefill_note: String,
+    /// beta.27 自动预填的分幅层高（分幅下标→预填值）：用户改楼层时
+    /// 若层高仍等于预填值可随新楼层重算，用户手改层高后移除记录
+    /// 不再覆盖；分幅清单重建/切图纸时清空（恢复的层高按手填对待）
+    storey_prefilled_heights: HashMap<usize, f64>,
     /// 分幅框选拖拽起点（世界坐标）
     scope_drag_start: Option<(f64, f64)>,
     /// beta.17 复核着色开关（默认开：类别着色+未认领墙线标红）
@@ -1794,6 +2060,169 @@ impl GcspApp {
             }
         }
         self.scope_drag_start = None;
+        // 恢复的分幅层高按手填对待，旧图纸的预填记录/提示不串幅
+        self.storey_prefilled_heights.clear();
+        self.storey_prefill_note.clear();
+    }
+
+    /// beta.27 层高预填：整图提取层高表（层高表常在说明/剖面幅，
+    /// 不裁平面幅），按分幅楼层（用户填的或幅内图名推断）预填
+    /// 分幅层高。单候选直接预填；多候选（多栋层高不同/多表冲突）
+    /// 不擅自取首个，提示按本栋在层高框填；用户手填的层高不覆盖，
+    /// 自动预填值在楼层变更后可重算。`only` 限定单幅（选幅/改
+    /// 楼层/算量前），None 为全部平面/未知幅（导入/自动分幅时）。
+    /// `fill_floor_from_title` 时图名推断的楼层一并填入分幅楼层。
+    /// 返回提示文案并存入 `storey_prefill_note` 常显。
+    fn prefill_storey_heights(
+        &mut self,
+        only: Option<usize>,
+        fill_floor_from_title: bool,
+    ) -> String {
+        let Some(cad) = self.cad_doc.clone() else {
+            return String::new();
+        };
+        // 整图提取：cad 按阅读顺序挑层高相关文字，core 解析层高表
+        let entries = parse_storey_height_table(&storey_height_texts(&cad));
+        if entries.is_empty() {
+            if only.is_none() {
+                self.storey_prefill_note.clear();
+            }
+            return String::new();
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if self.sheet_scopes.is_empty() {
+            // 整图一幅无分幅可预填：楼层取图纸楼层字段/整图图名，
+            // 单候选且工程参数「层高」缺失时补参数；参数已有值时
+            // 不自动改（改参数会影响已有公式联动），只提示核对
+            let drawing_floor = self
+                .active_drawing_idx
+                .and_then(|i| self.doc.drawings.get(i))
+                .map(|d| d.floor.trim().to_string())
+                .unwrap_or_default();
+            let floor = floor_mention_in_text(&drawing_floor)
+                .or_else(|| parse_floor_label(&drawing_floor).map(ScopeFloor::Single));
+            let cands = storey_candidates(&entries, floor);
+            let floor_txt = floor.map(|f| f.label()).unwrap_or_else(|| "通用".into());
+            match cands.as_slice() {
+                [h] => match self.doc.parameter_value("层高") {
+                    None => {
+                        let param = ProjectParameter::new("层高", *h, "m")
+                            .with_group("建筑")
+                            .with_note("由图纸层高表预填，请按本栋核对");
+                        if self.doc.upsert_parameter(param).is_ok() {
+                            self.is_dirty = true;
+                            notes.push(format!(
+                                "整图层高表检出{floor_txt}层高{h}m，已预填工程参数「层高」"
+                            ));
+                        }
+                    }
+                    Some(cur) if (cur - h).abs() >= 0.001 => notes.push(format!(
+                        "整图层高表检出{floor_txt}层高{h}m，与工程参数「层高」现值{cur}m不同，未自动改参数（避免影响已有公式），请核对后改参数或分幅填层高"
+                    )),
+                    _ => {}
+                },
+                [] => {}
+                many => notes.push(format!(
+                    "整图层高表{floor_txt}有多个候选层高{}m（多栋/多表冲突），未自动预填，请按本栋填工程参数「层高」或分幅层高",
+                    many.iter().map(|h| format!("{h}")).collect::<Vec<_>>().join("/")
+                )),
+            }
+            let note = notes.join("；");
+            self.storey_prefill_note = note.clone();
+            return note;
+        }
+        let indices: Vec<usize> = match only {
+            Some(i) if i < self.sheet_scopes.len() => vec![i],
+            Some(_) => Vec::new(),
+            None => (0..self.sheet_scopes.len()).collect(),
+        };
+        for i in indices {
+            let scope = self.sheet_scopes[i].clone();
+            if classify_sheet_kind(&cad, &scope).0 == SheetKind::Excluded {
+                continue;
+            }
+            let recorded = self.storey_prefilled_heights.get(&i).copied();
+            let refillable = scope.storey_height_m.is_none()
+                || recorded
+                    .is_some_and(|r| scope.storey_height_m.is_some_and(|h| (h - r).abs() < 0.001));
+            if !refillable {
+                continue;
+            }
+            let inferred = infer_scope_floor(&cad, &scope);
+            let floor = inferred.map(|(f, _)| f);
+            let cands = storey_candidates(&entries, floor);
+            let floor_txt = floor.map(|f| f.label()).unwrap_or_else(|| "通用".into());
+            match cands.as_slice() {
+                [h] => {
+                    let h = *h;
+                    let sc = &mut self.sheet_scopes[i];
+                    if fill_floor_from_title
+                        && sc.floor.trim().is_empty()
+                        && inferred.is_some_and(|(_, from_title)| from_title)
+                    {
+                        sc.floor = floor_txt.clone();
+                    }
+                    let changed = sc
+                        .storey_height_m
+                        .is_none_or(|cur| (cur - h).abs() >= 0.001);
+                    sc.storey_height_m = Some(h);
+                    self.storey_prefilled_heights.insert(i, h);
+                    if changed || only.is_some() {
+                        notes.push(format!(
+                            "「{}」{floor_txt}层高预填{h}m{}（整图层高表，可改）",
+                            scope.name,
+                            if storey_height_is_derived(&entries, floor, h) {
+                                "（由楼面标高差推导）"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                }
+                [] => {
+                    // 旧预填值与新楼层不匹配时清掉，不留过期层高
+                    if recorded.is_some() {
+                        self.sheet_scopes[i].storey_height_m = None;
+                        self.storey_prefilled_heights.remove(&i);
+                    }
+                    if floor.is_some() {
+                        notes.push(format!(
+                            "「{}」{floor_txt}在整图层高表（{}条）中无对应层高，请手填层高",
+                            scope.name,
+                            entries.len()
+                        ));
+                    }
+                }
+                many => {
+                    if recorded.is_some() {
+                        self.sheet_scopes[i].storey_height_m = None;
+                        self.storey_prefilled_heights.remove(&i);
+                    }
+                    notes.push(format!(
+                        "「{}」{floor_txt}层高有多个候选{}m（多栋层高不同/多表冲突），未自动预填，请按本栋在分幅层高框填",
+                        scope.name,
+                        many.iter().map(|h| format!("{h}")).collect::<Vec<_>>().join("/")
+                    ));
+                }
+            }
+        }
+        let note = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "层高表（整图检出{}条）：{}",
+                entries.len(),
+                notes.join("；")
+            )
+        };
+        // 单幅重算无新提示时保留导入时的全幅提示，不被清空
+        if only.is_none() || !note.is_empty() {
+            self.storey_prefill_note = note.clone();
+        }
+        if self.active_scope.is_some() {
+            self.sync_sheet_scopes_into_doc();
+        }
+        note
     }
 
     /// 导入后自动分幅并只选平面图幅：封面/说明/图例幅默认排除，
@@ -1805,7 +2234,13 @@ impl GcspApp {
         if self.sheet_scopes.is_empty() {
             self.sheet_scopes = detect_sheet_frames(&cad);
         }
+        // beta.27 导入/分幅即整图提取层高表，按分幅楼层预填层高
+        // （无分幅时走整图工程参数口径），冲突候选进常显提示
+        let storey_note = self.prefill_storey_heights(None, true);
         if self.sheet_scopes.is_empty() {
+            if !storey_note.is_empty() {
+                self.status_text = format!("{}；{storey_note}", self.status_text);
+            }
             return;
         }
         let kinds: Vec<SheetKind> = self
@@ -1821,11 +2256,22 @@ impl GcspApp {
             self.active_scope = Some(i);
             let excluded = kinds.iter().filter(|k| **k == SheetKind::Excluded).count();
             self.status_text = format!(
-                "已自动分幅 {} 幅，默认只算平面图幅「{}」（封面/说明/图例等排除 {} 幅，可在分幅栏改选）",
+                "已自动分幅 {} 幅，默认只算平面图幅「{}」（封面/说明/图例等排除 {} 幅，可在分幅栏改选）{}",
                 self.sheet_scopes.len(),
                 self.sheet_scopes[i].name,
-                excluded
+                excluded,
+                if storey_note.is_empty() {
+                    String::new()
+                } else {
+                    format!("；{storey_note}")
+                }
             );
+            // 楼层/层高输入框跟随选定分幅（含图名/层高表预填值）
+            self.scope_floor_input = self.sheet_scopes[i].floor.clone();
+            self.scope_height_input = self.sheet_scopes[i]
+                .storey_height_m
+                .map(|v| format!("{v}"))
+                .unwrap_or_default();
             self.sync_sheet_scopes_into_doc();
         }
     }
@@ -1910,6 +2356,7 @@ impl GcspApp {
                     self.cad_zoom = 1.0;
                     self.cad_pan_x = 0.0;
                     self.cad_pan_y = 0.0;
+                    self.cad_invalidate_frame_view();
                     self.refresh_cad_caches();
                     self.rerender_cad_preview();
                 }
@@ -2735,13 +3182,61 @@ impl GcspApp {
         }
     }
 
-    /// 拖拽平移：显示坐标增量 -> pan 分数（内容跟随光标）
+    /// 是否处于画布交互中（左键拖拽/中键平移/滚轮停稳等待）：
+    /// 交互中只变换已有位图，绝不全量渲染、绝不换帧、绝不更新
+    /// 悬停/吸附等状态文本（整树 diff 与文本跳变都是闪烁源）。
+    fn cad_interacting(&self) -> bool {
+        self.cad_drag.map(|d| d.4).unwrap_or(false)
+            || self.cad_middle_drag.is_some()
+            || self
+                .cad_middle_active_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false)
+            || self
+                .cad_zoom_settle_at
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false)
+    }
+
+    /// 视图变化统一登记：版本号+1（在途渲染帧过期丢弃）+
+    /// 记 pending（停稳/松手后单次补渲）。预览仿射由 view
+    /// 现算，不在此维护增量变换状态。
+    fn cad_view_changed(&mut self) {
+        self.cad_view_version = self.cad_view_version.wrapping_add(1);
+        self.cad_render_pending = true;
+    }
+
+    /// 视图变化并启动停稳计时（滚轮/键盘/按钮缩放平移共用）：
+    /// 连续操作重置计时，停稳 CAD_SETTLE_MS 后才全量渲染换帧。
+    fn cad_view_changed_settle(&mut self) {
+        self.cad_view_changed();
+        self.cad_zoom_settle_at = Some(Instant::now() + Duration::from_millis(CAD_SETTLE_MS));
+    }
+
+    /// 切图/导入/重导：旧帧快照失效（只作占位不仿射），
+    /// 在途旧图渲染帧按版本过期丢弃。
+    fn cad_invalidate_frame_view(&mut self) {
+        self.cad_frame_view_valid = false;
+        self.cad_frame_pending_open = None;
+        self.cad_view_changed();
+    }
+
+    /// 当前逻辑视图快照 (960 空间 scale, 世界中心)，与帧快照
+    /// 同口径，供预览仿射与渲染快照使用。
+    fn cad_current_view(&self) -> Option<(f64, (f64, f64))> {
+        let cad = self.cad_doc.as_ref()?;
+        let opts = self.cad_render_options_light();
+        Some(view_transform(cad, 960, 600, &opts))
+    }
+
+    /// 拖拽平移：显示坐标增量 -> pan 分数（内容跟随光标）。
+    /// 左键/WinUI 中键/tray 中键三路共用此换算（旧版 tray 路径
+    /// 用 dx/cv_w/zoom 近似，与位图偏移差 up to 79%，松手换帧
+    /// 图像大幅跳回，是中键拖拽残余闪烁主因）。
     fn cad_drag_pan(&mut self, dx_dip: f64, dy_dip: f64) {
         if dx_dip != 0.0 || dy_dip != 0.0 {
-            self.cad_view_version = self.cad_view_version.wrapping_add(1);
+            self.cad_view_changed();
         }
-        self.cad_preview_offset.0 += dx_dip;
-        self.cad_preview_offset.1 += dy_dip;
         let Some(cad) = &self.cad_doc else { return };
         let opts = self.cad_render_options_light();
         let (scale, _) = view_transform(cad, 960, 600, &opts);
@@ -2778,6 +3273,7 @@ impl GcspApp {
             self.cad_zoom = 1.0;
             self.cad_pan_x = 0.0;
             self.cad_pan_y = 0.0;
+            self.cad_view_changed();
         }
     }
 
@@ -2788,25 +3284,23 @@ impl GcspApp {
             self.cad_zoom = 1.0;
             self.cad_pan_x = 0.0;
             self.cad_pan_y = 0.0;
+            self.cad_view_changed();
         }
     }
 
-    /// beta.23 全量渲染根治：
-    /// - 拖拽/中键/滚轮缩放期间绝不全量重绘，只变换已有位图；
-    ///   请求记 pending，松手/停稳300ms后才渲。
-    /// - 渲染在后台线程（低清640x400快速版），UI 不阻塞；
-    /// - 双缓冲：旧帧继续显示（带预览变换对齐），新帧就绪才换
-    ///   Image 源并清变换，旧文件换帧后才删，不闪空白。
-    /// 闪烁源（旧版）：UI 线程同步渲染 PNG 阻塞消息泵 + Image 源
-    /// 文件反复更换/先删后建 + margin 布局变换逐帧重排。
+    /// beta.26 残余闪烁治理后的全量渲染：
+    /// - 交互中（拖拽/中键/滚轮停稳等待）绝不渲染，只变换位图；
+    ///   请求记 pending，松手/停稳后单次补渲。
+    /// - 后台线程渲染 1280x800 抗锯齿帧，UI 不阻塞；
+    /// - 完成帧进双缓冲后槽 opacity=0 预解码，ImageOpened 后
+    ///   才翻帧，解码期间前台旧帧（带精确仿射）继续显示，
+    ///   不露底色、不清变换、不跳位。
     fn rerender_cad_preview(&mut self) {
-        let interacting = self.cad_drag.map(|d| d.4).unwrap_or(false)
-            || self.cad_middle_drag.is_some()
-            || self
-                .cad_zoom_settle_at
-                .map(|t| Instant::now() < t)
-                .unwrap_or(false);
-        if interacting || self.cad_render_inflight.is_some() {
+        if self.cad_doc.is_none() {
+            self.cad_render_pending = false;
+            return;
+        }
+        if self.cad_interacting() || self.cad_render_inflight.is_some() {
             self.cad_render_pending = true;
             return;
         }
@@ -2819,12 +3313,16 @@ impl GcspApp {
         let seq = self.cad_render_seq;
         self.cad_render_inflight = Some(seq);
         self.cad_render_version = self.cad_view_version;
+        self.cad_render_view = self.cad_current_view().unwrap_or((1.0, (0.0, 0.0)));
         let cache_dir = std::env::temp_dir().join("squirrel_qty_cad");
         let _ = std::fs::create_dir_all(&cache_dir);
-        // 双缓冲唯一文件名：不覆盖正在显示的帧，也不撞 Image URI 缓存
+        // 唯一文件名：不覆盖在途帧，也不撞 Image URI 缓存；
+        // 完成后读入内存字节即删文件，显示走 EncodedImage。
         let out_png = cache_dir.join(format!("cad_preview_{seq}.png"));
         let mut opts = self.cad_render_options();
-        opts.fast_preview = true; // 低清快速版：关抗锯齿/降弧段
+        // 停稳帧抗锯齿全开：与位图预览的平滑缩放观感接近，
+        // 换帧不再锯齿/线宽跳变（旧版 fast_preview=true）。
+        opts.fast_preview = false;
         let excluded = self.cad_excluded_blocks.clone();
         let show_markers = self.cad_tool == CadTool::BlockExclude;
         std::thread::spawn(move || {
@@ -2844,31 +3342,31 @@ impl GcspApp {
         });
     }
 
-    /// 后台渲染完成换帧（DragPollTick 调用）：新帧显示后才删旧帧
-    /// 文件并清预览变换；有 pending 请求按最新状态补渲一帧。
+    /// 后台渲染完成处理（DragPollTick 在应用本帧输入之后调用，
+    /// 本帧滚轮/平移已登记版本，过期帧在此被识别丢弃，不会
+    /// 先换帧再被输入拉走造成一帧跳变）：
+    /// - 版本过期（渲染期间视图已变）或已被 pending 请求取代：
+    ///   丢弃本帧不换帧，只按最新状态补渲一帧——停稳后单次换帧，
+    ///   不出现中间帧闪现后又被下一帧替换的双闪。
+    /// - 否则进后缓冲预解码，ImageOpened 后翻帧。
     fn poll_cad_render_result(&mut self) {
         let result = CAD_RENDER_RESULT.lock().ok().and_then(|mut g| g.take());
         let Some((seq, r)) = result else { return };
         if self.cad_render_inflight != Some(seq) {
-            return; // 过期帧丢弃
-        }
-        self.cad_render_inflight = None;
-        // beta.25 过期帧丢弃：渲染期间 zoom/pan 已变（拖拽/滚轮
-        // 中途），这帧与当前逻辑视图不一致，换上会清预览变换使
-        // 图像跳回旧位置（拖拽闪烁）。删文件、记 pending，交互
-        // 结束/停稳后按最新视图补渲；预览变换保持不动。
-        if self.cad_render_version != self.cad_view_version {
             if let Ok(path) = r {
                 let _ = std::fs::remove_file(path);
             }
-            self.cad_render_pending = true;
-            let interacting = self.cad_drag.map(|d| d.4).unwrap_or(false)
-                || self.cad_middle_drag.is_some()
-                || self
-                    .cad_zoom_settle_at
-                    .map(|t| Instant::now() < t)
-                    .unwrap_or(false);
-            if !interacting {
+            return; // 过期帧丢弃
+        }
+        self.cad_render_inflight = None;
+        let stale = self.cad_render_version != self.cad_view_version;
+        if stale || self.cad_render_pending {
+            if let Ok(path) = r {
+                let _ = std::fs::remove_file(path);
+            }
+            if self.cad_interacting() {
+                self.cad_render_pending = true;
+            } else {
                 self.cad_render_pending = false;
                 self.rerender_cad_preview();
             }
@@ -2876,27 +3374,45 @@ impl GcspApp {
         }
         match r {
             Ok(path) => {
-                let old = self.cad_preview_path.replace(path);
-                self.cad_preview_scale = 1.0;
-                self.cad_preview_offset = (0.0, 0.0);
-                // 旧帧文件在新帧已换上后删除
-                if let Some(old) = old {
-                    if Some(&old) != self.cad_preview_path.as_ref() {
-                        let _ = std::fs::remove_file(old);
-                    }
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                let _ = std::fs::remove_file(&path);
+                if bytes.is_empty() {
+                    self.status_text = "图纸预览渲染失败（空帧），继续显示上一帧".into();
+                    return;
                 }
-                self.cad_preview_old_path = None;
+                let back = 1 - self.cad_frame_front;
+                self.cad_frames[back] = Some(CadFrame {
+                    seq,
+                    bytes: std::sync::Arc::from(bytes.into_boxed_slice()),
+                    view: self.cad_render_view,
+                    staged_at: Instant::now(),
+                });
+                self.cad_frame_pending_open = Some(seq);
+                // 首帧无前台可显示时直接翻帧（占位文字下无闪烁问题，
+                // 且避免 opacity=0 帧在无前台时迟迟不触发 opened）
+                if self.cad_frames[self.cad_frame_front].is_none() {
+                    self.cad_frame_front = back;
+                    self.cad_frame_pending_open = None;
+                    self.cad_frame_view_valid = true;
+                }
             }
             Err(e) => {
+                // 渲染失败保留旧帧与预览变换，不清变换跳回
                 self.status_text = e;
-                self.cad_preview_scale = 1.0;
-                self.cad_preview_offset = (0.0, 0.0);
             }
         }
-        if self.cad_render_pending {
-            self.cad_render_pending = false;
-            // 仍在交互中则 rerender 内部会再记 pending，不强渲
-            self.rerender_cad_preview();
+    }
+
+    /// 双缓冲翻帧（ImageOpened / 超时兜底共用）：后帧已解码，
+    /// 只翻 opacity 前后台，几何由仿射现算恒对齐。
+    fn promote_cad_frame(&mut self, seq: u64) {
+        let back = 1 - self.cad_frame_front;
+        if self.cad_frame_pending_open == Some(seq)
+            && self.cad_frames[back].as_ref().map(|f| f.seq) == Some(seq)
+        {
+            self.cad_frame_front = back;
+            self.cad_frame_pending_open = None;
+            self.cad_frame_view_valid = true;
         }
     }
 
@@ -2944,9 +3460,7 @@ impl GcspApp {
                 .unwrap_or_else(|| cad.effective_view_bounds());
             (w.0, w.1, base)
         };
-        let old_zoom = self.cad_zoom;
         self.cad_zoom = (self.cad_zoom * factor).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
-        self.cad_view_version = self.cad_view_version.wrapping_add(1);
         // 反算 pan 使 (wx,wy) 仍落在光标像素处
         let scale = {
             let Some(cad) = self.cad_doc.as_ref() else {
@@ -2963,18 +3477,10 @@ impl GcspApp {
             self.cad_pan_x = (cx_needed - (base.0 + base.2) * 0.5) / span_x;
             self.cad_pan_y = (cy_needed - (base.1 + base.3) * 0.5) / span_y;
         }
-        // beta.21：缩放中只变换已有位图（scale+锚点），不重绘PNG；
-        // 停稳300ms由轮询唤醒全量渲染。逻辑zoom/pan已更新，拾取准确。
-        let eff_factor = if old_zoom > 0.0 {
-            self.cad_zoom / old_zoom
-        } else {
-            1.0
-        };
-        self.cad_preview_scale =
-            (self.cad_preview_scale * eff_factor).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
-        self.cad_preview_anchor = (sx, sy);
-        self.cad_zoom_settle_at = Some(Instant::now() + Duration::from_millis(CAD_SETTLE_MS)); // 连续滚轮重置计时
-        // 缩放中不逐帧改状态栏文本（减少整树 diff），停稳后由渲染换帧
+        // 缩放中只变换已有位图：仿射由帧快照与逻辑视图现算，
+        // 光标移动/连续滚动都不跳；停稳300ms单次全量渲染换帧。
+        // 缩放中不逐帧改状态栏文本（减少整树 diff）。
+        self.cad_view_changed_settle();
     }
 
     /// 画布快捷键动作（钩子截获与画布焦点两路共用）
@@ -3010,8 +3516,14 @@ impl GcspApp {
                 self.status_text = "已取消当前工具（Esc），回到拾取".into();
             }
         }
-        self.cad_view_version = self.cad_view_version.wrapping_add(1);
-        self.rerender_cad_preview();
+        if matches!(action, CadKeyAction::Cancel) {
+            self.cad_view_changed();
+            self.rerender_cad_preview();
+        } else {
+            // 键盘缩放/平移与滚轮同路：只变换位图+停稳单次换帧
+            // （旧版每键重复即全量渲染，连按时逐帧换帧闪烁）
+            self.cad_view_changed_settle();
+        }
     }
 
     /// 中键双击/F：适应窗口（主体范围）
@@ -3415,6 +3927,12 @@ impl GcspApp {
     /// 两套标记行由 core 一并清理，两个入口合并防重复计量。
     fn generate_auto_rows(&mut self, selected: &[GeoCandidate]) {
         let d_id: String = self.active_drawing_id();
+        // beta.27 算量前按选定分幅楼层整图层高表预填层高（导入后
+        // 改过楼层/恢复旧工程也生效；冲突候选只提示不预填）
+        let storey_note = match self.active_scope {
+            Some(i) => self.prefill_storey_heights(Some(i), false),
+            None => String::new(),
+        };
         let Some((cad, scope)) = self.scoped_cad() else {
             self.status_text = "请先导入图纸，再自动算量".into();
             return;
@@ -3489,6 +4007,23 @@ impl GcspApp {
             .collect();
         let storey_h: f64 = input.params.storey_height_m;
         let network = build_wall_network(&cad, &walls_sel, &openings_sel, &columns_sel, storey_h);
+        // beta.27 洞口挂载回填：source_index 精确对应 openings_sel
+        // 下标，挂载墙厚/未挂载状态回填到门窗输入（洞口只扣挂载
+        // 墙厚组、未挂载不扣墙体积/抹灰仍按樘计数），不靠中心点猜
+        let mut mount_of: HashMap<usize, Option<f64>> = HashMap::new();
+        for seg in &network.segments {
+            for o in &seg.openings {
+                if let Some(i) = o.source_index {
+                    mount_of.insert(i, Some(o.wall_thickness_m.unwrap_or(seg.thickness_m)));
+                }
+            }
+        }
+        for o in &network.unmounted_openings {
+            if let Some(i) = o.source_index {
+                mount_of.insert(i, None);
+            }
+        }
+        let (mut mounted_dw, mut unmounted_dw) = (0usize, 0usize);
         if network.segments.is_empty() {
             for c in &walls_sel {
                 let mut w = AutoWallInput::new(c.length_m, c.width_m);
@@ -3545,7 +4080,7 @@ impl GcspApp {
                 .map(|t| t.text.clone())
                 .collect::<Vec<String>>(),
         );
-        for c in &openings_sel {
+        for (oi, c) in openings_sel.iter().enumerate() {
             let (kind, hname, hdef) = if c.kind == GeoKind::Door {
                 (DoorWindowKind::Door, "门高", 2.1)
             } else {
@@ -3584,6 +4119,19 @@ impl GcspApp {
             if let Some(code) = &c.spec_code {
                 dw = dw.with_spec_code(code.clone());
             }
+            dw = match mount_of.get(&oi) {
+                Some(Some(t)) => {
+                    mounted_dw += 1;
+                    dw.with_mounted_wall_thickness(*t)
+                }
+                Some(None) => {
+                    unmounted_dw += 1;
+                    dw.mark_unmounted()
+                }
+                // 网络未返回该洞口（旧数据无 source_index）：保持
+                // 未指明口径，core 扣默认墙厚组并在警告明示
+                None => dw,
+            };
             input.door_windows.push(dw);
         }
         // 梁：几何识别暂不判梁，取梁图层汇总长（梁线多为双线，
@@ -3602,6 +4150,13 @@ impl GcspApp {
         // beta.19 评审：房间洞口面积按每间实际相邻门窗算，
         // 不再每间扣全图门窗（旧 opening_total 扣每一间）
         let faces = detect_room_faces(&cad, &walls_sel, &openings_sel);
+        // beta.27 房间覆盖率自检：cad 以最大墙簇包围盒估算图幅
+        // 建筑面积（不拿图框面积冒充），传 core 做覆盖率警告；
+        // 估算口径与覆盖率在状态栏明示（见下方 coverage_note）
+        let coverage = cad_check_room_coverage(&cad, &faces, &walls_sel);
+        input.estimated_building_area_m2 = coverage
+            .estimated_building_area_m2
+            .filter(|a| a.is_finite() && *a > 0.0);
         if !faces.is_empty() {
             for f in &faces {
                 let mut r = AutoRoomInput::new(f.name.clone(), f.net_area_m2, f.net_perimeter_m);
@@ -3668,6 +4223,11 @@ impl GcspApp {
                 }
             }
         }
+        // 覆盖率按实际入表房间算（求面为空走图层闭合环回退时
+        // cad 报告的房间数为 0，不能拿它判覆盖率）
+        let room_areas: Vec<f64> = input.rooms.iter().map(|r| r.area_m2).collect();
+        let coverage_check =
+            core_check_room_coverage(&room_areas, input.estimated_building_area_m2);
         let wall_seg_count: usize = input.walls.len();
         let wall_centerline_m: f64 = input.walls.iter().map(|w| w.centerline_length_m).sum();
         if input.walls.is_empty()
@@ -3695,13 +4255,52 @@ impl GcspApp {
                 self.recalc_cache();
                 self.load_row_into_draft(start);
                 self.is_dirty = true;
+                // beta.27 覆盖率显示：core 警告已含覆盖率时不重复，
+                // 无房间/回退房间时 core 不判，补 cad 覆盖率警告
+                let coverage_note = match (
+                    coverage_check.estimated_building_area_m2,
+                    coverage_check.coverage_ratio,
+                ) {
+                    (Some(est), Some(ratio)) => {
+                        let warn = match &coverage_check.warning {
+                            Some(w) if !out.warnings.iter().any(|x| x.contains("房间覆盖率")) =>
+                            {
+                                format!("；⚠{w}")
+                            }
+                            _ => String::new(),
+                        };
+                        format!(
+                            "；房间覆盖率 {:.1}%（房间净面积 {:.2}m²/{}间，图幅建筑面积估算 {:.2}m²，{}）{warn}",
+                            ratio * 100.0,
+                            coverage_check.room_net_area_m2,
+                            coverage_check.room_count,
+                            est,
+                            coverage.estimate_basis
+                        )
+                    }
+                    _ => String::new(),
+                };
+                let mount_note = if mounted_dw + unmounted_dw > 0 {
+                    format!(
+                        "；门窗挂载墙段 {mounted_dw} 樘（洞口只扣挂载墙厚组）{}",
+                        if unmounted_dw > 0 {
+                            format!(
+                                "、未挂载 {unmounted_dw} 樘（未落到墙段，不扣墙体积/抹灰，请核对墙识别）"
+                            )
+                        } else {
+                            String::new()
+                        }
+                    )
+                } else {
+                    String::new()
+                };
                 self.status_text = format!(
-                    "自动算量已生成 {} 项（砌体墙 {} 段、中心线 {:.2}m、墙体积 {:.2}m³ 按墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}{}",
+                    "自动算量已生成 {} 项（砌体墙 {} 段、中心线 {:.2}m、墙体积 {:.2}m³ 按墙厚分组扣洞口、门窗 {} 樘按规格、旧双入口行清理 {} 行{}）；墙长来自中心线不再用图层总长，梁长为图层汇总/2 近似、门窗高为参数/占位，请逐行核对{}{}{}{}{}",
                     out.item_count,
                     wall_seg_count,
                     wall_centerline_m,
                     out.wall_volume_m3,
-                    out.door_window_count,
+                    out.door_count + out.window_count + out.door_window_count,
                     out.removed_old_rows,
                     if out.retained_manual_rows > 0 {
                         format!(
@@ -3720,11 +4319,25 @@ impl GcspApp {
                         String::new()
                     } else {
                         format!("；警告：{}", out.warnings.join("；"))
+                    },
+                    mount_note,
+                    coverage_note,
+                    if storey_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；{storey_note}")
                     }
                 );
             }
             Err(e) => {
-                self.status_text = format!("自动算量失败，未改动计算书：{e}");
+                self.status_text = format!(
+                    "自动算量失败，未改动计算书：{e}{}",
+                    if storey_note.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；{storey_note}")
+                    }
+                );
             }
         }
     }
@@ -3920,7 +4533,11 @@ impl Component for GcspApp {
             cad_zoom: 1.0,
             cad_pan_x: 0.0,
             cad_pan_y: 0.0,
-            cad_preview_path: None,
+            cad_frames: [None, None],
+            cad_frame_front: 0,
+            cad_frame_pending_open: None,
+            cad_frame_view_valid: false,
+            cad_render_view: (1.0, (0.0, 0.0)),
             cad_render_seq: 0,
             cad_category_filter: None,
             cad_drag: None,
@@ -3928,11 +4545,10 @@ impl Component for GcspApp {
             cad_render_pending: false,
             cad_hover: None,
             cad_middle_drag: None,
-            cad_preview_offset: (0.0, 0.0),
-            cad_preview_scale: 1.0,
-            cad_preview_anchor: (0.0, 0.0),
             cad_zoom_settle_at: None,
-            cad_preview_old_path: None,
+            cad_middle_active_until: None,
+            cad_last_middle_move: None,
+            cad_last_drag_preview_at: None,
             cad_render_inflight: None,
             cad_view_version: 0,
             cad_render_version: 0,
@@ -3981,6 +4597,8 @@ impl Component for GcspApp {
             active_scope: None,
             scope_floor_input: String::new(),
             scope_height_input: String::new(),
+            storey_prefill_note: String::new(),
+            storey_prefilled_heights: HashMap::new(),
             scope_drag_start: None,
             review_coloring: true,
             cad_side_tab: CadSideTab::Layers,
@@ -4045,7 +4663,17 @@ impl Component for GcspApp {
                             );
                         }
                     } else {
-                        self.drag_preview = Some((tick.active_mode, lw, rw, pct, dh));
+                        // 状态栏预览线文本节流 50ms：逐帧改文本触发
+                        // 整树 diff/状态栏重排，是拖拽闪烁源之一；
+                        // 松手 finished 上面分支即时应用不受节流。
+                        let due = self
+                            .cad_last_drag_preview_at
+                            .map(|t| t.elapsed() >= Duration::from_millis(50))
+                            .unwrap_or(true);
+                        if due {
+                            self.cad_last_drag_preview_at = Some(Instant::now());
+                            self.drag_preview = Some((tick.active_mode, lw, rw, pct, dh));
+                        }
                     }
                     fast = !finished;
                 } else if tick.active_mode == 0 && self.drag_preview.is_some() {
@@ -4058,43 +4686,36 @@ impl Component for GcspApp {
                         self.show_settings || self.show_new_proj_bar,
                     );
                 }
-                if tick.client_w_dip > 0.0 {
+                if tick.client_w_dip > 0.0
+                    && ((tick.client_w_dip - self.client_size_dip.0).abs() >= 1.0
+                        || (tick.client_h_dip - self.client_size_dip.1).abs() >= 1.0)
+                {
                     self.client_size_dip = (tick.client_w_dip, tick.client_h_dip);
                 }
                 // 钩子重试安装：启动时窗口未就绪也不永久失效
                 tray::install_tray_hook_on_ui();
-                // beta.23 后台渲染完成双缓冲换帧
-                self.poll_cad_render_result();
-                if tick.settle_due
-                    && self
-                        .cad_zoom_settle_at
-                        .map(|t| Instant::now() >= t)
-                        .unwrap_or(false)
-                {
-                    self.cad_zoom_settle_at = None;
-                    // 不清预览变换：旧帧带变换继续显示，新帧换上才清
-                    self.rerender_cad_preview(); // 停稳300ms全量渲染
-                }
-                if tick.middle_pan.is_none()
-                    && self.cad_preview_offset != (0.0, 0.0)
-                    && self.cad_middle_drag.is_none()
-                    && self.cad_drag.is_none()
-                    && self.cad_render_inflight.is_none()
-                    && self.cad_zoom_settle_at.is_none()
-                {
-                    self.rerender_cad_preview(); // 松手完整渲染（变换换帧时清）
-                }
+                // beta.26 竞态治理：先应用本帧输入（中键/滚轮/键盘
+                // 登记视图版本），再处理渲染完成/停稳。旧顺序先
+                // 换帧清变换、再应用同帧输入，图像先跳回旧位置
+                // 一帧再被拉走；先停稳渲染、再应用同帧滚轮则刚
+                // 启动的渲染立即过期，双渲染双换帧。
                 if let Some((dx, dy, _)) = tick.middle_pan {
-                    if self.tab == WorkspaceTab::Cad
-                        && self.cad_doc.is_some()
-                        && (dx != 0.0 || dy != 0.0)
-                    {
-                        let cv_w = self.eff_canvas_w().max(1.0);
-                        self.cad_pan_x -= dx / cv_w / self.cad_zoom.max(0.05);
-                        self.cad_pan_y += dy / (cv_w * 0.625) / self.cad_zoom.max(0.05);
-                        self.cad_preview_offset.0 += dx;
-                        self.cad_preview_offset.1 += dy; // 位图偏移，不重绘/不改状态栏
-                        self.cad_view_version = self.cad_view_version.wrapping_add(1);
+                    if self.tab == WorkspaceTab::Cad && self.cad_doc.is_some() {
+                        // 与 WinUI 中键指针路去重：近期 WinUI 已报
+                        // 移动时 tray 增量是同一拖拽的重复报告，
+                        // 只刷新活跃窗口不叠加平移。
+                        let winui_active = self.cad_middle_drag.is_some()
+                            && self
+                                .cad_last_middle_move
+                                .map(|t| t.elapsed() < Duration::from_millis(120))
+                                .unwrap_or(false);
+                        self.cad_middle_active_until =
+                            Some(Instant::now() + Duration::from_millis(CAD_MIDDLE_ACTIVE_MS));
+                        if !winui_active && (dx != 0.0 || dy != 0.0) {
+                            // 与左键拖拽同一换算，位图仿射与逻辑
+                            // pan 恒一致，松手换帧不跳回
+                            self.cad_drag_pan(dx, dy);
+                        }
                     }
                 }
                 if let Some((delta, cx, cy)) = tick.wheel {
@@ -4110,9 +4731,57 @@ impl Component for GcspApp {
                         }
                     }
                 }
-                let settle_in = self
+                // 后台渲染完成：过期/被取代帧丢弃，新帧进后缓冲预解码
+                self.poll_cad_render_result();
+                // 后帧 ImageOpened 超时兜底翻帧
+                if let Some(seq) = self.cad_frame_pending_open {
+                    let back = 1 - self.cad_frame_front;
+                    let overdue = self.cad_frames[back]
+                        .as_ref()
+                        .map(|f| {
+                            f.seq == seq
+                                && f.staged_at.elapsed()
+                                    >= Duration::from_millis(CAD_FRAME_OPEN_TIMEOUT_MS)
+                        })
+                        .unwrap_or(false);
+                    if overdue {
+                        self.promote_cad_frame(seq);
+                    }
+                }
+                if self
                     .cad_zoom_settle_at
-                    .map(|t| t.saturating_duration_since(Instant::now()));
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(false)
+                {
+                    self.cad_zoom_settle_at = None;
+                }
+                // 停稳/松手后单次补渲：pending 且已不交互才渲染
+                // （滚轮停稳、中键活跃窗口过期、内容变更积压共用）
+                if self.cad_render_pending
+                    && !self.cad_interacting()
+                    && self.cad_render_inflight.is_none()
+                {
+                    self.rerender_cad_preview();
+                }
+                // 唤醒时刻取最近者：滚轮停稳 / 中键活跃过期 /
+                // 后帧翻帧超时，保证无新输入也能完成补渲与翻帧
+                let now = Instant::now();
+                let settle_in = [
+                    self.cad_zoom_settle_at,
+                    self.cad_middle_active_until,
+                    self.cad_frame_pending_open.and_then(|seq| {
+                        let back = 1 - self.cad_frame_front;
+                        self.cad_frames[back].as_ref().and_then(|f| {
+                            (f.seq == seq).then(|| {
+                                f.staged_at + Duration::from_millis(CAD_FRAME_OPEN_TIMEOUT_MS)
+                            })
+                        })
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|t| t.saturating_duration_since(now))
+                .min();
                 Self::schedule_drag_poll_settle(
                     context,
                     fast,
@@ -4636,25 +5305,55 @@ impl Component for GcspApp {
                 Some(cad) => {
                     let scopes = detect_sheet_frames(cad);
                     if scopes.is_empty() {
-                        self.status_text = "自动分幅：未检出图框且图元为一簇（整图一幅）；多层平面并排时可用「分幅框选」工具手动框选".into();
+                        // 整图一幅也整图提取层高表预填/提示冲突候选
+                        let storey_note = self.prefill_storey_heights(None, true);
+                        self.status_text = format!(
+                            "自动分幅：未检出图框且图元为一簇（整图一幅）；多层平面并排时可用「分幅框选」工具手动框选{}",
+                            if storey_note.is_empty() {
+                                String::new()
+                            } else {
+                                format!("；{storey_note}")
+                            }
+                        );
                     } else {
                         let desc: Vec<String> = scopes
                             .iter()
                             .map(|sc| format!("{}({})", sc.name, sc.source.label()))
                             .collect();
                         self.sheet_scopes = scopes;
+                        // 新分幅清单：旧预填记录作废，auto_select 内
+                        // 整图提取层高表按分幅楼层重新预填
+                        self.storey_prefilled_heights.clear();
+                        self.active_scope = None;
                         self.auto_select_plan_scope();
-                        self.scope_floor_input.clear();
-                        self.scope_height_input.clear();
+                        // 输入框跟随选定分幅的楼层/预填层高，不再清空
+                        match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+                            Some(sc) => {
+                                self.scope_floor_input = sc.floor.clone();
+                                self.scope_height_input = sc
+                                    .storey_height_m
+                                    .map(|v| format!("{v}"))
+                                    .unwrap_or_default();
+                            }
+                            None => {
+                                self.scope_floor_input.clear();
+                                self.scope_height_input.clear();
+                            }
+                        }
                         // 分幅随图纸存入工程，保存 .gcsp 后重开不需重新分幅
                         self.sync_sheet_scopes_into_doc();
                         self.is_dirty = true;
                         self.geo_candidates.clear();
                         self.geo_scanned_for = None;
                         self.status_text = format!(
-                            "自动分幅检出 {} 幅：{}；已选定第 1 幅，识别/算量只算该幅，逐幅填楼层/层高后分别算量；分幅随图纸存入工程，保存后重开保留",
+                            "自动分幅检出 {} 幅：{}；已选定平面图幅，识别/算量只算该幅，逐幅核对楼层/层高后分别算量；分幅随图纸存入工程，保存后重开保留{}",
                             self.sheet_scopes.len(),
-                            desc.join("、")
+                            desc.join("、"),
+                            if self.storey_prefill_note.is_empty() {
+                                String::new()
+                            } else {
+                                format!("；{}", self.storey_prefill_note)
+                            }
                         );
                         self.rerender_cad_preview();
                     }
@@ -4662,6 +5361,12 @@ impl Component for GcspApp {
             },
             AppMsg::SelectSheetScope(idx) => {
                 self.active_scope = idx.filter(|&i| i < self.sheet_scopes.len());
+                // beta.27 选幅时按该幅楼层整图层高表预填层高
+                // （冲突候选只提示不预填，见常显提示行）
+                let storey_note = match self.active_scope {
+                    Some(i) => self.prefill_storey_heights(Some(i), false),
+                    None => String::new(),
+                };
                 if let Some(sc) = self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
                     self.scope_floor_input = sc.floor.clone();
                     self.scope_height_input = sc
@@ -4669,7 +5374,7 @@ impl Component for GcspApp {
                         .map(|v| format!("{v}"))
                         .unwrap_or_default();
                     self.status_text = format!(
-                        "已选定{}「{}」：识别/算量只算此范围（楼层{}，层高{}）",
+                        "已选定{}「{}」：识别/算量只算此范围（楼层{}，层高{}）{}",
                         sc.source.label(),
                         sc.name,
                         if sc.floor.is_empty() {
@@ -4679,7 +5384,12 @@ impl Component for GcspApp {
                         },
                         sc.storey_height_m
                             .map(|v| format!("{v}m"))
-                            .unwrap_or_else(|| "沿用工程参数".into())
+                            .unwrap_or_else(|| "沿用工程参数".into()),
+                        if storey_note.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；{storey_note}")
+                        }
                     );
                 } else {
                     self.scope_floor_input.clear();
@@ -4694,6 +5404,7 @@ impl Component for GcspApp {
                 }
                 self.geo_candidates.clear();
                 self.geo_scanned_for = None;
+                self.cad_view_changed();
                 self.rerender_cad_preview();
             }
             AppMsg::EditScopeField(field, val) => {
@@ -4701,15 +5412,35 @@ impl Component for GcspApp {
                     0 => self.scope_floor_input = val.clone(),
                     _ => self.scope_height_input = val.clone(),
                 }
-                if let Some(sc) = self.active_scope.and_then(|i| self.sheet_scopes.get_mut(i)) {
+                if let Some(i) = self.active_scope.filter(|&i| i < self.sheet_scopes.len()) {
                     if field == 0 {
-                        sc.floor = val.trim().to_string();
+                        self.sheet_scopes[i].floor = val.trim().to_string();
+                        // beta.27 改楼层即按新楼层整图层高表预填：
+                        // 层高仍为自动预填值时先清掉再重算（逐字
+                        // 输入 16F 不会卡在 1F 的预填值），手填层高
+                        // 不覆盖；冲突候选进常显提示行
+                        let recorded = self.storey_prefilled_heights.get(&i).copied();
+                        if recorded.is_some_and(|r| {
+                            self.sheet_scopes[i]
+                                .storey_height_m
+                                .is_some_and(|h| (h - r).abs() < 0.001)
+                        }) {
+                            self.sheet_scopes[i].storey_height_m = None;
+                            self.storey_prefilled_heights.remove(&i);
+                        }
+                        self.prefill_storey_heights(Some(i), false);
+                        self.scope_height_input = self.sheet_scopes[i]
+                            .storey_height_m
+                            .map(|v| format!("{v}"))
+                            .unwrap_or_default();
                     } else {
-                        sc.storey_height_m = val
+                        self.sheet_scopes[i].storey_height_m = val
                             .trim()
                             .parse::<f64>()
                             .ok()
                             .filter(|v| v.is_finite() && *v > 0.0);
+                        // 手改层高后不再是自动预填，改楼层不覆盖
+                        self.storey_prefilled_heights.remove(&i);
                     }
                     // 楼层/层高随分幅存入工程，保存后重开保留
                     self.sync_sheet_scopes_into_doc();
@@ -5115,6 +5846,8 @@ impl Component for GcspApp {
                 self.active_scope = None;
                 self.scope_floor_input.clear();
                 self.scope_height_input.clear();
+                self.storey_prefill_note.clear();
+                self.storey_prefilled_heights.clear();
                 self.scope_drag_start = None;
                 self.rebar_annotations.clear();
                 self.rebar_checked.clear();
@@ -5168,6 +5901,7 @@ impl Component for GcspApp {
                 self.cad_zoom = 1.0;
                 self.cad_pan_x = 0.0;
                 self.cad_pan_y = 0.0;
+                self.cad_invalidate_frame_view();
                 self.tab = WorkspaceTab::Cad;
                 self.diag_expanded = false;
                 self.settings.show_wizard = false;
@@ -5373,6 +6107,7 @@ impl Component for GcspApp {
                 self.cad_zoom = 1.0;
                 self.cad_pan_x = 0.0;
                 self.cad_pan_y = 0.0;
+                self.cad_view_changed();
                 self.rerender_cad_preview();
             }
             AppMsg::FocusCadLayer(lname) => {
@@ -5396,6 +6131,7 @@ impl Component for GcspApp {
                     self.cad_zoom = 1.0;
                     self.cad_pan_x = 0.0;
                     self.cad_pan_y = 0.0;
+                    self.cad_view_changed();
                     self.rerender_cad_preview();
                     self.status_text =
                         "已显示全图范围（含远处图框/离群图元）；点「主体」回到自动缩放".into();
@@ -5462,18 +6198,27 @@ impl Component for GcspApp {
                 tray::note_canvas_origin(ox, oy);
                 // 中键拖拽平移（评审 beta.17）
                 if middle_pressed {
+                    self.cad_last_middle_move = Some(Instant::now());
+                    self.cad_middle_active_until =
+                        Some(Instant::now() + Duration::from_millis(CAD_MIDDLE_ACTIVE_MS));
                     if let Some((lx, ly)) = self.cad_middle_drag {
-                        self.cad_drag_pan(sx - lx, sy - ly); // 只偏移位图，不重绘防闪烁
+                        self.cad_drag_pan(sx - lx, sy - ly); // 只变换位图，不重绘防闪烁
                     }
                     self.cad_middle_drag = Some((sx, sy));
                     return;
                 } else if self.cad_middle_drag.take().is_some() {
-                    self.rerender_cad_preview(); // 中键松手补全量渲染（变换换帧时清）
+                    self.cad_middle_active_until = None;
+                    self.rerender_cad_preview(); // 中键松手单次全量渲染
                 }
                 // 闭合环徽章悬停：拾取/点选面积工具下节流 80ms 计算悬停环，
                 // 仅悬停环变化时更新状态并重绘（工具栏同步显示环号）。
                 // 拖拽平移中不算悬停，避免与平移抢状态。
+                // 交互中（拖拽/中键/滚轮停稳等待）冻结悬停/吸附
+                // 文本：tray 中键平移时 WinUI 指针事件的
+                // middle_pressed 可能为 false，旧版此处照常更新
+                // 悬停环与吸附文本，工具栏/状态文本逐帧跳变闪烁。
                 if !left_pressed
+                    && !self.cad_interacting()
                     && matches!(self.cad_tool, CadTool::Pick | CadTool::MeasureArea)
                     && !self.calib_active
                 {
@@ -5507,7 +6252,7 @@ impl Component for GcspApp {
                     }
                 }
                 // 测量工具下悬停吸附提示（节流 150ms，避免逐帧扫描全部图元）
-                if self.cad_tool != CadTool::Pick && !left_pressed {
+                if self.cad_tool != CadTool::Pick && !left_pressed && !self.cad_interacting() {
                     let due = self
                         .cad_last_snap_check
                         .map(|t| t.elapsed() >= Duration::from_millis(200))
@@ -5525,7 +6270,7 @@ impl Component for GcspApp {
                                 .unwrap_or_else(|| cad.effective_view_bounds());
                             let span = ((view.2 - view.0).max(view.3 - view.1)).max(1.0);
                             let tol = (span * 0.025 / self.cad_zoom.max(0.25)).max(1e-6);
-                            self.cad_snap_text = match snap_point(cad, wx, wy, tol) {
+                            let snap_txt = match snap_point(cad, wx, wy, tol) {
                                 Some(sp) => format!(
                                     "吸附：{} [{}] ({:.1}, {:.1})",
                                     sp.kind.label(),
@@ -5535,6 +6280,9 @@ impl Component for GcspApp {
                                 ),
                                 None => "吸附：无（容差内无端点/交点/圆心）".into(),
                             };
+                            if snap_txt != self.cad_snap_text {
+                                self.cad_snap_text = snap_txt;
+                            }
                         }
                     }
                 }
@@ -5561,9 +6309,25 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::CadPointerCoalesced => {} // 事件合并丢弃，无状态变化
+            AppMsg::CadFrameOpened(seq) => {
+                // 后帧解码完成才翻帧：翻帧前旧帧带仿射继续显示，
+                // 不露底色闪空白
+                self.promote_cad_frame(seq);
+            }
+            AppMsg::CadFrameFailed(seq) => {
+                let back = 1 - self.cad_frame_front;
+                if self.cad_frame_pending_open == Some(seq)
+                    && self.cad_frames[back].as_ref().map(|f| f.seq) == Some(seq)
+                {
+                    self.cad_frames[back] = None;
+                    self.cad_frame_pending_open = None;
+                    self.status_text = "图纸预览帧解码失败，继续显示上一帧".into();
+                }
+            }
             AppMsg::CadPointerReleased(sx, sy) => {
                 if let Some((lx, ly)) = self.cad_middle_drag.take() {
                     self.cad_drag_pan(sx - lx, sy - ly); // 补齐合并丢弃的位移
+                    self.cad_middle_active_until = None;
                     self.rerender_cad_preview();
                     return;
                 }
@@ -5601,21 +6365,33 @@ impl Component for GcspApp {
                             self.sheet_scopes
                                 .push(SheetScope::manual(name.clone(), bounds));
                             self.active_scope = Some(self.sheet_scopes.len() - 1);
-                            self.scope_floor_input.clear();
-                            self.scope_height_input.clear();
+                            // beta.27 框选幅同样按图名楼层整图层高表预填
+                            let storey_note = self.prefill_storey_heights(self.active_scope, true);
+                            let sc = &self.sheet_scopes[self.sheet_scopes.len() - 1];
+                            self.scope_floor_input = sc.floor.clone();
+                            self.scope_height_input = sc
+                                .storey_height_m
+                                .map(|v| format!("{v}"))
+                                .unwrap_or_default();
                             // 框选分幅随图纸存入工程，保存后重开保留
                             self.sync_sheet_scopes_into_doc();
                             self.is_dirty = true;
                             self.geo_candidates.clear();
                             self.geo_scanned_for = None;
                             self.status_text = format!(
-                                "已框选分幅「{name}」（{:.1}×{:.1}m）：几何识别/自动算量只算此范围；在分幅栏填楼层与层高后算量",
+                                "已框选分幅「{name}」（{:.1}×{:.1}m）：几何识别/自动算量只算此范围；在分幅栏核对楼层与层高后算量{}",
                                 (bounds.2 - bounds.0) * scale,
-                                (bounds.3 - bounds.1) * scale
+                                (bounds.3 - bounds.1) * scale,
+                                if storey_note.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("；{storey_note}")
+                                }
                             );
                         } else {
                             self.status_text = "分幅框选范围太小（<1m），请拖拽框住一幅平面".into();
                         }
+                        self.cad_view_changed();
                         self.rerender_cad_preview();
                     }
                 } else if was_drag {
@@ -5636,21 +6412,23 @@ impl Component for GcspApp {
                 };
             }
             AppMsg::CadZoom(f) => {
+                // 按钮缩放与滚轮同路：只变换位图+停稳单次换帧，
+                // 连点不逐次全量渲染换帧（旧版 CadPan/Reset 甚至
+                // 不登记视图版本，在途旧帧换上跳位）
                 self.cad_zoom = (self.cad_zoom * f).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX);
-                self.cad_view_version = self.cad_view_version.wrapping_add(1);
-                self.rerender_cad_preview();
+                self.cad_view_changed_settle();
             }
             AppMsg::CadPan(dx, dy) => {
                 self.cad_pan_x += dx / self.cad_zoom;
                 self.cad_pan_y += dy / self.cad_zoom;
-                self.rerender_cad_preview();
+                self.cad_view_changed_settle();
             }
             AppMsg::CadResetView => {
                 self.cad_zoom = 1.0;
                 self.cad_pan_x = 0.0;
                 self.cad_pan_y = 0.0;
                 self.cad_focus_bounds = None;
-                self.rerender_cad_preview();
+                self.cad_view_changed_settle();
             }
             AppMsg::GenerateComponentRows => {
                 self.generate_component_rows();
@@ -5760,6 +6538,7 @@ impl Component for GcspApp {
                     self.cad_zoom = 1.0;
                     self.cad_pan_x = 0.0;
                     self.cad_pan_y = 0.0;
+                    self.cad_view_changed();
                     self.rerender_cad_preview();
                     self.status_text = format!(
                         "已定位平法标注 #{}「{}」[{}]（画布红色菱形标记）",
@@ -5808,6 +6587,7 @@ impl Component for GcspApp {
                     self.cad_zoom = 1.0;
                     self.cad_pan_x = 0.0;
                     self.cad_pan_y = 0.0;
+                    self.cad_view_changed();
                     self.rerender_cad_preview();
                     self.status_text = format!(
                         "已定位几何候选 #{} {}「{}」[{}] 置信度{:.0}%（画布红色菱形标记，已缩放至候选范围）",
@@ -6407,6 +7187,7 @@ impl Component for GcspApp {
                         self.cad_zoom = 1.0;
                         self.cad_pan_x = 0.0;
                         self.cad_pan_y = 0.0;
+                        self.cad_view_changed();
                     } else if let Some(layer) = &item.layer {
                         self.focus_cad_layer(&layer.clone());
                     }
@@ -7037,6 +7818,7 @@ impl Component for GcspApp {
                 self.cad_zoom = 1.0;
                 self.cad_pan_x = 0.0;
                 self.cad_pan_y = 0.0;
+                self.cad_invalidate_frame_view();
                 self.refresh_cad_caches();
                 self.rerender_cad_preview();
                 self.recalc_cache();
@@ -8934,6 +9716,18 @@ impl Component for GcspApp {
                     } else {
                         Grid::new().into()
                     };
+                    // beta.27 层高表预填/冲突候选常显提示（状态栏
+                    // 文案会被后续操作覆盖，冲突须一直可见到处理）
+                    let storey_note_view: View = if self.storey_prefill_note.is_empty() {
+                        Grid::new().into()
+                    } else {
+                        TextBlock::new()
+                            .text(format!("层高：{}", self.storey_prefill_note))
+                            .foreground(Brush::Solid(pal.warn))
+                            .font_size(11.5)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .into()
+                    };
                     let cad_toolbar = round_card(
                         pal.toolbar_bg, pal.border, Thickness::new(8.0, 6.0, 8.0, 6.0), 8.0,
                         StackPanel::new().spacing(4.0).children((
@@ -9071,6 +9865,7 @@ impl Component for GcspApp {
                             },
                             diag_banner,
                             help_view,
+                            storey_note_view,
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children({
                                 let mut btns: Vec<View> = vec![
                                     TextBlock::new().text("筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
@@ -9105,35 +9900,86 @@ impl Component for GcspApp {
                     ).grid_row(0);
 
                     let (cv_w, cv_h) = (eff_canvas_w, eff_canvas_w * 0.625);
-                    // beta.21 严格裁剪：预览图放进ScrollViewer视口（双向
-                    // Disabled禁滚动），拖动/缩放变换溢出部分被视口裁掉，
-                    // 不再溢到工具栏/侧栏。变换=位图缩放(锚点)+平移偏移。
-                    // beta.23 位图变换走 Border composition scale/translation
-                    // （GPU 合成，不触发布局重排）：旧版改 Image 宽高+负
-                    // margin 逐帧重排是延迟不跟手/闪烁主因之一。scale
-                    // 绕元素中心，translation 按锚点公式补偿：
-                    // t = offset + (anchor-center)*(1-scale)
-                    let pv_scale = self.cad_preview_scale;
-                    let pv_tx = self.cad_preview_offset.0
-                        + (self.cad_preview_anchor.0 - cv_w * 0.5) * (1.0 - pv_scale);
-                    let pv_ty = self.cad_preview_offset.1
-                        + (self.cad_preview_anchor.1 - cv_h * 0.5) * (1.0 - pv_scale);
-                    let preview_inner: View = if let Some(ref png) = self.cad_preview_path {
-                        let uri = format!("file:///{}", png.to_string_lossy().replace('\\', "/"));
-                        match Image::new().source(uri.as_str()) {
-                            Ok(img) => Border::new().width(cv_w).height(cv_h)
-                                .scale(pv_scale, pv_scale)
-                                .translation(pv_tx, pv_ty)
-                                .content(img.stretch(Stretch::Fill).width(cv_w).height(cv_h))
+                    // beta.26 双缓冲 + 精确仿射预览：
+                    // - 两槽 Border/Image 常驻同构（树形不变，交互中
+                    //   不重建 Image 元素）；前台 opacity=1 显示，
+                    //   后台 opacity=0 预解码，ImageOpened 后翻帧，
+                    //   解码期间不露底色闪空白。
+                    // - 每槽变换由「当前逻辑视图 vs 该帧渲染快照」
+                    //   现算：a=s/s_frame，t=(c_frame-c)*s*k
+                    //   (k=cv_w/960，Border scale 绕中心)。滚轮锚点
+                    //   移动、相对倍率超限、拖拽+缩放叠加、换帧时
+                    //   视图已变等旧跳变全部恒对齐，换帧不清变换。
+                    // - 变换走 composition scale/translation（GPU
+                    //   合成，不触发布局重排）；ScrollViewer 视口
+                    //   严格裁剪溢出部分。
+                    let cur_view = self.cad_current_view();
+                    let frame_slot = |slot: usize| -> View {
+                        let front = slot == self.cad_frame_front;
+                        match &self.cad_frames[slot] {
+                            Some(f) => {
+                                let (a, tx, ty) = match cur_view {
+                                    Some((s_cur, c_cur))
+                                        if f.view.0 > 0.0
+                                            && (front && self.cad_frame_view_valid
+                                                || !front) =>
+                                    {
+                                        let k = cv_w / 960.0;
+                                        (
+                                            s_cur / f.view.0,
+                                            (f.view.1 .0 - c_cur.0) * s_cur * k,
+                                            (c_cur.1 - f.view.1 .1) * s_cur * k,
+                                        )
+                                    }
+                                    _ => (1.0, 0.0, 0.0),
+                                };
+                                Border::new()
+                                    .width(cv_w)
+                                    .height(cv_h)
+                                    .scale(a, a)
+                                    .translation(tx, ty)
+                                    .opacity(if front { 1.0 } else { 0.0 })
+                                    .is_hit_test_visible(false)
+                                    .content(
+                                        Image::new()
+                                            .source_data(EncodedImage::new(f.bytes.clone()))
+                                            .on_opened(
+                                                context.message(AppMsg::CadFrameOpened(f.seq)),
+                                            )
+                                            .on_failed(
+                                                context.message(AppMsg::CadFrameFailed(f.seq)),
+                                            )
+                                            .stretch(Stretch::Fill)
+                                            .width(cv_w)
+                                            .height(cv_h),
+                                    )
+                                    .into()
+                            }
+                            None => Border::new()
+                                .width(cv_w)
+                                .height(cv_h)
+                                .opacity(0.0)
+                                .is_hit_test_visible(false)
                                 .into(),
-                            Err(_) => TextBlock::new().text("预览图加载失败").foreground(fg_mut.clone()).into(),
                         }
-                    } else { TextBlock::new().text("正在渲染图纸...").foreground(fg_mut.clone()).into() };
+                    };
                     let preview_view: View = ScrollViewer::new()
                         .width(cv_w).height(cv_h)
                         .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                         .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                        .content(Grid::new().width(cv_w).height(cv_h).children((preview_inner,)))
+                        .content(Grid::new().width(cv_w).height(cv_h).children((
+                            frame_slot(0),
+                            frame_slot(1),
+                            TextBlock::new()
+                                .text(
+                                    if self.cad_frames[self.cad_frame_front].is_none() {
+                                        "正在渲染图纸..."
+                                    } else {
+                                        ""
+                                    },
+                                )
+                                .foreground(fg_mut.clone()),
+                        )))
                         .into();
                     // 画布交互：左键拾取（5DIP 阈值区分拖拽）/ 中键拖拽平移 /
                     // 中键双击适应。滚轮与键盘经 tray WH_GETMESSAGE 线程钩子
