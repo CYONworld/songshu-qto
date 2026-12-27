@@ -1,9 +1,13 @@
 //! 工程量汇总聚合（beta.5）：按楼层 / 专业 / 清单项聚合计算行工程量。
 //!
 //! 只统计明细行（Item）求值成功的工程量；不同单位永不相加（键中含单位）。
+//! 汇总子行（逐间明细，见 [`crate::SUMMARY_DETAIL_MARK`]）不参与聚合：
+//! 同组汇总行已含子行之和且是结算行，子行同计即双计（beta.31 C1）；
+//! 子行仍在计算书/审计表附表中逐间列示。子行公式出错会经汇总行
+//! 引用传导为汇总行求值错误，不会静默丢失。
 //! 楼层取值顺序：行 `floor` 字段 → 来源量测所属图纸的 `floor` →「未分楼层」。
 
-use crate::{EvalRowOutput, ProjectDoc, RowKind, Specialty, evaluate_tree};
+use crate::{EvalRowOutput, ProjectDoc, RowKind, Specialty, evaluate_tree, is_summary_detail_row};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -123,7 +127,8 @@ fn summarize_with_evals(
     let mut map: BTreeMap<Key, SummaryEntry> = BTreeMap::new();
 
     for (idx, (row, ev)) in doc.rows.iter().zip(evals.iter()).enumerate() {
-        if row.kind != RowKind::Item {
+        // 汇总子行不聚合（汇总行已含其和，防双计，见模块头）
+        if row.kind != RowKind::Item || is_summary_detail_row(row) {
             continue;
         }
         let want_floor = matches!(
@@ -629,6 +634,66 @@ mod tests {
         assert_eq!(cache.cached_key(), None);
         assert_eq!(cache.get_or_compute(&doc), &second);
         assert_eq!(cache.misses(), 3);
+    }
+
+    #[test]
+    fn summary_detail_children_excluded_summary_row_counted_once() {
+        // beta.31 C1：逐间子行（带汇总子行标记）不聚合，
+        // 汇总行引用子行求和只计一次
+        let mut detail1 = CalcRow::item(
+            3,
+            Specialty::Decoration,
+            "D01房1地面",
+            "客厅地面",
+            "24",
+            "1",
+            "m²",
+            "[汇总子行]逐间明细",
+        );
+        detail1.floor = "一层".into();
+        let mut detail2 = CalcRow::item(
+            3,
+            Specialty::Decoration,
+            "D01房2地面",
+            "卧室地面",
+            "15",
+            "1",
+            "m²",
+            "[汇总子行]逐间明细",
+        );
+        detail2.floor = "一层".into();
+        let mut summary = CalcRow::item(
+            3,
+            Specialty::Decoration,
+            "D01地面汇总",
+            "地面汇总",
+            "D01房1地面[客厅地面]+D01房2地面[卧室地面]",
+            "1",
+            "m²",
+            "汇总行是结算行",
+        );
+        summary.floor = "一层".into();
+        let doc = ProjectDoc {
+            rows: vec![
+                CalcRow::group(1, Specialty::Decoration, "房间装修"),
+                CalcRow::group(2, Specialty::Decoration, "地面工程"),
+                detail1,
+                detail2,
+                summary,
+            ],
+            ..Default::default()
+        };
+        let by_item = summarize_by_list_item(&doc);
+        assert_eq!(by_item.len(), 1, "清单只含汇总行：{by_item:?}");
+        assert_eq!(by_item[0].item_name, "地面汇总");
+        assert!((by_item[0].quantity - 39.0).abs() < 1e-9, "不双计为 78");
+        let by_floor = summarize_by_floor(&doc);
+        assert_eq!(by_floor.len(), 1);
+        assert!((by_floor[0].quantity - 39.0).abs() < 1e-9);
+        // 分组小计同样只含汇总行
+        let evals = evaluate_tree(&doc);
+        assert!((evals[1].group_totals["m²"] - 39.0).abs() < 1e-9);
+        assert!((evals[0].group_totals["m²"] - 39.0).abs() < 1e-9);
     }
 
     #[test]

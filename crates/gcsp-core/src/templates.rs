@@ -315,6 +315,15 @@ impl CustomTemplate {
     }
 
     fn build_rows_with_formula(&self, level: u8, formula: String) -> Vec<CalcRow> {
+        // 模板单位为空时按结算口径推断（砌体墙→m³、抹灰/地面→m²），
+        // 不生成无单位结算行（beta.31 核查）；推断不出保持空单位
+        let unit = if self.unit.trim().is_empty() {
+            crate::settlement_unit_for("", self.name.trim())
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            self.unit.clone()
+        };
         let mut row = CalcRow::item(
             level,
             self.specialty,
@@ -326,7 +335,7 @@ impl CustomTemplate {
             },
             formula,
             "1",
-            self.unit.clone(),
+            unit,
             if self.note.trim().is_empty() {
                 format!("自定义模板 v{}", self.metadata().version)
             } else {
@@ -1530,5 +1539,13 @@ mod tests {
         assert!(tpl.validate().unwrap_err().contains("樘"));
         tpl.unit = "樘".into();
         tpl.validate().unwrap();
+        // beta.31 核查：自定义模板单位为空时生成行按结算口径回退，
+        // 砌体墙不得无单位/误 m²，抹灰回退 m²
+        let mut tpl = slab();
+        tpl.name = "砌体墙".into();
+        tpl.unit = String::new();
+        assert_eq!(tpl.build_rows(1, &[])[0].unit, "m³");
+        tpl.name = "墙面抹灰".into();
+        assert_eq!(tpl.build_rows(1, &[])[0].unit, "m²");
     }
 }

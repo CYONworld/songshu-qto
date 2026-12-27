@@ -56,6 +56,17 @@
 //!   [`AutoTakeoffParams::shaft_area_threshold_m2`]）默认按井道/
 //!   待核对处理、不生成装修行并警告；人工确认是真房间时
 //!   [`AutoRoomInput::force_decoration`] 勾回生成。
+//! - 房间装修汇总（beta.31 C1）：「房间装修」分部下按类型分
+//!   「地面工程/踢脚线工程/墙面工程」三个可展开分组（默认折叠，
+//!   组小计即该类汇总值）；逐间明细为组内子行（备注带
+//!   [`crate::SUMMARY_DETAIL_MARK`]，不参与小计/汇总/清单聚合），
+//!   组末「地面汇总/踢脚线汇总/墙面汇总」为结算行，公式引用
+//!   逐间子行变量求和，不双计；子行在导出计算书/审计表附表
+//!   中逐间列示。同型楼层件数只乘汇总行，子行保持单层量。
+//! - 墙体抹灰分部（beta.31 C3）：各墙组抹灰 m² 行统一进独立
+//!   「墙体抹灰工程」分部，不再混在砌体/混凝土/未知墙分部内，
+//!   砌体工程小计只含砌体墙体积 m³（用户疑「砌体平方」即旧
+//!   小计同列 m³+m² 所致，砌体行本身恒 m³）。
 //!
 //! 防双入口重复计量：所有生成行备注统一带 [`AUTO_TAKEOFF_MARK`]；
 //! [`clear_auto_takeoff_rows`] 同时清理新标记与旧两入口标记
@@ -68,7 +79,10 @@ use crate::door_window::{
 use crate::rooms::{
     RoomCoverageCheck, RoomLinkInput, build_room_rows, check_room_coverage, is_room_name_noise,
 };
-use crate::{CalcRow, MeasureKind, MeasurementRecord, ProjectDoc, RowKind, Specialty};
+use crate::{
+    CalcRow, MeasureKind, MeasurementRecord, ProjectDoc, RowKind, SUMMARY_DETAIL_MARK, Specialty,
+    is_summary_detail_row,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -575,7 +589,8 @@ pub struct AutoTakeoffOutput {
     /// 本次生成/更新的量测（按标签 upsert 后的最终形态，id 稳定）；
     /// 公式引用这些 id。洞口面积量测也在内（仅供扣减，不作结算）
     pub measurements: Vec<MeasurementRecord>,
-    /// 明细行数（不含分组行）
+    /// 明细行数（不含分组行；含房间逐间子行与三类汇总行，
+    /// 子行不参与聚合、汇总行是结算行，见模块头 C1）
     pub item_count: usize,
     /// 墙体积预览合计（m³，砌体+混凝土+未知材质墙体积之和，
     /// 已乘 `floor_count` 件数；按参数数值算，供状态栏/校验，
@@ -1079,7 +1094,10 @@ pub fn build_auto_takeoff(
     }
 
     // 墙按材质分部生成：砌体工程 / 混凝土墙工程 / 墙工程（材质
-    // 待核对），混凝土与未知材质不进砌体分部（beta.29 A3）
+    // 待核对），混凝土与未知材质不进砌体分部（beta.29 A3）。
+    // 抹灰行先收集、材质循环后统一进独立「墙体抹灰工程」分部
+    // （beta.31 C3），不混入任一墙体分部小计
+    let mut plaster_body: Vec<CalcRow> = Vec::new();
     for material in [
         WallMaterial::Masonry,
         WallMaterial::Concrete,
@@ -1323,7 +1341,7 @@ pub fn build_auto_takeoff(
                     format!("MAX(0,{net_expr}*{}[抹灰{sides_txt}])", fmt_num(sides)),
                     "m²",
                     format!(
-                        "{mark_prefix}；{wall_desc}{sides_txt}抹灰按 m² 结算（与上方{volume_kind_txt} m³ 分开计量、不得相加）；公式 MAX(0,（中心线长×层高-洞口面积）×面数)；{}",
+                        "{mark_prefix}；{wall_desc}{sides_txt}抹灰按 m² 结算，单独进「墙体抹灰工程」分部（与{volume_kind_txt} m³ 分开计量、不得相加，不计入砌体工程小计）；公式 MAX(0,（中心线长×层高-洞口面积）×面数)；{}",
                         if opening_meas.is_some() {
                             format!(
                                 "已扣门窗洞口面积 {opening_area:.3}m²（抹灰按面积扣，不扣洞口/柱重叠体积）{pending_txt}{review_txt}"
@@ -1352,10 +1370,21 @@ pub fn build_auto_takeoff(
                 if !review_txt.is_empty() {
                     plaster.item_feature.push_str("；墙厚/洞口待核对（见备注）");
                 }
-                body.push(plaster);
+                plaster_body.push(plaster);
                 out.item_count += 1;
             }
         }
+    }
+    // 墙体抹灰单独成分部（beta.31 C3）：砌体/混凝土/未知各墙组
+    // 抹灰 m² 汇总于此，砌体工程小计只含砌体墙体积 m³
+    if !plaster_body.is_empty() {
+        let mut plaster_group =
+            group_row(1, Specialty::Civil, "墙体抹灰工程", &mark_prefix, &floor);
+        plaster_group
+            .note
+            .push_str("；墙体抹灰按面积 m² 单独成分部，与墙体体积 m³ 分开计量，不计入砌体工程小计");
+        body.push(plaster_group);
+        body.extend(plaster_body);
     }
 
     // ---------- 柱：按柱高 mm 分组，截面合计×柱高 ----------
@@ -1595,9 +1624,16 @@ pub fn build_auto_takeoff(
     }
 
     // ---------- 房间：地面/踢脚/墙面 m²（复用 rooms 联动） ----------
+    // beta.31 C1：逐间明细按类型收集为子行，组末汇总行引用子行
+    // 变量求和作结算行（子行带 SUMMARY_DETAIL_MARK 不双计）
     if !input.rooms.is_empty() {
-        // 先收集房间行：全部房间被井道判定跳过时不留空「房间装修」分部
-        let mut room_body: Vec<CalcRow> = Vec::new();
+        // 先收集逐间子行：全部房间被井道判定跳过时不留空「房间装修」分部
+        // 下标与 build_room_rows 三行顺序一致：[地面, 踢脚线, 墙面]
+        let mut room_details: [Vec<CalcRow>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut room_names: Vec<String> = Vec::new();
+        let mut generated_room_seq = 0usize;
+        // 子行/汇总行引用代码前缀：图纸+分幅，防同图多幅变量重名串行
+        let var_prefix = sanitize_var_prefix(&format!("{drawing_id}{scope_tag}"));
         let mut name_seen: BTreeMap<String, usize> = BTreeMap::new();
         for (i, room) in input.rooms.iter().enumerate() {
             let raw_name = room.name.trim();
@@ -1688,8 +1724,19 @@ pub fn build_auto_takeoff(
             link.wall_opening_measurement = opening_meas;
             link.storey_height_m = Some(p.storey_height_m);
             link.skirting_height_m = Some(p.skirting_height_m);
-            let result = build_room_rows(2, &link)?;
-            for mut row in result.rows {
+            // 子行 level 3：L1 房间装修 > L2 类型组 > L3 逐间子行/汇总行
+            let result = build_room_rows(3, &link)?;
+            generated_room_seq += 1;
+            room_names.push(name_tag.clone());
+            for (kind_idx, mut row) in result.rows.into_iter().enumerate() {
+                let (kind_txt, summary_name) = match kind_idx {
+                    0 => ("地面", "地面汇总"),
+                    1 => ("踢脚", "踢脚线汇总"),
+                    _ => ("墙面", "墙面汇总"),
+                };
+                // 引用代码供组末汇总行公式引用子行（单源追溯：
+                // 改子行公式/量测，汇总随之联动）
+                row.var_name = format!("{var_prefix}房{generated_room_seq}{kind_txt}");
                 row.note = format!("{mark_prefix}；{}", row.note);
                 // 房间墙面行用到层高：缺参数时标待补（地面/踢脚不用层高，不标）
                 if row.name.ends_with("墙面") {
@@ -1706,11 +1753,18 @@ pub fn build_auto_takeoff(
                     row.note
                         .push_str(&format!("；来源[{}]", room.source_label.trim()));
                 }
-                room_body.push(row);
+                row.note.push_str(&format!(
+                    "；{SUMMARY_DETAIL_MARK}逐间明细子行，只作「{summary_name}」公式引用与导出附表追溯，不参与小计/汇总/清单聚合（汇总行是结算行，防双计，勿删标记）"
+                ));
+                if floor_count > 1 {
+                    row.note
+                        .push_str(&format!("；子行单层量，汇总行件数×{floor_count}"));
+                }
+                room_details[kind_idx].push(row);
                 out.item_count += 1;
             }
         }
-        if !room_body.is_empty() {
+        if !room_names.is_empty() {
             body.push(group_row(
                 1,
                 Specialty::Decoration,
@@ -1718,7 +1772,66 @@ pub fn build_auto_takeoff(
                 &mark_prefix,
                 &floor,
             ));
-            body.extend(room_body);
+            // 三类汇总：类型组默认折叠（组小计=汇总值，展开见逐间
+            // 子行与组末汇总行）；汇总行公式引用子行变量求和
+            let type_meta = [
+                (
+                    "地面工程",
+                    "地面汇总",
+                    "地面按面积 m² 结算（逐间明细见子行）",
+                ),
+                (
+                    "踢脚线工程",
+                    "踢脚线汇总",
+                    "踢脚线按面积 m² 结算（逐间明细见子行）",
+                ),
+                (
+                    "墙面工程",
+                    "墙面汇总",
+                    "墙面抹灰/涂料按面积 m² 结算，扣门窗洞口；非墙体体积（逐间明细见子行）",
+                ),
+            ];
+            for (kind_idx, (group_name, summary_name, feature)) in type_meta.into_iter().enumerate()
+            {
+                let details = std::mem::take(&mut room_details[kind_idx]);
+                let mut group =
+                    group_row(2, Specialty::Decoration, group_name, &mark_prefix, &floor);
+                group.collapsed = true;
+                group.note.push_str(&format!(
+                    "；逐间明细子行展开查看，组末「{summary_name}」为结算行，子行不重复计入小计/清单"
+                ));
+                body.push(group);
+                let formula = details
+                    .iter()
+                    .map(|r| format!("{}[{}]", r.var_name, r.name.replace(['[', ']'], "")))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                body.extend(details);
+                let mut summary = CalcRow::item(
+                    3,
+                    Specialty::Decoration,
+                    format!("{var_prefix}{summary_name}"),
+                    summary_name,
+                    formula,
+                    "1",
+                    "m²",
+                    format!(
+                        "{mark_prefix}；{summary_name} = {} 间逐间子行之和（{}），公式引用子行变量；子行带汇总子行标记只作附表追溯、不参与聚合，本行是结算行不双计{}",
+                        room_names.len(),
+                        room_names.join("、"),
+                        if summary_name == "墙面汇总" {
+                            storey_pending_txt.as_str()
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                summary.floor = floor.clone();
+                summary.item_feature = feature.into();
+                summary.source_label = Some(format!("逐间子行汇总（{}）", room_names.join("、")));
+                body.push(summary);
+                out.item_count += 1;
+            }
         }
     }
 
@@ -1749,8 +1862,13 @@ pub fn build_auto_takeoff(
 
     // 同型楼层件数（beta.29 A4）：公式为单层量，件数列乘层数；
     // 预览合计同步乘件数与求值口径一致。=1 保持原样不改行。
+    // 房间逐间子行例外（beta.31 C1）：子行保持单层量、只汇总行
+    // 乘件数——子行变量值含其件数，子行与汇总行同乘会双乘层数
     if floor_count > 1 {
-        for row in body.iter_mut().filter(|r| r.kind == RowKind::Item) {
+        for row in body
+            .iter_mut()
+            .filter(|r| r.kind == RowKind::Item && !is_summary_detail_row(r))
+        {
             row.count_expr = floor_count.to_string();
             row.note.push_str(&format!(
                 "；件数×{floor_count}（同型{floor_count}层，公式为单层量）"
@@ -2031,6 +2149,27 @@ fn wall_material_qualifier(material: WallMaterial) -> &'static str {
 /// 墙组描述（如「240厚墙」「混凝土200厚墙」「材质待核对240厚墙」）。
 fn wall_group_desc(material: WallMaterial, t_mm: i64) -> String {
     format!("{}{t_mm}厚墙", wall_material_qualifier(material))
+}
+
+/// 引用代码前缀净化（beta.31 C1 房间子行/汇总行变量）：保留
+/// 字母/数字/下划线/中文，其余转下划线；空或数字开头补 `S`，
+/// 保证是合法公式标识符且不与 `R<数字>` 行号保留名冲突
+/// （后续拼接含「房/汇总」汉字，天然非纯 R 序号）。
+fn sanitize_var_prefix(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() || s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        s.insert(0, 'S');
+    }
+    s
 }
 
 fn group_row(
@@ -2505,7 +2644,11 @@ mod tests {
             .find(|m| m.label.contains("洞口面积"))
             .unwrap();
         assert_eq!(wall.formula.matches(&opening.id).count(), 0, "体积防双扣");
-        let plaster = doc.rows.iter().find(|r| r.name.contains("抹灰")).unwrap();
+        let plaster = doc
+            .rows
+            .iter()
+            .find(|r| r.kind == RowKind::Item && r.name.contains("抹灰"))
+            .unwrap();
         assert_eq!(plaster.formula.matches(&opening.id).count(), 1);
         assert!((eval_of(&doc, plaster) - 194.28).abs() < 0.01);
 
@@ -2585,7 +2728,11 @@ mod tests {
         assert!(wall.note.contains("待补参数：层高"), "{}", wall.note);
         assert!(wall.note.contains("待补参数：墙厚"), "{}", wall.note);
         assert!(wall.item_feature.contains("待补参数"));
-        let plaster = out.rows.iter().find(|r| r.name.contains("抹灰")).unwrap();
+        let plaster = out
+            .rows
+            .iter()
+            .find(|r| r.kind == RowKind::Item && r.name.contains("抹灰"))
+            .unwrap();
         assert!(plaster.note.contains("待补参数"));
         assert_eq!(
             out.warnings
@@ -2746,7 +2893,11 @@ mod tests {
             .find(|r| r.name.contains("砌体墙体积"))
             .unwrap();
         assert_eq!(eval_of(&doc, wall), 0.0);
-        let plaster = doc.rows.iter().find(|r| r.name.contains("抹灰")).unwrap();
+        let plaster = doc
+            .rows
+            .iter()
+            .find(|r| r.kind == RowKind::Item && r.name.contains("抹灰"))
+            .unwrap();
         assert_eq!(eval_of(&doc, plaster), 0.0);
         let opening = doc
             .measurements
@@ -3148,8 +3299,8 @@ mod tests {
                 .iter()
                 .filter(|r| r.note.contains("来源图纸 D01〔二层〕"))
                 .count(),
-            4,
-            "二层根+分部+体积+抹灰四行保留"
+            5,
+            "二层根+砌体分部+体积+抹灰分部+抹灰五行保留"
         );
 
         // 无 tag 整图生成不清带 tag 行；带 tag 重生成也不清无 tag 行
@@ -3162,8 +3313,8 @@ mod tests {
             || r.note.starts_with("[自动算量] 来源图纸 D01；")));
         let out_a3 = apply_auto_takeoff(&mut doc, &scoped("一层", 12.0)).unwrap();
         assert_eq!(
-            out_a3.removed_old_rows, 4,
-            "只清一层四行，无 tag/二层行保留"
+            out_a3.removed_old_rows, 5,
+            "只清一层五行（含抹灰分部），无 tag/二层行保留"
         );
         assert!(
             doc.rows
@@ -3253,7 +3404,7 @@ mod tests {
         doc.rows.clear();
         let out = apply_auto_takeoff(&mut doc, &input).unwrap();
 
-        // 三个分部齐全且顺序砌体→混凝土→未知
+        // 分部齐全且顺序砌体→混凝土→未知→墙体抹灰（C3 独立分部）→门窗
         let sections: Vec<&str> = doc
             .rows
             .iter()
@@ -3266,6 +3417,7 @@ mod tests {
                 "砌体工程",
                 "混凝土墙工程",
                 "墙工程（材质待核对）",
+                "墙体抹灰工程",
                 "门窗工程"
             ]
         );
@@ -3391,5 +3543,215 @@ mod tests {
         only_shaft.rooms = vec![AutoRoomInput::new("电梯井", 1.5, 5.0)];
         let err = build_auto_takeoff(&only_shaft, &[]).unwrap_err();
         assert!(err.contains("井道") && err.contains("电梯井"), "{err}");
+    }
+
+    /// 行所属 L1 分部名（扫描最近的 level 1 分组行）
+    fn section_of<'a>(rows: &'a [CalcRow], target: &CalcRow) -> &'a str {
+        let mut section = "";
+        for row in rows {
+            if row.level == 1 && row.kind == RowKind::Group {
+                section = &row.name;
+            }
+            if row == target {
+                return section;
+            }
+        }
+        panic!("行不在 rows 中：{}", target.name);
+    }
+
+    #[test]
+    fn plaster_own_section_masonry_subtotal_m3_only() {
+        // beta.31 C3 + 砌体单位核查：金样下砌体行恒 m³、抹灰 m²
+        // 单独成分部，砌体工程小计只含 m³（不再同列 m² 致「砌体平方」误读）
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &gold_input()).unwrap();
+
+        // 全部砌体命名结算行单位 m³；全部抹灰结算行单位 m²
+        for row in doc.rows.iter().filter(|r| r.kind == RowKind::Item) {
+            if row.name.contains("砌体") {
+                assert_eq!(row.unit, "m³", "砌体行不得 m²：{}", row.name);
+            }
+            if row.name.contains("抹灰") {
+                assert_eq!(row.unit, "m²", "抹灰行应 m²：{}", row.name);
+                assert_eq!(
+                    section_of(&doc.rows, row),
+                    "墙体抹灰工程",
+                    "抹灰须在独立分部：{}",
+                    row.name
+                );
+            }
+        }
+        let wall = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("砌体墙体积"))
+            .unwrap();
+        assert_eq!(section_of(&doc.rows, wall), "砌体工程");
+        assert!((eval_of(&doc, wall) - 23.31).abs() <= 0.01, "金样 23.31m³");
+
+        // 分组小计：砌体工程只有 m³ 一项，墙体抹灰工程只有 m²
+        let evals = evaluate_tree(&doc);
+        let group_totals = |name: &str| {
+            let idx = doc.rows.iter().position(|r| r.name == name).unwrap();
+            evals[idx].group_totals.clone()
+        };
+        let masonry = group_totals("砌体工程");
+        assert_eq!(masonry.len(), 1, "砌体小计不得混入 m²：{masonry:?}");
+        assert!((masonry["m³"] - 23.314).abs() < 0.01, "{masonry:?}");
+        let plaster = group_totals("墙体抹灰工程");
+        assert_eq!(plaster.len(), 1, "{plaster:?}");
+        assert!((plaster["m²"] - 194.28).abs() < 0.01, "{plaster:?}");
+    }
+
+    fn two_room_input() -> AutoTakeoffInput {
+        let mut input = gold_input();
+        input.rooms = vec![
+            AutoRoomInput {
+                door_width_total_m: 0.9,
+                opening_area_m2: 1.89,
+                ..AutoRoomInput::new("客厅", 24.0, 20.0)
+            },
+            AutoRoomInput {
+                door_width_total_m: 0.9,
+                opening_area_m2: 1.5,
+                ..AutoRoomInput::new("卧室", 15.0, 16.0)
+            },
+        ];
+        input
+    }
+
+    #[test]
+    fn room_decoration_summarized_by_type_detail_children_no_double_count() {
+        // beta.31 C1：地面/踢脚/墙面三类汇总行 + 逐间子行
+        // 客厅 地面24/踢脚1.91/墙面58.11；卧室 地面15/踢脚1.51/墙面46.5
+        // 汇总 地面39/踢脚线3.42/墙面104.61
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &two_room_input()).unwrap();
+        let evals = evaluate_tree(&doc);
+        let find = |name: &str| doc.rows.iter().find(|r| r.name == name).unwrap();
+        let eval_named = |name: &str| eval_of(&doc, find(name));
+
+        // 结构：L1 房间装修 > L2 类型组（默认折叠）> L3 子行+汇总行
+        assert_eq!(section_of(&doc.rows, find("地面汇总")), "房间装修");
+        for group_name in ["地面工程", "踢脚线工程", "墙面工程"] {
+            let g = find(group_name);
+            assert_eq!((g.kind, g.level, g.collapsed), (RowKind::Group, 2, true));
+            let idx = doc.rows.iter().position(|r| r.name == group_name).unwrap();
+            assert!(evals[idx].visible, "{group_name} 组头可见");
+        }
+        for detail_name in ["客厅地面", "卧室地面", "客厅踢脚线", "卧室墙面"] {
+            let d = find(detail_name);
+            assert_eq!(d.level, 3, "{detail_name}");
+            assert!(
+                crate::is_summary_detail_row(d),
+                "{detail_name} 应带子行标记"
+            );
+            assert!(!d.var_name.is_empty(), "{detail_name} 应有引用代码");
+            let idx = doc.rows.iter().position(|r| r.name == detail_name).unwrap();
+            assert!(!evals[idx].visible, "{detail_name} 默认折叠隐藏、展开可见");
+        }
+        // 逐间子行数值不变
+        assert!((eval_named("客厅地面") - 24.0).abs() < 1e-9);
+        assert!((eval_named("卧室踢脚线") - 1.51).abs() < 1e-9);
+        assert!((eval_named("卧室墙面") - 46.5).abs() < 1e-9);
+
+        // 汇总行公式引用子行变量、数值 = 逐间之和、单位 m²
+        for (summary, expect, vars) in [
+            ("地面汇总", 39.0, ["D01房1地面", "D01房2地面"]),
+            ("踢脚线汇总", 3.42, ["D01房1踢脚", "D01房2踢脚"]),
+            ("墙面汇总", 104.61, ["D01房1墙面", "D01房2墙面"]),
+        ] {
+            let row = find(summary);
+            assert_eq!((row.level, row.unit.as_str()), (3, "m²"), "{summary}");
+            assert!(!crate::is_summary_detail_row(row), "{summary} 是结算行");
+            for v in vars {
+                assert!(
+                    row.formula.contains(v),
+                    "{summary} 公式应引用 {v}：{}",
+                    row.formula
+                );
+            }
+            assert!(
+                (eval_named(summary) - expect).abs() < 1e-9,
+                "{summary} {} != {expect}",
+                eval_named(summary)
+            );
+        }
+
+        // 不双计：类型组小计 = 汇总值（非子行+汇总两倍），
+        // 房间装修分部小计 = 三类汇总之和
+        let group_sum = |name: &str| {
+            let idx = doc.rows.iter().position(|r| r.name == name).unwrap();
+            evals[idx].group_totals["m²"]
+        };
+        assert!((group_sum("地面工程") - 39.0).abs() < 1e-9);
+        assert!((group_sum("踢脚线工程") - 3.42).abs() < 1e-9);
+        assert!((group_sum("墙面工程") - 104.61).abs() < 1e-9);
+        assert!((group_sum("房间装修") - 147.03).abs() < 1e-9);
+
+        // 清单/专业汇总只计三类汇总行，逐间子行不入（附表另列）
+        let bill = crate::summarize_by_list_item(&doc);
+        for (name, expect) in [
+            ("地面汇总", 39.0),
+            ("踢脚线汇总", 3.42),
+            ("墙面汇总", 104.61),
+        ] {
+            let e = bill.iter().find(|e| e.item_name == name).unwrap();
+            assert!((e.quantity - expect).abs() < 1e-9, "{name} 清单量");
+            assert_eq!(e.unit, "m²");
+        }
+        assert!(
+            !bill
+                .iter()
+                .any(|e| e.item_name.starts_with("客厅") || e.item_name.starts_with("卧室")),
+            "逐间子行不得入清单：{bill:?}"
+        );
+        let by_spec = crate::summarize_by_specialty(&doc);
+        let deco = by_spec
+            .iter()
+            .find(|e| e.specialty == Some(Specialty::Decoration))
+            .unwrap();
+        assert!((deco.quantity - 147.03).abs() < 1e-9, "装修汇总不双计");
+
+        // 公式检查无错误（子行变量唯一、汇总引用子行无前向/单位冲突）
+        let errors: Vec<_> = crate::check_project(&doc)
+            .into_iter()
+            .filter(|i| i.severity == crate::IssueSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // 展开类型组后子行与汇总行可见
+        for row in doc.rows.iter_mut().filter(|r| r.level == 2) {
+            row.collapsed = false;
+        }
+        let evals = evaluate_tree(&doc);
+        let idx = doc.rows.iter().position(|r| r.name == "客厅地面").unwrap();
+        assert!(evals[idx].visible, "展开后逐间子行可见");
+    }
+
+    #[test]
+    fn room_summary_floor_count_multiplies_summary_only() {
+        // 同型 3 层：子行单层量、汇总行件数×3，不得双乘
+        let mut input = two_room_input();
+        input.walls = vec![];
+        input.door_windows = vec![];
+        input.params.scope_tag = "标准层".into();
+        input.params.floor_count = 3;
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &input).unwrap();
+        let find = |name: &str| doc.rows.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(find("客厅地面").count_expr, "1", "子行保持单层量");
+        assert!((eval_of(&doc, find("客厅地面")) - 24.0).abs() < 1e-9);
+        assert_eq!(find("地面汇总").count_expr, "3", "汇总行乘件数");
+        assert!(
+            (eval_of(&doc, find("地面汇总")) - 39.0 * 3.0).abs() < 1e-9,
+            "地面汇总应 117 而非双乘 351"
+        );
+        assert!((eval_of(&doc, find("墙面汇总")) - 104.61 * 3.0).abs() < 1e-9);
+        // 分幅变量前缀防多幅重名
+        assert_eq!(find("客厅地面").var_name, "D01标准层房1地面");
     }
 }

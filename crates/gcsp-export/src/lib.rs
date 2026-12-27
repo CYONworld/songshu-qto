@@ -4,7 +4,8 @@ pub use pdf::export_to_pdf;
 use gcsp_core::formula::{parse_formula, to_excel_formula};
 use gcsp_core::{
     DiffRecord, DiffReportSummary, MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
-    builtin_constants, diff_report_summary, evaluate_tree, parameter_vars, summarize_by_list_item,
+    builtin_constants, diff_report_summary, evaluate_tree, is_summary_detail_row, parameter_vars,
+    summarize_by_list_item,
 };
 
 /// 计算书 sheet 名（与清单 sheet 并存）。
@@ -39,6 +40,8 @@ pub struct BillOfQuantitiesRow {
 
 /// 清单行数据：按清单项（编码+名称+特征+单位）聚合明细行工程量。
 /// 编码未填时为空串（不编造清单编码，由用户在计算行补填后重导出）。
+/// 房间逐间子行不入清单（同组地面/踢脚线/墙面汇总行是结算行，
+/// 防双计，beta.31 C1）；逐间明细在计算书/审计表附表中列示。
 pub fn bill_of_quantities_rows(doc: &ProjectDoc) -> Vec<BillOfQuantitiesRow> {
     summarize_by_list_item(doc)
         .into_iter()
@@ -82,6 +85,8 @@ pub struct AuditRow {
 }
 
 /// 审计表数据：逐明细行列出来源追溯与核对/覆盖/锁定状态，供第三方复核。
+/// 含房间逐间子行与汇总行（附表逐间明细，beta.31 C1；子行备注带
+/// 汇总子行标记，与清单只计汇总行区分）。
 pub fn audit_rows(doc: &ProjectDoc) -> Vec<AuditRow> {
     let evals = evaluate_tree(doc);
     let mut out = Vec::new();
@@ -712,8 +717,17 @@ fn export_impl(
 
     let mut excel_row: u32 = 2;
     let mut summary_items: BTreeMap<(String, String, String), f64> = BTreeMap::new();
+    // 房间逐间子行在计算书附表中逐间列示，并作 Excel 大纲折叠组
+    // （默认折叠、汇总行外露，可展开核对逐间明细，beta.31 C1）
+    let mut detail_outline_runs: Vec<(u32, u32)> = Vec::new();
+    let mut detail_run_start: Option<u32> = None;
 
     for (row, ev) in doc.rows.iter().zip(evals.iter()) {
+        if is_summary_detail_row(row) {
+            detail_run_start.get_or_insert(excel_row);
+        } else if let Some(start) = detail_run_start.take() {
+            detail_outline_runs.push((start, excel_row - 1));
+        }
         let indent = "  ".repeat(row.level as usize);
         if row.kind == RowKind::Group {
             let gfmt = match row.level {
@@ -812,13 +826,16 @@ fn export_impl(
         let mut f_qty = Formula::new(&formula_str);
         if let Ok(v) = ev.subtotal {
             f_qty = f_qty.set_result(format!("{v}"));
-            *summary_items
-                .entry((
-                    row.specialty.label().to_string(),
-                    row.name.clone(),
-                    row.unit.clone(),
-                ))
-                .or_insert(0.0) += v;
+            // 分类汇总只计结算行：逐间子行已含在汇总行内，同计双计
+            if !is_summary_detail_row(row) {
+                *summary_items
+                    .entry((
+                        row.specialty.label().to_string(),
+                        row.name.clone(),
+                        row.unit.clone(),
+                    ))
+                    .or_insert(0.0) += v;
+            }
         }
         ws_detail
             .write_with_format(excel_row, 4, f_qty, &qty_fmt)
@@ -879,6 +896,15 @@ fn export_impl(
             var_cell_map.insert(vn.to_string(), e_cell);
         }
         excel_row += 1;
+    }
+    // 逐间子行大纲折叠组（附表含逐间明细，默认折叠可展开）
+    if let Some(start) = detail_run_start.take() {
+        detail_outline_runs.push((start, excel_row - 1));
+    }
+    for (first, last) in detail_outline_runs {
+        ws_detail
+            .group_rows_collapsed(first, last)
+            .map_err(|e| e.to_string())?;
     }
 
     ws_summary
@@ -1618,6 +1644,100 @@ mod tests {
         let path3 = std::env::temp_dir().join("gcsp_export_empty_audit_test.xlsx");
         export_to_xlsx(&empty, &path3).expect("export empty doc");
         assert!(std::fs::metadata(&path3).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn room_summary_bill_and_detail_appendix_no_double_count() {
+        // beta.31 C1+C3 端到端：自动算量（金样墙+两间房）→ 导出
+        // 清单只计地面/踢脚线/墙面汇总与砌体 m³、抹灰 m² 分开；
+        // 计算书/审计表附表含逐间明细子行，计算书中大纲折叠
+        use gcsp_core::door_window::DoorWindowKind;
+        use gcsp_core::{
+            AutoDoorWindowInput, AutoRoomInput, AutoTakeoffInput, AutoTakeoffParams, AutoWallInput,
+            apply_auto_takeoff,
+        };
+        let input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                drawing_id: "D01".into(),
+                storey_height_m: 3.0,
+                default_wall_thickness_m: 0.24,
+                ..AutoTakeoffParams::default()
+            },
+            walls: vec![
+                AutoWallInput::new(8.0, 0.24),
+                AutoWallInput::new(8.0, 0.24),
+                AutoWallInput::new(6.0, 0.24),
+                AutoWallInput::new(6.0, 0.24),
+                AutoWallInput::new(5.76, 0.24),
+            ],
+            door_windows: vec![
+                AutoDoorWindowInput::new(DoorWindowKind::Door, 0.9, 2.1, 1),
+                AutoDoorWindowInput::new(DoorWindowKind::Window, 1.5, 1.5, 1),
+            ],
+            rooms: vec![
+                AutoRoomInput {
+                    door_width_total_m: 0.9,
+                    opening_area_m2: 1.89,
+                    ..AutoRoomInput::new("客厅", 24.0, 20.0)
+                },
+                AutoRoomInput {
+                    door_width_total_m: 0.9,
+                    opening_area_m2: 1.5,
+                    ..AutoRoomInput::new("卧室", 15.0, 16.0)
+                },
+            ],
+            ..AutoTakeoffInput::default()
+        };
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &input).unwrap();
+
+        let bill = bill_of_quantities_rows(&doc);
+        let bill_qty = |name: &str| {
+            bill.iter()
+                .find(|b| b.item_name == name)
+                .unwrap_or_else(|| panic!("清单缺 {name}：{bill:?}"))
+        };
+        // 砌体 m³ 金样、抹灰 m² 单独、房间三类汇总 m²
+        assert_eq!(bill_qty("砌体墙体积（墙体砌筑，240厚）").unit, "m³");
+        assert!((bill_qty("砌体墙体积（墙体砌筑，240厚）").quantity - 23.314).abs() < 0.01);
+        assert_eq!(bill_qty("墙体抹灰面积（240厚，双面）").unit, "m²");
+        assert!((bill_qty("墙体抹灰面积（240厚，双面）").quantity - 194.28).abs() < 0.01);
+        assert!((bill_qty("地面汇总").quantity - 39.0).abs() < 1e-9);
+        assert!((bill_qty("踢脚线汇总").quantity - 3.42).abs() < 1e-9);
+        assert!((bill_qty("墙面汇总").quantity - 104.61).abs() < 1e-9);
+        assert!(
+            !bill
+                .iter()
+                .any(|b| b.item_name.starts_with("客厅") || b.item_name.starts_with("卧室")),
+            "逐间子行不得入清单（防双计）：{bill:?}"
+        );
+
+        // 审计表附表含逐间明细子行与汇总行
+        let audit = audit_rows(&doc);
+        for name in ["客厅地面", "卧室地面", "客厅墙面", "地面汇总", "墙面汇总"]
+        {
+            assert!(audit.iter().any(|a| a.name == name), "审计表缺 {name}");
+        }
+
+        // xlsx：共享字符串含逐间明细与汇总，计算书 sheet 有大纲折叠组
+        let path = std::env::temp_dir().join("gcsp_export_room_summary_test.xlsx");
+        export_to_xlsx(&doc, &path).expect("export room summary");
+        let strings = xlsx_entry_text(&path, "xl/sharedStrings.xml");
+        for expected in [
+            "客厅地面",
+            "卧室墙面",
+            "地面汇总",
+            "墙体抹灰工程",
+            "砌体工程",
+        ] {
+            assert!(strings.contains(expected), "sharedStrings 缺 {expected}");
+        }
+        let sheet1 = xlsx_entry_text(&path, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet1.contains("outlineLevel=\"1\""),
+            "计算书逐间子行应有大纲分组：{sheet1:.500}"
+        );
     }
 
     /// 读回 xlsx（zip）中某个条目的文本内容。

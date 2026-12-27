@@ -30,9 +30,9 @@ use gcsp_core::{
     SheetScopeRecord, Specialty, StoreyHeightEntry, SummaryDimension, SummaryEntry,
     WallDeductionOptions, apply_auto_takeoff, apply_measurement_diff, build_room_rows,
     build_wall_deduction_formula, builtin_constants, check_project,
-    check_room_coverage as core_check_room_coverage, evaluate_tree, parse_door_window_schedule,
-    parse_floor_label, parse_storey_height_table, storey_height_candidates_for_floor, summarize,
-    validate_mapping,
+    check_room_coverage as core_check_room_coverage, evaluate_tree, parameter_vars,
+    parse_door_window_schedule, parse_floor_label, parse_storey_height_table,
+    storey_height_candidates_for_floor, summarize, validate_mapping,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -639,6 +639,9 @@ struct PendingMeasure {
 enum PendingUnsavedAction {
     CreateProject,
     OpenProject,
+    /// beta.31 C4 新建空白 / 打开示例（同走未保存拦截）
+    BlankProject,
+    SampleProject,
 }
 
 /// 图纸画布快捷键动作（画布获得焦点后：+/- 缩放、0 复位、F 主体、方向键平移）
@@ -683,6 +686,10 @@ enum AppMsg {
     ToggleNewDiv(usize),
     ApplyNewPreset([bool; 9]),
     ConfirmCreateProject,
+    /// beta.31 C4 直接新建空白工程（无示例行，保留默认参数/映射）
+    NewBlankProject,
+    /// beta.31 C4 打开内置示例工程（core ProjectDoc::default 示例行）
+    OpenSampleProject,
 
     EditProjectName(String),
     PickOpenProject,
@@ -846,7 +853,12 @@ enum AppMsg {
     DeleteCustomTemplate(usize),
     ColDragPressed(f64),
     ColDragMoved(f64, bool),
-    ColDragReleased,
+    /// beta.31 松手坐标：补齐合并丢弃的末段位移后保存
+    ColDragReleased(f64),
+    /// beta.31 指针移出表头：清列界悬停高亮
+    ColDragExited,
+    /// beta.31 列宽拖拽/悬停移动事件合并丢弃（16/33ms 节流）
+    ColDragCoalesced,
     ToggleSidebar,
     // 工程参数表（core ProjectDoc.parameters）
     ToggleParamsPanel,
@@ -897,6 +909,8 @@ enum AppMsg {
     MoreRebarGroup(String),
     ToggleDiagBanner,
     ToggleCadHelp,
+    /// beta.31 C5 关闭自动算量结果面板
+    CloseAutoResult,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -1053,6 +1067,161 @@ fn polygon_area_m2(pts: &[(f64, f64)], scale: f64) -> f64 {
         sum += x1 * y2 - x2 * y1;
     }
     (sum * 0.5).abs() * scale * scale
+}
+
+/// beta.31 表头拖宽的列宽钳制（settings 下标序：编号/名称/公式/
+/// 单位/工程量/引用代码）。公式列下限与 dynamic_table_cols 显示
+/// 钳制一致取 220：旧版拖宽下限/起始宽用 settings 原始值（可为
+/// 180），显示却钳到 220，往右拖前 40px 显示纹丝不动（死区）。
+const COL_DRAG_MIN_W: [f64; 6] = [56.0, 110.0, 220.0, 86.0, 78.0, 64.0];
+const COL_DRAG_MAX_W: [f64; 6] = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];
+/// 实际显示列序（7 列，含 64px 件数列）→ settings 下标；件数列
+/// 固定宽不可拖，其右界不响应。
+const COL_POS_TO_SETTINGS: [Option<usize>; 7] =
+    [Some(0), Some(1), Some(2), None, Some(3), Some(4), Some(5)];
+
+/// 计算书前 7 列实际显示宽（与 dynamic_table_cols 前 7 项一致，
+/// 来源/状态/备注列不参与拖宽）。表头列界命中、高亮竖线位置、
+/// 拖拽起始宽共用此口径，避免三处各算一份错位。
+fn table_actual_col_widths(cw: &[f64; 6]) -> [f64; 7] {
+    [
+        cw[0].clamp(COL_DRAG_MIN_W[0], COL_DRAG_MAX_W[0]),
+        cw[1].clamp(COL_DRAG_MIN_W[1], COL_DRAG_MAX_W[1]),
+        cw[2].clamp(COL_DRAG_MIN_W[2], COL_DRAG_MAX_W[2]),
+        64.0,
+        cw[3].clamp(COL_DRAG_MIN_W[3], COL_DRAG_MAX_W[3]),
+        cw[4].clamp(COL_DRAG_MIN_W[4], COL_DRAG_MAX_W[4]),
+        cw[5].clamp(COL_DRAG_MIN_W[5], COL_DRAG_MAX_W[5]),
+    ]
+}
+
+/// beta.31 C4 空白工程：无示例行/图纸/量测，保留 core 默认工程
+/// 参数与映射模板（自动算量/公式引用层高等仍可用）。示例工程
+/// 即 core `ProjectDoc::default()`，只从「打开示例」进入。
+fn blank_project_doc() -> ProjectDoc {
+    let mut doc = ProjectDoc::default();
+    doc.project_name = "未命名工程".into();
+    doc.rows.clear();
+    doc.drawings.clear();
+    doc.measurements.clear();
+    doc
+}
+
+/// beta.31 C2 代入值格式化：最多 expr_decimals 位小数、去尾零，
+/// 至少保留一位小数（层高 3.0 不显示成 3）；负值加括号保优先级。
+fn fmt_substituted_value(v: f64, decimals: u8) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    let mut s = format!("{:.*}", decimals as usize, v);
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.push('0');
+        }
+    }
+    if v < 0.0 { format!("({s})") } else { s }
+}
+
+/// beta.31 C2 表格公式列代入显示：把量测代号/工程参数/引用代码/
+/// 内置常量替换为数值（如 `D01_M001*层高` → `13.758×3.0`），
+/// fx 栏与选中行编辑框仍保留代号公式。注释 [..]/【..】/{..}
+/// 原样保留；函数名（后跟左括号）不替换、只代入其参数；未知
+/// 变量保留代号（与公式错误提示对应，不假装有值）。标识符
+/// 扫描口径与 core formula tokenizer 一致（字母/_/非 ASCII 起，
+/// 后续可含数字），避免把变量名子串误替换。
+fn substituted_formula_display(formula: &str, vars: &HashMap<String, f64>, decimals: u8) -> String {
+    fn is_ident_start(c: char) -> bool {
+        c.is_alphabetic()
+            || c == '_'
+            || (!c.is_ascii()
+                && !matches!(
+                    c,
+                    '（' | '）' | '×' | '÷' | '＋' | '－' | '，' | '．' | '【' | '】'
+                ))
+    }
+    fn is_ident_continue(c: char) -> bool {
+        is_ident_start(c) || c.is_ascii_digit()
+    }
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::with_capacity(formula.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        // 注释段原样保留（注释里的代号/数字不代入）
+        let comment_end = match ch {
+            '[' => Some(']'),
+            '【' => Some('】'),
+            '{' => Some('}'),
+            _ => None,
+        };
+        if let Some(end) = comment_end {
+            out.push(ch);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                let done = chars[i] == end;
+                i += 1;
+                if done {
+                    break;
+                }
+            }
+            continue;
+        }
+        if is_ident_start(ch) {
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_ident_continue(chars[i]) {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            // 函数调用：名称保留，参数在后续扫描中代入
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let is_call = j < chars.len() && matches!(chars[j], '(' | '（');
+            match vars.get(&ident) {
+                Some(&v) if !is_call => {
+                    out.push_str(&fmt_substituted_value(v, decimals));
+                }
+                _ => out.push_str(&ident),
+            }
+            continue;
+        }
+        // 运算符显示与计算书习惯一致：* → ×、/ → ÷
+        out.push(match ch {
+            '*' | '＊' => '×',
+            '/' | '／' => '÷',
+            c => c,
+        });
+        i += 1;
+    }
+    out
+}
+
+/// beta.31 表头指针移动事件合并：拖拽中 16ms、悬停 33ms 内重复
+/// 移动丢弃。旧版不合并，高回报率鼠标每秒上百条 ColDragMoved，
+/// 每条都整树 view 重建（80 行表格+侧栏），消息处理跟不上产生
+/// 速度、队列积压，列宽明显滞后于光标（不跟手主因之一）。
+/// 丢弃中间事件不丢位移：拖宽按绝对坐标计算，松手坐标在
+/// ColDragReleased 再补齐末段。
+fn msg_col_moved(info: PointerEventInfo) -> AppMsg {
+    let coalesce_ms: u64 = if info.is_left_button_pressed { 16 } else { 33 };
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_COL_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = LAST_COL_MOVE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < coalesce_ms {
+            return AppMsg::ColDragCoalesced;
+        }
+        LAST_COL_MOVE_MS.store(now_ms, Ordering::Relaxed);
+    }
+    AppMsg::ColDragMoved(info.x, info.is_left_button_pressed)
 }
 
 fn dynamic_table_cols(cw: &[f64; 6], narrow: bool, show_source: bool) -> [GridLength; 10] {
@@ -1640,7 +1809,6 @@ struct GcspApp {
     is_dirty: bool,
 
     cached_evals: Vec<EvalRowOutput>,
-    cached_summary: String,
     /// beta.6 汇总页缓存：分组汇总在 recalc_cache 时算好排序，view 只读，
     /// 不再每帧 summarize+sort（大工程整树重建时避免重影/卡顿）
     cached_summary_entries: Vec<SummaryEntry>,
@@ -1745,8 +1913,14 @@ struct GcspApp {
     /// 重导差异报告 + 被人工覆盖/锁定保留待确认的新量测
     diff_report: Vec<MeasurementDiff>,
     diff_held: Vec<MeasurementRecord>,
-    /// beta.4 表头拖宽状态 (列索引, 起始x, 起始宽度)
+    /// beta.4 表头拖宽状态 (settings 列索引, 起始x, 起始显示宽度)
     col_drag: Option<(usize, f64, f64)>,
+    /// beta.31 表头列界悬停 (settings 列索引)：高亮竖线+左右拖拽
+    /// 光标；拖拽中以 col_drag 为准，悬停只在未拖拽时更新
+    col_hover: Option<usize>,
+    /// beta.31 C5 自动算量结果说明（生成/未生成原因）：结果面板
+    /// 显示、✕ 关闭；不再塞进状态栏长文案
+    auto_result: Option<String>,
     /// beta.4 小屏：左侧栏折叠（窄窗口默认折叠，可手动展开）
     sidebar_collapsed: bool,
     /// 工程参数表编辑区展开状态（计算书页）
@@ -2048,48 +2222,9 @@ impl GcspApp {
 
     fn recalc_cache(&mut self) {
         self.cached_evals = evaluate_tree(&self.doc);
-        let d = self.doc.total_decimals;
-        // beta.22 合计按清单项分别汇总（编码+名称+单位），不同清单项
-        // 即使同为 m³ 也不混加（混凝土/砌体/砂浆分开）
-        let mut item_totals: BTreeMap<(String, String, String), f64> = BTreeMap::new();
-        for (row, ev) in self.doc.rows.iter().zip(self.cached_evals.iter()) {
-            if row.kind == RowKind::Item {
-                if let Ok(val) = ev.subtotal {
-                    let u = if row.unit.trim().is_empty() {
-                        "无单位".into()
-                    } else {
-                        row.unit.trim().to_string()
-                    };
-                    *item_totals
-                        .entry((row.item_code.trim().to_string(), row.name.clone(), u))
-                        .or_insert(0.0) += val;
-                }
-            }
-        }
-        self.cached_summary = if item_totals.is_empty() {
-            "暂无计算项".into()
-        } else {
-            let parts: Vec<String> = item_totals
-                .iter()
-                .take(6)
-                .map(|((code, name, u), v)| {
-                    if code.is_empty() {
-                        format!("{name} {} {u}", fmt_qty(*v, d))
-                    } else {
-                        format!("{code} {name} {} {u}", fmt_qty(*v, d))
-                    }
-                })
-                .collect();
-            if item_totals.len() > 6 {
-                format!(
-                    "{} | …共{}项（汇总页看全）",
-                    parts.join("  |  "),
-                    item_totals.len()
-                )
-            } else {
-                parts.join("  |  ")
-            }
-        };
+        // beta.31 C5 状态栏精简后不再算全工程汇总串（原 cached_summary
+        // 每帧塞状态栏）；分部小计/错误/待核对由 status_bar_text 现算，
+        // 全量汇总在汇总页。
         // beta.6：分组汇总缓存（楼层→专业→清单项排序），汇总页 view 直接读，
         // 数据变化时随 recalc_cache 一并刷新，避免每帧重算导致过渡重影。
         let mut entries = summarize(&self.doc, SummaryDimension::FloorListItem);
@@ -3138,6 +3273,172 @@ impl GcspApp {
             out[i] = COL_MIN_W[i] + (user[i] - COL_MIN_W[i]).max(0.0) * factor;
         }
         out
+    }
+
+    /// beta.31 表头列界命中：x 为表头覆盖层内坐标，返回
+    /// (settings 列索引, 该列当前显示宽)。容差 ±7px；件数列右界
+    /// 不可拖返回 None。窄屏压缩时按压缩后显示宽命中，拖动增量
+    /// 直接加到 settings 宽（显示按压缩比例跟随，不再整段禁用）。
+    fn col_boundary_at(&self, x: f64) -> Option<(usize, f64)> {
+        let actual = table_actual_col_widths(&self.eff_col_widths());
+        let mut acc = 0.0;
+        for (pos, w) in actual.iter().enumerate() {
+            acc += w;
+            if (x - acc).abs() <= 7.0 {
+                return COL_POS_TO_SETTINGS[pos].map(|idx| (idx, actual[pos]));
+            }
+        }
+        None
+    }
+
+    /// beta.31 拖宽实时应用：精确跟随光标（1px 取整），不再 4px
+    /// 量化+≥4px 阈值——旧版默认宽 78/86/82 不是 4 的倍数，
+    /// 量化后与现宽差恒为 2px 不达阈值，小幅拖动完全不动、
+    /// 拖过头才跳 6px，是「不跟手/无显示」的直接原因。
+    fn apply_col_drag_to(&mut self, x: f64) {
+        if let Some((idx, start_x, start_w)) = self.col_drag {
+            let w = (start_w + (x - start_x))
+                .clamp(COL_DRAG_MIN_W[idx], COL_DRAG_MAX_W[idx])
+                .round();
+            if (w - self.settings.col_widths[idx]).abs() >= 0.5 {
+                self.settings.col_widths[idx] = w;
+            }
+        }
+    }
+
+    /// beta.31 C5 状态栏精简文本：只显示选中分部小计、错误数、
+    /// 待核对数。选中分部 = 选中行所属的顶层（level 0）分组
+    /// （选中分组本身亦然；无顶层分组时退到最近的父分组）；
+    /// 小计取 evaluate_tree 的 group_totals（多单位并列显示，
+    /// 不混加不同单位）。
+    fn status_bar_text(&self) -> String {
+        let d = self.doc.total_decimals;
+        let (mut n_error, mut n_pending) = (0usize, 0usize);
+        for (row, ev) in self.doc.rows.iter().zip(self.cached_evals.iter()) {
+            if row.kind != RowKind::Item {
+                continue;
+            }
+            if ev.subtotal.is_err() {
+                n_error += 1;
+            } else if row.effective_review_status(false) == ReviewStatus::Pending {
+                n_pending += 1;
+            }
+        }
+        let subtotal_txt = self
+            .selected_row_idx
+            .filter(|&i| i < self.doc.rows.len())
+            .and_then(|sel| {
+                let mut parent_group = None;
+                for i in (0..=sel).rev() {
+                    let r = &self.doc.rows[i];
+                    if r.kind == RowKind::Group {
+                        if r.level == 0 {
+                            return Some(i);
+                        }
+                        if parent_group.is_none() {
+                            parent_group = Some(i);
+                        }
+                    }
+                }
+                parent_group
+            })
+            .map(|gi| {
+                let name = &self.doc.rows[gi].name;
+                match self.cached_evals.get(gi) {
+                    Some(ev) if !ev.group_totals.is_empty() => format!(
+                        "选中分部小计：{name} {}",
+                        ev.group_totals
+                            .iter()
+                            .map(|(u, v)| format!("{} {u}", fmt_qty(*v, d)))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    ),
+                    _ => format!("选中分部小计：{name} —"),
+                }
+            })
+            .unwrap_or_else(|| "选中分部小计：—".into());
+        // C5 精简口径保留，但操作提示（导入错误/层高确认等
+        // status_text）须有可见出口：结果面板未打开时以短提示
+        // 附在末尾（截断 60 字），不恢复旧长汇总串。
+        let hint = if self.auto_result.is_none() && !self.status_text.trim().is_empty() {
+            let t: String = self.status_text.chars().take(60).collect();
+            format!("   |   {t}")
+        } else {
+            String::new()
+        };
+        format!("{subtotal_txt}   |   错误 {n_error}   |   待核对 {n_pending}{hint}")
+    }
+
+    /// beta.31 C5 自动算量说明进结果面板（状态栏已精简，不再
+    /// 承载长说明）；status_text 同步保留供内部/日志口径一致。
+    fn show_auto_result(&mut self, text: String) {
+        self.status_text = text.clone();
+        self.auto_result = Some(text);
+    }
+
+    /// beta.31 C4 整体替换工程（新建空白/打开示例共用）：清图纸
+    /// 工作态/识别结果/检查/差异/筛选，避免旧工程残留串到新工程
+    /// （旧 ConfirmCreateProject 只清一部分，几何/平法结果靠
+    /// scanned_for 不匹配被动隐藏）。调用方负责未保存拦截与撤销。
+    fn replace_project_doc(&mut self, doc: ProjectDoc, status: String) {
+        self.doc = doc;
+        self.current_file = None;
+        self.focus_group_idx = None;
+        self.focus_only = false;
+        self.active_drawing_idx = None;
+        self.cad_doc = None;
+        self.cad_highlight_layer = None;
+        self.cad_focus_bounds = None;
+        self.cad_selected_region = None;
+        self.cad_pending = None;
+        self.cad_measure_first = None;
+        self.cad_excluded_blocks.clear();
+        self.cad_uncertain_cache.clear();
+        self.cad_block_counts_cache.clear();
+        self.cad_unclaimed_cache.clear();
+        self.geo_candidates.clear();
+        self.geo_checked.clear();
+        self.geo_scanned_for = None;
+        self.geo_selected = None;
+        self.rebar_annotations.clear();
+        self.rebar_checked.clear();
+        self.rebar_scanned_for = None;
+        self.rebar_selected = None;
+        self.layer_assignments.clear();
+        self.show_layer_assign = false;
+        self.scan_pdf_notice = None;
+        self.calib_active = false;
+        self.calib_first = None;
+        self.calib_raw_dist = None;
+        self.cad_poly_pts.clear();
+        self.whole_storey_confirmed_m = None;
+        self.storey_prefill_note.clear();
+        self.storey_prefilled_heights.clear();
+        self.check_issues.clear();
+        self.check_ran = false;
+        self.diff_report.clear();
+        self.diff_held.clear();
+        self.row_search.clear();
+        self.row_status_filter = RowStatusFilter::All;
+        self.table_page = 0;
+        self.summary_page = 0;
+        self.auto_result = None;
+        self.show_new_proj_bar = false;
+        self.restore_sheet_scopes_from_doc();
+        self.refresh_param_drafts();
+        self.selected_row_idx = if self.doc.rows.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.draft = DraftRow::default();
+        self.recalc_cache();
+        if let Some(i) = self.selected_row_idx {
+            self.load_row_into_draft(i);
+        }
+        self.tab = WorkspaceTab::TreeTable;
+        self.is_dirty = true;
+        self.status_text = status;
     }
 
     /// 画布显示宽 effective：评审顺序4 工具栏合并后画布放大——默认
@@ -4310,7 +4611,8 @@ impl GcspApp {
     /// 两套标记行由 core 一并清理，两个入口合并防重复计量。
     fn generate_auto_rows(&mut self, selected: &[GeoCandidate]) {
         let outcome = self.generate_auto_rows_for_scope(self.active_scope, selected, true, true);
-        self.status_text = outcome.status;
+        // beta.31 C5 生成说明进结果面板，不再进状态栏
+        self.show_auto_result(outcome.status);
     }
 
     /// 一幅（scope_idx=Some）或整图（None）的自动算量。
@@ -4890,7 +5192,7 @@ impl GcspApp {
     fn generate_geo_rows(&mut self) {
         let d_id: String = self.active_drawing_id();
         if self.cad_doc.is_none() || self.geo_scanned_for.as_deref() != Some(d_id.as_str()) {
-            self.status_text = "几何识别：请先点「几何识别」扫描当前图纸，再确认生成".into();
+            self.show_auto_result("几何识别：请先点「几何识别」扫描当前图纸，再确认生成".into());
             return;
         }
         let selected: Vec<GeoCandidate> = self
@@ -4901,8 +5203,9 @@ impl GcspApp {
             .map(|(c, _)| c.clone())
             .collect();
         if selected.is_empty() {
-            self.status_text =
-                "几何识别：未勾选任何候选，未生成计算行（可在列表中勾选或点全选）".into();
+            self.show_auto_result(
+                "几何识别：未勾选任何候选，未生成计算行（可在列表中勾选或点全选）".into(),
+            );
             return;
         }
         self.generate_auto_rows(&selected);
@@ -4912,7 +5215,7 @@ impl GcspApp {
     /// 按默认勾选阈值取候选，再走单一自动算量生成。停用图层总长算墙。
     fn generate_component_rows(&mut self) {
         if self.cad_doc.is_none() {
-            self.status_text = "请先导入图纸，再自动算量".into();
+            self.show_auto_result("请先导入图纸，再自动算量".into());
             return;
         }
         self.scan_geometry();
@@ -4933,13 +5236,14 @@ impl GcspApp {
     /// 当前选定分幅/几何勾选列表不被批量过程改动。
     fn generate_all_plan_scopes(&mut self) {
         let Some(cad) = self.cad_doc.clone() else {
-            self.status_text = "请先导入图纸，再计算全部平面图幅".into();
+            self.show_auto_result("请先导入图纸，再计算全部平面图幅".into());
             return;
         };
         if self.sheet_scopes.is_empty() {
-            self.status_text =
+            self.show_auto_result(
                 "计算全部平面图幅：尚未分幅，请先点「自动分幅」（或整图确认层高后点「自动算量」）"
-                    .into();
+                    .into(),
+            );
             return;
         }
         // 先全幅预填楼层/层数/层高，再逐幅生成（层高缺失幅在
@@ -4959,14 +5263,14 @@ impl GcspApp {
         let excluded_n = kinds.iter().filter(|k| **k == SheetKind::Excluded).count();
         let unknown_n = kinds.iter().filter(|k| **k == SheetKind::Unknown).count();
         if plan_indices.is_empty() {
-            self.status_text = format!(
+            self.show_auto_result(format!(
                 "计算全部平面图幅：未检出平面图幅（排除幅{excluded_n}、未知幅{unknown_n}），未知幅请逐幅选定核对后单幅算量{}",
                 if storey_note.is_empty() {
                     String::new()
                 } else {
                     format!("；{storey_note}")
                 }
-            );
+            ));
             return;
         }
         // 至少一幅层高齐全才记撤销快照（全批一次撤销）
@@ -5022,7 +5326,7 @@ impl GcspApp {
                 self.load_row_into_draft(start);
             }
         }
-        self.status_text = format!(
+        self.show_auto_result(format!(
             "计算全部平面图幅：生成 {}/{} 幅（共{total_items}项、墙体积{total_wall_vol:.2}m³）{}{}{}{}",
             done.len(),
             plan_indices.len(),
@@ -5053,7 +5357,7 @@ impl GcspApp {
             } else {
                 format!("；{storey_note}")
             }
-        );
+        ));
     }
 
     /// beta.29 A1 确认整图层高：把当前整图层高（工程参数或
@@ -5191,7 +5495,8 @@ impl Component for GcspApp {
             new_proj_divs: [true, true, true, true, true, false, true, true, true],
             active_drag_edge: 0,
             tab: WorkspaceTab::TreeTable,
-            doc: ProjectDoc::default(),
+            // beta.31 C4 默认空白工程；示例只从「打开示例」进入
+            doc: blank_project_doc(),
             edit_session: None,
             edit_field: 0,
             show_more_buttons: false,
@@ -5201,8 +5506,7 @@ impl Component for GcspApp {
             cached_evals: Vec::new(),
             cached_summary_entries: Vec::new(),
             summary_page: 0,
-            cached_summary: String::new(),
-            selected_row_idx: Some(2),
+            selected_row_idx: None,
             focus_group_idx: None,
             focus_only: false,
             current_file: None,
@@ -5215,7 +5519,7 @@ impl Component for GcspApp {
             check_issues: Vec::new(),
             check_ran: false,
             status_text: format!(
-                "v{} · 图纸与量测随 .gcsp 保存 · 自动保存草稿已启用",
+                "v{} · 空白工程：导入图纸自动算量，或顶部「打开示例」看示例",
                 env!("CARGO_PKG_VERSION")
             ),
             wizard_spec: Specialty::Civil,
@@ -5265,6 +5569,8 @@ impl Component for GcspApp {
             diff_report: Vec::new(),
             diff_held: Vec::new(),
             col_drag: None,
+            col_hover: None,
+            auto_result: None,
             sidebar_collapsed: false,
             show_params: false,
             param_value_drafts: Vec::new(),
@@ -5317,7 +5623,7 @@ impl Component for GcspApp {
             rebar_group_visible: HashMap::new(),
         };
         app.recalc_cache();
-        app.load_row_into_draft(2);
+        app.refresh_param_drafts();
         app.load_wizard_defaults(WizardKind::PitEarthwork);
         app
     }
@@ -5330,6 +5636,14 @@ impl Component for GcspApp {
                 | AppMsg::InitTray
                 | AppMsg::CadPointerMoved(..)
                 | AppMsg::CadPointerPressed(..)
+                // beta.31 列宽拖拽/悬停同理：不触发自动保存序列化
+                // （旧版每条移动都走 write_autosave_draft 检查，
+                // 到 2s 节流点时还会整工程序列化，拖拽中途卡顿）
+                | AppMsg::ColDragPressed(_)
+                | AppMsg::ColDragMoved(..)
+                | AppMsg::ColDragReleased(_)
+                | AppMsg::ColDragExited
+                | AppMsg::ColDragCoalesced
         );
         // 评审顺序4：右栏页签自动跟随（新结果/新待确认不被藏在别的页签里）
         let prev_pending = self.cad_pending.is_some();
@@ -5569,6 +5883,12 @@ impl Component for GcspApp {
                     Some(PendingUnsavedAction::OpenProject) => {
                         self.update(AppMsg::PickOpenProject, context)
                     }
+                    Some(PendingUnsavedAction::BlankProject) => {
+                        self.update(AppMsg::NewBlankProject, context)
+                    }
+                    Some(PendingUnsavedAction::SampleProject) => {
+                        self.update(AppMsg::OpenSampleProject, context)
+                    }
                     None => {}
                 }
             }
@@ -5718,6 +6038,50 @@ impl Component for GcspApp {
                         "已创建【{}】（含 {div_cnt} 个所选分部）",
                         self.doc.project_name
                     );
+                }
+            }
+            // beta.31 C4 新建空白 / 打开示例：同新建走未保存拦截，
+            // 确认条二次确认后重入（pending==自身即放行）
+            AppMsg::NewBlankProject => {
+                if self.is_dirty && self.pending_unsaved != Some(PendingUnsavedAction::BlankProject)
+                {
+                    self.pending_unsaved = Some(PendingUnsavedAction::BlankProject);
+                    self.write_autosave_draft();
+                    self.status_text = format!(
+                        "⚠ 当前工程有未保存修改！草稿已自动保存到 {}。请在顶部确认条选择「放弃未保存并继续」或「取消」，或先点保存。",
+                        Self::autosave_draft_path().display()
+                    );
+                } else {
+                    self.pending_unsaved = None;
+                    self.push_undo();
+                    self.replace_project_doc(
+                        blank_project_doc(),
+                        "已新建空白工程：导入图纸自动算量，或点「+明细」手工录入".into(),
+                    );
+                }
+            }
+            AppMsg::OpenSampleProject => {
+                if self.is_dirty
+                    && self.pending_unsaved != Some(PendingUnsavedAction::SampleProject)
+                {
+                    self.pending_unsaved = Some(PendingUnsavedAction::SampleProject);
+                    self.write_autosave_draft();
+                    self.status_text = format!(
+                        "⚠ 当前工程有未保存修改！草稿已自动保存到 {}。请在顶部确认条选择「放弃未保存并继续」或「取消」，或先点保存。",
+                        Self::autosave_draft_path().display()
+                    );
+                } else {
+                    self.pending_unsaved = None;
+                    self.push_undo();
+                    self.replace_project_doc(
+                        ProjectDoc::default(),
+                        "已打开示例工程（示例住宅楼）：改公式/参数看联动，正式算量请新建空白或导入图纸".into(),
+                    );
+                    // 示例默认选中首条明细，fx 栏直接可见代号公式
+                    if self.doc.rows.len() > 2 {
+                        self.selected_row_idx = Some(2);
+                        self.load_row_into_draft(2);
+                    }
                 }
             }
             AppMsg::EditProjectName(s) => {
@@ -6221,6 +6585,9 @@ impl Component for GcspApp {
             }
             AppMsg::ToggleCadHelp => {
                 self.cad_help_expanded = !self.cad_help_expanded;
+            }
+            AppMsg::CloseAutoResult => {
+                self.auto_result = None;
             }
             AppMsg::ToggleMappingPanel => {
                 self.show_mapping = !self.show_mapping;
@@ -8582,64 +8949,54 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::ColDragPressed(x) => {
-                // beta.30 B1 删列宽-/+后拖表头为唯一入口：列界按实际
-                // 列定义累计（含64px件数列、公式列钳220、eff压缩宽），
-                // 旧版按settings原始宽累计，cw[3..]列界错位64px以上。
-                if self.is_narrow() {
-                    self.status_text = "窄屏列宽已压缩，拉宽窗口后再拖表头调列宽".into();
-                } else {
-                    let cw = self.eff_col_widths();
-                    let actual = [
-                        cw[0].clamp(56.0, 140.0),
-                        cw[1].clamp(110.0, 360.0),
-                        cw[2].clamp(220.0, 680.0),
-                        64.0,
-                        cw[3].clamp(86.0, 140.0),
-                        cw[4].clamp(78.0, 180.0),
-                        cw[5].clamp(64.0, 140.0),
-                    ];
-                    // 实际列序→settings下标（件数列3不可拖）
-                    let map = [
-                        Some(0usize),
-                        Some(1),
-                        Some(2),
-                        None,
-                        Some(3),
-                        Some(4),
-                        Some(5),
-                    ];
-                    let mut acc = 0.0;
-                    for (pos, w) in actual.iter().enumerate() {
-                        acc += w;
-                        if (x - acc).abs() <= 7.0 {
-                            if let Some(idx) = map[pos] {
-                                self.col_drag = Some((idx, x, self.settings.col_widths[idx]));
-                                self.status_text =
-                                    format!("拖动调整第 {} 列宽（松手保存）", idx + 1);
-                            }
-                            break;
-                        }
+                // beta.31 起始宽取当前显示宽（非 settings 原始值，
+                // 公式列原始 180 显示钳 220 时不再有 40px 死区）；
+                // 窄屏压缩时同样可拖（增量加到 settings 宽）。
+                match self.col_boundary_at(x) {
+                    Some((idx, display_w)) => {
+                        self.col_drag = Some((idx, x, display_w));
+                        self.col_hover = Some(idx);
+                    }
+                    None => {
+                        self.col_drag = None;
+                        self.col_hover = None;
                     }
                 }
             }
             AppMsg::ColDragMoved(x, pressed) => {
-                if !pressed {
-                    self.col_drag = None;
-                } else if let Some((idx, start_x, start_w)) = self.col_drag {
-                    let min_w = [56.0, 110.0, 220.0, 86.0, 78.0, 64.0][idx];
-                    let max_w = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0][idx];
-                    // beta.7 重影：列宽量化到 4px 步进，微动不触发整树重建
-                    let w = ((start_w + (x - start_x)).clamp(min_w, max_w) / 4.0).round() * 4.0;
-                    if (w - self.settings.col_widths[idx]).abs() >= 4.0 {
-                        self.settings.col_widths[idx] = w;
+                if pressed {
+                    // 拖拽中实时更新列宽跟手（事件已在回调层合并）
+                    self.apply_col_drag_to(x);
+                } else if self.col_drag.is_some() {
+                    // 未收到 Released 就变成未按下（捕获丢失/移出
+                    // 窗口松手）：按当前坐标收尾并保存，旧版直接
+                    // 丢弃 col_drag 不落盘，改宽重启即还原。
+                    self.apply_col_drag_to(x);
+                    if let Some((idx, _, _)) = self.col_drag.take() {
+                        self.col_hover = Some(idx);
+                        tray::save_settings(&self.settings);
                     }
+                } else {
+                    // 悬停：只更新列界高亮/光标状态
+                    self.col_hover = self.col_boundary_at(x).map(|(idx, _)| idx);
                 }
             }
-            AppMsg::ColDragReleased => {
-                if self.col_drag.take().is_some() {
+            AppMsg::ColDragReleased(x) => {
+                if self.col_drag.is_some() {
+                    // 补齐合并丢弃的末段位移再保存
+                    self.apply_col_drag_to(x);
+                    if let Some((idx, _, _)) = self.col_drag.take() {
+                        self.col_hover = Some(idx);
+                    }
                     tray::save_settings(&self.settings);
                 }
             }
+            AppMsg::ColDragExited => {
+                if self.col_drag.is_none() {
+                    self.col_hover = None;
+                }
+            }
+            AppMsg::ColDragCoalesced => {} // 事件合并丢弃，无状态变化
             AppMsg::ToggleSidebar => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
             }
@@ -9022,6 +9379,22 @@ impl Component for GcspApp {
                                     },
                                 ))
                                 .on_click(context.message(AppMsg::ToggleNewProjBar)),
+                            // beta.31 C4 默认空白工程，示例/空白均从
+                            // 顶部按钮显式打开（窄屏用短文案防挤压）
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_bg))
+                                .content(btn_txt(
+                                    if narrow { "空白" } else { "新建空白" },
+                                    pal.text_pri,
+                                ))
+                                .on_click(context.message(AppMsg::NewBlankProject)),
+                            Button::new()
+                                .background(Brush::Solid(pal.btn_bg))
+                                .content(btn_txt(
+                                    if narrow { "示例" } else { "打开示例" },
+                                    pal.text_pri,
+                                ))
+                                .on_click(context.message(AppMsg::OpenSampleProject)),
                             Button::new()
                                 .background(Brush::Solid(pal.btn_bg))
                                 .content(btn_txt("打开", pal.text_pri))
@@ -9890,6 +10263,40 @@ impl Component for GcspApp {
                     Grid::new().grid_row(2).into()
                 };
 
+                // beta.31 表头列界高亮：悬停 2px、拖拽中 3px 竖线
+                // （旧版无任何显示，用户不知道哪条线可拖/拖的是哪列）；
+                // 高亮层在透明覆盖层之下，不挡指针。
+                let col_active_idx = self.col_drag.map(|(i, _, _)| i).or(self.col_hover);
+                let col_highlight: View = match col_active_idx {
+                    Some(idx) => {
+                        let actual = table_actual_col_widths(&self.eff_col_widths());
+                        let boundary_x: f64 = actual
+                            .iter()
+                            .enumerate()
+                            .take_while(|(pos, _)| {
+                                COL_POS_TO_SETTINGS[*pos] != Some(idx)
+                            })
+                            .map(|(_, w)| *w)
+                            .sum::<f64>()
+                            + actual[COL_POS_TO_SETTINGS
+                                .iter()
+                                .position(|m| *m == Some(idx))
+                                .unwrap_or(0)];
+                        let line_w = if self.col_drag.is_some() { 3.0 } else { 2.0 };
+                        Border::new()
+                            .background(Brush::Solid(pal.sel_bar))
+                            .width(line_w)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .margin(Thickness::new(
+                                (boundary_x - line_w / 2.0).max(0.0),
+                                0.0,
+                                0.0,
+                                0.0,
+                            ))
+                            .into()
+                    }
+                    None => Grid::new().into(),
+                };
                 let list_header = Grid::new().grid_row(3).height(30.0).children((
                     Border::new().background(Brush::Solid(pal.header_bg)).border_brush(Brush::Solid(pal.border)).border_thickness(Thickness::uniform(1.0)),
                     Grid::new().columns(cols).children((
@@ -9904,12 +10311,21 @@ impl Component for GcspApp {
                         lined_cell(8, "状态", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
                         lined_cell(9, "备注", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, false),
                     )),
-                    // beta.4 拖表头竖线调列宽：透明覆盖层捕获指针，按列界位置判定
+                    col_highlight,
+                    // beta.4 拖表头竖线调列宽：透明覆盖层捕获指针，按列界
+                    // 位置判定。beta.31：列界悬停/拖拽时光标变左右拖拽
+                    // 形状；移动事件合并（msg_col_moved）；移出清悬停。
                     Border::new().background(Brush::Solid(Color::transparent()))
                         .capture_pointer_on_press(true)
+                        .pointer_cursor(if col_active_idx.is_some() {
+                            InputSystemCursorShape::SizeWestEast
+                        } else {
+                            InputSystemCursorShape::Arrow
+                        })
                         .on_pointer_pressed(context.callback(|info: PointerEventInfo| AppMsg::ColDragPressed(info.x)))
-                        .on_pointer_moved(context.callback(|info: PointerEventInfo| AppMsg::ColDragMoved(info.x, info.is_left_button_pressed)))
-                        .on_pointer_released(context.callback(|_info: PointerEventInfo| AppMsg::ColDragReleased)),
+                        .on_pointer_moved(context.callback(msg_col_moved))
+                        .on_pointer_released(context.callback(|info: PointerEventInfo| AppMsg::ColDragReleased(info.x)))
+                        .on_pointer_exited(context.callback(|_info: PointerEventInfo| AppMsg::ColDragExited)),
                 ));
 
                 let cur_unit_idx = UNIT_OPTIONS.iter().position(|&u| u == self.draft.unit.trim());
@@ -9952,7 +10368,66 @@ impl Component for GcspApp {
                 let table_page = self.table_page.min(table_pages - 1);
                 let page_start = table_page * TABLE_PAGE_SIZE;
                 let page_end = (page_start + TABLE_PAGE_SIZE).min(table_total);
+                // beta.31 C2 公式列代入显示（本页行）：变量表口径与
+                // core evaluate_tree 一致（内置常量 < 工程参数 <
+                // 量测代号 < 上方计算行引用代码/R序号，后注入覆盖），
+                // 按行序推进、只对本页明细行生成代入串，避免整表
+                // 每帧拼串；下方行变量不提前代入（前向引用本就报错）。
+                let formula_display: HashMap<usize, String> = {
+                    let page_set: HashSet<usize> =
+                        visible_idx[page_start..page_end].iter().copied().collect();
+                    let mut vars: HashMap<String, f64> = HashMap::new();
+                    for (k, v, _) in builtin_constants() {
+                        vars.insert(k.to_string(), v);
+                    }
+                    for (k, v) in parameter_vars(&self.doc.parameters) {
+                        vars.insert(k, v);
+                    }
+                    for m in &self.doc.measurements {
+                        vars.insert(m.id.clone(), m.raw_value);
+                    }
+                    let mut out: HashMap<usize, String> = HashMap::new();
+                    let mut seq = 0usize;
+                    for (idx, row) in self.doc.rows.iter().enumerate() {
+                        if row.kind != RowKind::Item {
+                            continue;
+                        }
+                        seq += 1;
+                        if page_set.contains(&idx) {
+                            out.insert(
+                                idx,
+                                substituted_formula_display(
+                                    &row.formula,
+                                    &vars,
+                                    self.doc.expr_decimals,
+                                ),
+                            );
+                        }
+                        if let Some(ev) = evals.get(idx) {
+                            if let Ok(sub_val) = ev.subtotal {
+                                vars.insert(format!("R{seq}"), sub_val);
+                                let vn = row.var_name.trim();
+                                if !vn.is_empty() {
+                                    vars.insert(vn.to_string(), sub_val);
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
                 let mut row_views: Vec<View> = Vec::new();
+                // beta.31 C4 空白工程空表提示（无行时指明下一步与示例入口）
+                if self.doc.rows.is_empty() {
+                    row_views.push(
+                        TextBlock::new()
+                            .text("空白工程：顶部「导入 DWG/DXF/PDF」导入图纸后自动算量，或点「+明细」手工录入；想先看效果点顶部「打开示例」。")
+                            .foreground(fg_mut.clone())
+                            .font_size(12.5)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .margin(Thickness::new(12.0, 16.0, 12.0, 0.0))
+                            .into(),
+                    );
+                }
                 for &idx in &visible_idx[page_start..page_end] {
                     let row = &self.doc.rows[idx];
                     let ev = &evals[idx];
@@ -10035,7 +10510,8 @@ impl Component for GcspApp {
                             let rg = Grid::new().columns(cols).children((
                                 lined_cell(0, ev.tree_code.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(1, row.name.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(2, row.formula.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
+                                // beta.31 C2 公式列显示代入值；代号公式在 fx 栏/选中编辑框
+                                lined_cell(2, formula_display.get(&idx).map(|s| s.as_str()).unwrap_or(row.formula.as_str()), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(3, row.count_expr.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(4, row.unit.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(5, &qty_s, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
@@ -11826,43 +12302,17 @@ impl Component for GcspApp {
             Grid::new().grid_column(4).into()
         };
 
-        let save_badge = if self.is_dirty {
-            "未保存"
-        } else {
-            "已保存"
-        };
-        // beta.9 预览线指示：预览拖拽中状态栏显示目标数值（内容区
-        // 冻结不重排），分隔条本身高亮加粗（见各 handle 宽度），
-        // 松手才应用布局。
-        let drag_preview_txt: String = match self.drag_preview {
-            Some((mode, lw, rw, pct, dh)) => format!(
-                "   |   预览线：{}（松手应用）",
-                match mode {
-                    1 => format!("左栏宽 {lw:.0}px"),
-                    2 => format!("右栏宽 {rw:.0}px"),
-                    3 => format!("目录占比 {pct:.0}%"),
-                    4 => format!("详情高 {dh:.0}px"),
-                    _ => format!("左{lw:.0}/右{rw:.0}/目录{pct:.0}%/详情{dh:.0}"),
-                }
-            ),
-            None => String::new(),
-        };
+        // beta.31 C5 状态栏精简：只显示选中分部小计、错误数、
+        // 待核对数（未保存由顶部「保存 *」+标题 * 表示；自动算量
+        // 说明改结果面板；分隔条预览靠分隔条高亮，目标数值不再
+        // 占状态栏）。
         let status_bar = round_card(
             pal.toolbar_bg,
             pal.border,
             Thickness::new(10.0, 5.0, 10.0, 5.0),
             6.0,
             TextBlock::new()
-                .text(format!(
-                    "[{save_badge}]  汇总 -> {}   |   {}{drag_preview_txt}{}",
-                    self.cached_summary,
-                    self.status_text,
-                    if narrow {
-                        "   |   窄屏模式：常量/模板已自动折叠，拉宽恢复"
-                    } else {
-                        ""
-                    }
-                ))
+                .text(self.status_bar_text())
                 .foreground(fg_mut)
                 .font_size(12.0),
         )
@@ -12228,10 +12678,59 @@ impl Component for GcspApp {
             Grid::new().into()
         };
 
+        // beta.31 C5 自动算量结果面板：非模态浮层（同设置/映射
+        // 覆盖层口径），长说明可滚动、✕ 关闭；生成后切到计算书
+        // 时面板仍在，用户看完说明再关，不被状态栏截断。
+        let auto_result_panel: View = match &self.auto_result {
+            Some(text) => {
+                let panel_w = if self.client_size_dip.0 > 0.0 {
+                    (self.client_size_dip.0 - 32.0).clamp(320.0, 640.0)
+                } else {
+                    640.0
+                };
+                round_card(
+                    pal.grp1_bg,
+                    pal.sel_bar,
+                    Thickness::new(12.0, 10.0, 12.0, 10.0),
+                    10.0,
+                    StackPanel::new().spacing(8.0).children((
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .children((
+                                TextBlock::new()
+                                    .text("自动算量结果")
+                                    .foreground(fg_acc.clone())
+                                    .font_size(14.0)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                Button::new()
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .content(btn_txt("✕ 关闭", pal.text_pri))
+                                    .on_click(context.message(AppMsg::CloseAutoResult)),
+                            )),
+                        ScrollViewer::new().max_height(420.0).content(
+                            TextBlock::new()
+                                .text(text.as_str())
+                                .foreground(fg_pri.clone())
+                                .font_size(12.5)
+                                .text_wrapping(TextWrapping::Wrap),
+                        ),
+                    )),
+                )
+                .width(panel_w)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Top)
+                .margin(Thickness::new(0.0, 52.0, 12.0, 0.0))
+                .into()
+            }
+            None => Grid::new().into(),
+        };
+
         let outer = Grid::new().children((
             Border::new().background(Brush::Solid(pal.canvas_bg)),
             root_grid,
             overlay_panel,
+            auto_result_panel,
         ));
         let dirty_mark = if self.is_dirty { " *" } else { "" };
         let title = format!(

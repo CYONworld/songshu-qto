@@ -369,8 +369,14 @@ impl MappingRule {
         } else {
             meas.label.clone()
         };
+        // 单位为空时先按结算口径推断（墙/柱/梁 m³、门窗樘、
+        // 抹灰/地面/墙面 m²），不得直接回退量测单位——墙面积量测
+        // 回退会生成「砌体墙 m²」假结算行（beta.31 核查）；
+        // 推断不出才回退量测单位。
         let unit = if self.unit.trim().is_empty() {
-            meas.unit.clone()
+            settlement_unit_for(&self.category, &name)
+                .map(str::to_string)
+                .unwrap_or_else(|| meas.unit.clone())
         } else {
             self.unit.clone()
         };
@@ -512,14 +518,16 @@ pub fn settlement_unit_for(category: &str, item_name: &str) -> Option<&'static s
     {
         return Some("m³");
     }
-    let area_item = ["抹灰", "墙面", "地面", "天棚", "吊顶"]
+    // 踢脚在本应用按面积 m² 结算（房间联动行口径）；「踢脚线长度」
+    // 等长度中间量已在上方长度类豁免，不受此条影响
+    let area_item = ["抹灰", "墙面", "地面", "天棚", "吊顶", "踢脚"]
         .iter()
         .any(|k| item_clean.contains(k))
         || (item_clean.contains("模板")
             && (cat.contains("模板")
                 || item_clean.contains("接触面积")
                 || item_clean.contains("模板工程")));
-    let area_cat = ["抹灰", "墙面", "地面", "天棚", "吊顶", "模板"]
+    let area_cat = ["抹灰", "墙面", "地面", "天棚", "吊顶", "踢脚", "模板"]
         .iter()
         .any(|k| cat.contains(k));
     if area_item || area_cat {
@@ -916,6 +924,23 @@ pub struct CalcRow {
     /// 清单项目特征（如 "240厚页岩砖，M5砂浆"），清单导出用；空时回退备注。旧文件默认空
     #[serde(default)]
     pub item_feature: String,
+}
+
+/// 汇总子行标记（beta.31 C1）：逐间明细子行备注带此标记。
+///
+/// 子行只作汇总行公式引用与导出附表（计算书/审计表）逐间追溯，
+/// **不参与**分组小计（[`evaluate_tree`] 的 `group_totals`）、分类
+/// 汇总与清单聚合（[`crate::summarize`]）及导出分类汇总——同组
+/// 末尾的汇总行才是结算行，避免子行与汇总行双计。沿用本应用
+/// 备注标记机制（同 `[自动算量]`），不新增行字段，旧工程文件与
+/// 界面编辑（保留备注）均兼容；删掉备注中的标记即恢复普通明细行
+/// 参与聚合（同时会与汇总行双计，生成行备注已明示）。注意汇总行
+/// 自身备注不得含此标记字面量，否则会被误判为子行排除聚合。
+pub const SUMMARY_DETAIL_MARK: &str = "[汇总子行]";
+
+/// 一行是否汇总子行（逐间明细，见 [`SUMMARY_DETAIL_MARK`]）。
+pub fn is_summary_detail_row(row: &CalcRow) -> bool {
+    row.kind == RowKind::Item && row.note.contains(SUMMARY_DETAIL_MARK)
 }
 
 impl Default for CalcRow {
@@ -1508,7 +1533,9 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
             if doc.rows[j].level <= g_lvl {
                 break;
             }
-            if doc.rows[j].kind == RowKind::Item {
+            // 汇总子行不进分组小计：同组汇总行已含子行之和，
+            // 两者同计即双计（beta.31 C1，见 SUMMARY_DETAIL_MARK）
+            if doc.rows[j].kind == RowKind::Item && !is_summary_detail_row(&doc.rows[j]) {
                 if let Ok(val) = outputs[j].subtotal {
                     let u = if doc.rows[j].unit.trim().is_empty() {
                         "无单位".to_string()
@@ -1917,6 +1944,12 @@ mod tests {
         );
         assert_eq!(settlement_unit_for("柱", "柱模板（接触面积）"), Some("m²"));
         assert_eq!(settlement_unit_for("地面", "地面铺贴"), Some("m²"));
+        // beta.31：踢脚按面积 m²（汇总行/逐间子行），长度中间量不强制
+        assert_eq!(settlement_unit_for("", "踢脚线汇总"), Some("m²"));
+        assert_eq!(settlement_unit_for("", "客厅踢脚线"), Some("m²"));
+        assert_eq!(settlement_unit_for("", "踢脚线长度"), None);
+        assert_eq!(settlement_unit_for("", "地面汇总"), Some("m²"));
+        assert_eq!(settlement_unit_for("", "墙面汇总"), Some("m²"));
         assert_eq!(
             settlement_unit_for("墙", "砌体墙（扣门窗）"),
             Some("m³"),
@@ -1968,6 +2001,25 @@ mod tests {
         assert!(validate_mapping(&bad_dw).unwrap_err().contains("{COUNT}"));
         bad_dw.formula_template = "{value}".into();
         assert!(validate_mapping(&bad_dw).unwrap_err().contains("不得混加"));
+
+        // beta.31 核查：映射单位为空 + 墙面积量测，不得回退量测单位
+        // 生成「砌体墙 m²」——按结算口径回退 m³；抹灰空单位回退 m²
+        let area_meas = MeasurementRecord {
+            id: "D01_M100".into(),
+            drawing_id: "D01".into(),
+            layer: "WALL".into(),
+            kind: MeasureKind::Area,
+            raw_value: 30.0,
+            unit: "m²".into(),
+            label: "墙面毛面积".into(),
+        };
+        let mut no_unit_wall = wall.clone();
+        no_unit_wall.unit = String::new();
+        no_unit_wall.formula_template = "{AREA}[墙面毛面积]*墙厚[墙厚]".into();
+        assert_eq!(no_unit_wall.build_row(1, &area_meas).unwrap().unit, "m³");
+        let mut no_unit_plaster = default_mapping_for_category("墙面抹灰", "A-PLASTER").unwrap();
+        no_unit_plaster.unit = String::new();
+        assert_eq!(no_unit_plaster.build_row(1, &area_meas).unwrap().unit, "m²");
 
         // 旧工程映射为空时可补齐默认
         let mut old = ProjectDoc {
