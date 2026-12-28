@@ -14,10 +14,11 @@ pub mod templates;
 
 pub use auto_takeoff::{
     AUTO_TAKEOFF_MARK, AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput,
-    AutoTakeoffInput, AutoTakeoffOutput, AutoTakeoffParams, AutoWallInput, ClearAutoRowsResult,
-    DEFAULT_SHAFT_AREA_THRESHOLD_M2, LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK, WallMaterial,
-    apply_auto_takeoff, auto_takeoff_mark_prefix, build_auto_takeoff, clear_all_auto_takeoff_rows,
-    clear_auto_takeoff_rows, clear_auto_takeoff_rows_scoped, is_auto_takeoff_row,
+    AutoTakeoffInput, AutoTakeoffOutput, AutoTakeoffParams, AutoTieColumnInput, AutoWallInput,
+    ClearAutoRowsResult, DEFAULT_SHAFT_AREA_THRESHOLD_M2, LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK,
+    WallMaterial, apply_auto_takeoff, auto_takeoff_mark_prefix, build_auto_takeoff,
+    clear_all_auto_takeoff_rows, clear_auto_takeoff_rows, clear_auto_takeoff_rows_scoped,
+    is_auto_takeoff_row,
 };
 pub use check::{Issue, IssueKind, IssueSeverity, check_project};
 pub use diff::{
@@ -211,6 +212,11 @@ pub struct SavedCadDrawing {
     /// 旧文件默认 None。恢复时须校验下标在 sheet_scopes 范围内。
     #[serde(default)]
     pub active_sheet_scope: Option<usize>,
+    /// beta.35 框选忽略区（图框内索引图/表格区，原始坐标
+    /// [min_x,min_y,max_x,max_y]）：区内构件/标注不识别不算量，
+    /// 随图纸存入 .gcsp。旧文件默认空。
+    #[serde(default)]
+    pub ignore_zones: Vec<[f64; 4]>,
 }
 
 /// 一条分幅记录（随所属图纸存入 .gcsp，见 SavedCadDrawing.sheet_scopes）。
@@ -1792,6 +1798,7 @@ mod tests {
             revision: "A".into(),
             sheet_scopes: Vec::new(),
             active_sheet_scope: None,
+            ignore_zones: Vec::new(),
         });
         let txt = serde_json::to_string(&doc).unwrap();
         let back = ProjectDoc::from_json_str(&txt).unwrap();

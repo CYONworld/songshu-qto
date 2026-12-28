@@ -16,6 +16,7 @@ pub mod rebar;
 pub mod room_face;
 pub mod sheet_scope;
 pub mod storey_height;
+pub mod tie_column;
 mod tile_cache;
 mod underlay;
 pub mod wall_network;
@@ -49,6 +50,7 @@ pub use sheet_scope::{
     detect_sheet_frames, duplicate_sheet_groups, filter_doc_to_scope, unclaimed_wall_primitives,
 };
 pub use storey_height::{storey_height_texts, storey_height_texts_in_scope};
+pub use tie_column::{TieColumnLabel, count_tie_column_labels, parse_tie_column_code};
 pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};
 
 /// 一条可计量/可绘制图元（图纸原始坐标）。

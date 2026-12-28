@@ -46,6 +46,17 @@ fn main() {
         );
     }
     for sc in &scopes {
+        let scoped = filter_doc_to_scope(&doc, sc);
+        let tie = count_tie_column_labels(&scoped.text_items, doc.scale);
+        println!(
+            " tie {} total={} {}",
+            sc.name,
+            tie.iter().map(|(_, l)| l.len()).sum::<usize>(),
+            tie.iter()
+                .map(|(c, l)| format!("{c}x{}", l.len()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         let texts = storey_height_texts_in_scope(&doc, Some(sc));
         let entries = parse_storey_height_table(&texts);
         println!(

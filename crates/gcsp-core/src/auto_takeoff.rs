@@ -239,6 +239,63 @@ impl AutoColumnInput {
     }
 }
 
+/// 一组同编号构造柱的输入（beta.35 A8）：GZ 标注按编号计数，
+/// 截面宽（沿墙长向）×深（墙厚向）+ 马牙槎总宽（两侧合计，
+/// 沿墙长向伸入砌体），柱高单独填。混凝土体积 =
+/// (宽+马牙槎总宽)×深×柱高×根数；从砌体扣除与砌体重叠部分
+/// (宽+马牙槎总宽)×min(深,墙厚)×柱高×根数，扣到
+/// `wall_thickness_m` 对应砌体墙厚组（无该组不串扣、警告；
+/// 未指明扣中心线最长砌体组并警告）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoTieColumnInput {
+    /// 编号（如 `GZ1`）
+    pub code: String,
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+    /// 截面宽（m，沿墙长向，不含马牙槎）
+    pub width_m: f64,
+    /// 截面深（m，墙厚向）
+    pub depth_m: f64,
+    /// 马牙槎总宽（m，两侧合计；0 = 无马牙槎）
+    #[serde(default)]
+    pub tooth_width_m: f64,
+    /// 柱高（m）；None = 砌筑净高（层高-梁高，无梁高按层高）
+    #[serde(default)]
+    pub height_m: Option<f64>,
+    /// 所在墙厚（m）：砌体扣减归组用；None = 未指明
+    #[serde(default)]
+    pub wall_thickness_m: Option<f64>,
+    /// 截面/柱高是否已确认（用户填写/工程参数）；false =
+    /// 占位推定（墙厚×墙厚+马牙槎/净高），生成行标待补
+    #[serde(default = "default_true")]
+    pub section_confirmed: bool,
+    #[serde(default)]
+    pub layer: String,
+    #[serde(default)]
+    pub source_label: String,
+}
+
+impl AutoTieColumnInput {
+    pub fn new(code: impl Into<String>, count: u32, width_m: f64, depth_m: f64) -> Self {
+        Self {
+            code: code.into(),
+            count,
+            width_m,
+            depth_m,
+            tooth_width_m: 0.0,
+            height_m: None,
+            wall_thickness_m: None,
+            section_confirmed: true,
+            layer: String::new(),
+            source_label: String::new(),
+        }
+    }
+    /// 单根混凝土截面面积（含马牙槎，m²）
+    pub fn section_area_each_m2(&self) -> f64 {
+        (self.width_m + self.tooth_width_m) * self.depth_m
+    }
+}
+
 /// 一组同规格梁的输入：组内长合计 × 宽 × 高。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutoBeamInput {
@@ -579,6 +636,9 @@ pub struct AutoTakeoffInput {
     pub walls: Vec<AutoWallInput>,
     #[serde(default)]
     pub columns: Vec<AutoColumnInput>,
+    /// beta.35 A8 构造柱（GZ 标注按编号计数）
+    #[serde(default)]
+    pub tie_columns: Vec<AutoTieColumnInput>,
     #[serde(default)]
     pub beams: Vec<AutoBeamInput>,
     #[serde(default)]
@@ -611,6 +671,11 @@ pub struct AutoTakeoffOutput {
     pub wall_volume_m3: f64,
     /// 门樘数合计 / 窗樘数合计 / 未区分门窗樘数合计
     /// （已乘 `floor_count` 件数，与生成行求值口径一致）
+    /// 构造柱根数合计 / 混凝土体积 / 从砌体扣除体积（m³，
+    /// 已乘 floor_count 件数口径与生成行一致）
+    pub tie_column_count: u32,
+    pub tie_column_volume_m3: f64,
+    pub tie_column_masonry_deduction_m3: f64,
     pub door_count: u32,
     pub window_count: u32,
     pub door_window_count: u32,
@@ -1109,6 +1174,135 @@ pub fn build_auto_takeoff(
         }
     }
 
+    // ---------- beta.35 A8 构造柱：先算砌体扣减归组 ----------
+    // 柱高缺省 = 砌筑净高（层高-梁高，与砌体同口径）；扣减只扣
+    // 砌体组：指明墙厚无该组不串扣，未指明扣最长砌体组并警告
+    struct TieGroup {
+        code: String,
+        count: u32,
+        width_m: f64,
+        depth_m: f64,
+        tooth_m: f64,
+        height_m: f64,
+        section_confirmed: bool,
+        layers: Vec<String>,
+        sources: Vec<String>,
+    }
+    let tie_net_h = p.storey_height_m
+        - p.beam_height_m
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < p.storey_height_m)
+            .unwrap_or(0.0);
+    let mut tie_groups: Vec<TieGroup> = Vec::new();
+    let mut tie_deduction_for_wall: BTreeMap<(WallMaterial, i64), f64> = BTreeMap::new();
+    for (i, t) in input.tie_columns.iter().enumerate() {
+        check_positive(&format!("第{}组构造柱截面宽", i + 1), t.width_m)?;
+        check_positive(&format!("第{}组构造柱截面深", i + 1), t.depth_m)?;
+        check_non_negative(&format!("第{}组构造柱马牙槎宽", i + 1), t.tooth_width_m)?;
+        if t.count == 0 {
+            return Err(format!("第{}组构造柱根数为 0", i + 1));
+        }
+        let h = t.height_m.unwrap_or(tie_net_h);
+        check_positive(&format!("第{}组构造柱柱高", i + 1), h)?;
+        let code = {
+            let c = t.code.trim().to_uppercase();
+            if c.is_empty() { "GZ".to_string() } else { c }
+        };
+        // 砌体扣减归组
+        let along_m = t.width_m + t.tooth_width_m;
+        let masonry_groups: Vec<i64> = wall_groups
+            .keys()
+            .filter(|(m, _)| *m == WallMaterial::Masonry)
+            .map(|(_, t_mm)| *t_mm)
+            .collect();
+        if masonry_groups.is_empty() {
+            warnings.push(format!(
+                "构造柱 {code} {} 根无砌体墙组可扣（未输入/未勾选砌体墙），混凝土照常计量、砌体未扣，请核对",
+                t.count
+            ));
+        } else {
+            let target_mm = match t.wall_thickness_m {
+                Some(wt) => {
+                    check_positive(&format!("第{}组构造柱所在墙厚", i + 1), wt)?;
+                    let norm = normalize_wall_thickness_mm(mm(wt));
+                    if masonry_groups.contains(&norm.group_mm) {
+                        Some(norm.group_mm)
+                    } else {
+                        warnings.push(format!(
+                            "构造柱 {code} 所在墙厚 {}mm 无该墙厚砌体组，砌体未扣（不串扣其他墙组），请核对墙识别/勾选",
+                            norm.group_mm
+                        ));
+                        None
+                    }
+                }
+                None => {
+                    let best = masonry_groups
+                        .iter()
+                        .max_by(|a, b| {
+                            wall_groups[&(WallMaterial::Masonry, **a)]
+                                .centerline_m
+                                .total_cmp(&wall_groups[&(WallMaterial::Masonry, **b)].centerline_m)
+                        })
+                        .copied();
+                    if masonry_groups.len() > 1 {
+                        warnings.push(format!(
+                            "构造柱 {code} 未指明所在墙厚，砌体扣减已扣中心线最长砌体组（{}厚），多墙厚时请核对",
+                            best.unwrap_or(0)
+                        ));
+                    }
+                    best
+                }
+            };
+            if let Some(t_mm) = target_mm {
+                let wall_t = t_mm as f64 / 1000.0;
+                let deduct = along_m * t.depth_m.min(wall_t) * h * t.count as f64;
+                *tie_deduction_for_wall
+                    .entry((WallMaterial::Masonry, t_mm))
+                    .or_insert(0.0) += deduct;
+                out.tie_column_masonry_deduction_m3 += deduct;
+            }
+        }
+        out.tie_column_count += t.count;
+        out.tie_column_volume_m3 += t.section_area_each_m2() * h * t.count as f64;
+        if !t.section_confirmed {
+            warnings.push(format!(
+                "构造柱 {code} {} 根截面/柱高为占位推定（{}×{}含马牙槎{}、柱高{}m），请在生成预览填写截面与柱高后重算",
+                t.count,
+                mm(t.width_m),
+                mm(t.depth_m),
+                mm(t.tooth_width_m),
+                fmt_num(h)
+            ));
+        }
+        // 同编号同规格合并一行
+        if let Some(g) = tie_groups.iter_mut().find(|g: &&mut TieGroup| {
+            g.code == code
+                && mm(g.width_m) == mm(t.width_m)
+                && mm(g.depth_m) == mm(t.depth_m)
+                && mm(g.tooth_m) == mm(t.tooth_width_m)
+                && mm(g.height_m) == mm(h)
+        }) {
+            g.count += t.count;
+            g.section_confirmed &= t.section_confirmed;
+            push_unique(&mut g.layers, t.layer.trim());
+            push_unique(&mut g.sources, t.source_label.trim());
+        } else {
+            let mut g = TieGroup {
+                code,
+                count: t.count,
+                width_m: t.width_m,
+                depth_m: t.depth_m,
+                tooth_m: t.tooth_width_m,
+                height_m: h,
+                section_confirmed: t.section_confirmed,
+                layers: Vec::new(),
+                sources: Vec::new(),
+            };
+            push_unique(&mut g.layers, t.layer.trim());
+            push_unique(&mut g.sources, t.source_label.trim());
+            tie_groups.push(g);
+        }
+    }
+
     // 墙按材质分部生成：砌体工程 / 混凝土墙工程 / 墙工程（材质
     // 待核对），混凝土与未知材质不进砌体分部（beta.29 A3）。
     // 抹灰行先收集、材质循环后统一进独立「墙体抹灰工程」分部
@@ -1208,12 +1402,17 @@ pub fn build_auto_takeoff(
             };
             let opening_deduction = g.opening_deduction_m3;
             let column_deduction = g.column_overlap_deduction_m3;
+            // beta.35 A8 构造柱与砌体重叠扣减（仅砌体组有值）
+            let tie_deduction = tie_deduction_for_wall
+                .get(&(material, *t_mm))
+                .copied()
+                .unwrap_or(0.0);
             // 体积：给了已算好的洞口扣减体积就直接扣它，不再扣洞口
             // 面积×墙厚（防双扣）；柱重叠扣减在此之后明示扣减
             let raw_volume = if opening_deduction > 1e-9 {
-                vol_gross_area * thickness_m - opening_deduction - column_deduction
+                vol_gross_area * thickness_m - opening_deduction - column_deduction - tie_deduction
             } else {
-                (vol_gross_area - opening_area) * thickness_m - column_deduction
+                (vol_gross_area - opening_area) * thickness_m - column_deduction - tie_deduction
             };
             // 预览与公式同口径下限 0（MAX(0,...)），超额扣减不产生负量
             let volume = raw_volume.max(0.0);
@@ -1263,6 +1462,10 @@ pub fn build_auto_takeoff(
                     fmt_deduction(column_deduction)
                 ));
             }
+            if tie_deduction > 1e-9 {
+                volume_formula
+                    .push_str(&format!("-{}[扣构造柱体积]", fmt_deduction(tie_deduction)));
+            }
             // 体积下限 0：参数改小/扣减超量时公式不产生负工程量
             let volume_formula = format!("MAX(0,{volume_formula})");
             let src = source_text(&g.layers, &g.sources);
@@ -1276,6 +1479,13 @@ pub fn build_auto_takeoff(
                 )
             } else {
                 "无门窗洞口可扣（未输入门窗或洞口为零，请核对）".to_string()
+            };
+            let tie_txt = if tie_deduction > 1e-9 {
+                format!(
+                    "；已扣构造柱与砌体重叠体积 {tie_deduction:.4}m³（公式明示扣减，构造柱混凝土另行计量不重复）"
+                )
+            } else {
+                String::new()
             };
             let column_txt = if column_deduction > 1e-9 {
                 format!(
@@ -1322,7 +1532,7 @@ pub fn build_auto_takeoff(
                 volume_formula,
                 "m³",
                 format!(
-                    "{mark_prefix}；{wall_desc} {} 段，中心线长合计 {:.3}m{src}；公式 MAX(0,（中心线长×{}-洞口）×墙厚) 按 m³ 结算{material_txt}；{deduct_txt}{column_txt}{pending_txt}{review_txt}",
+                    "{mark_prefix}；{wall_desc} {} 段，中心线长合计 {:.3}m{src}；公式 MAX(0,（中心线长×{}-洞口）×墙厚) 按 m³ 结算{material_txt}；{deduct_txt}{column_txt}{tie_txt}{pending_txt}{review_txt}",
                     g.segments,
                     g.centerline_m,
                     if beam_h > 0.0 {
@@ -1352,6 +1562,9 @@ pub fn build_auto_takeoff(
             };
             if column_deduction > 1e-9 {
                 row.item_feature.push_str("、扣墙柱重叠");
+            }
+            if tie_deduction > 1e-9 {
+                row.item_feature.push_str("、扣构造柱");
             }
             if !pending_txt.is_empty() {
                 row.item_feature.push_str("；待补参数（见备注）");
@@ -1525,6 +1738,77 @@ pub fn build_auto_takeoff(
             );
             row.floor = floor.clone();
             row.item_feature = "柱混凝土按体积 m³ 结算".into();
+            body.push(row);
+            out.item_count += 1;
+        }
+    }
+
+    // ---------- beta.35 A8 构造柱：按编号一行混凝土 m³ ----------
+    if !tie_groups.is_empty() {
+        body.push(group_row(
+            1,
+            Specialty::Civil,
+            "构造柱工程",
+            &mark_prefix,
+            &floor,
+        ));
+        for g in &tie_groups {
+            let meas = meas_alloc.upsert(
+                first_layer(&g.layers),
+                MeasureKind::Count,
+                g.count as f64,
+                "根",
+                format!("{meas_prefix} / 构造柱{}根数", g.code),
+            );
+            let src = source_text(&g.layers, &g.sources);
+            let along_mm = mm(g.width_m + g.tooth_m);
+            let mut row = CalcRow::item_from_measurement(
+                2,
+                Specialty::Civil,
+                format!(
+                    "构造柱 {} {}×{}（{}根）",
+                    g.code,
+                    mm(g.width_m),
+                    mm(g.depth_m),
+                    g.count
+                ),
+                format!(
+                    "{}[构造柱{}根数]*({}[截面宽]+{}[马牙槎总宽])*{}[截面深]*{}[柱高]",
+                    meas.id,
+                    g.code,
+                    fmt_num(g.width_m),
+                    fmt_num(g.tooth_m),
+                    fmt_num(g.depth_m),
+                    fmt_num(g.height_m)
+                ),
+                "m³",
+                format!(
+                    "{mark_prefix}；构造柱 {} 按 GZ 标注计数 {} 根{src}；截面 {}×{}mm、马牙槎总宽 {}mm（沿墙含槎长 {}mm）、柱高 {}m，公式根数×(宽+马牙槎)×深×柱高按 m³ 结算；与砌体重叠部分已从砌体墙体积扣除{}",
+                    g.code,
+                    g.count,
+                    mm(g.width_m),
+                    mm(g.depth_m),
+                    mm(g.tooth_m),
+                    along_mm,
+                    fmt_num(g.height_m),
+                    if g.section_confirmed {
+                        ""
+                    } else {
+                        "；待补构造柱截面/柱高：当前为占位推定，请在生成预览填写后重算"
+                    }
+                ),
+                &meas,
+            );
+            row.floor = floor.clone();
+            row.item_feature = format!(
+                "构造柱{}混凝土按体积 m³ 结算，截面含马牙槎{}",
+                g.code,
+                if g.section_confirmed {
+                    ""
+                } else {
+                    "；待补截面/柱高"
+                }
+            );
             body.push(row);
             out.item_count += 1;
         }
@@ -1947,6 +2231,9 @@ pub fn build_auto_takeoff(
         out.door_count *= floor_count;
         out.window_count *= floor_count;
         out.door_window_count *= floor_count;
+        out.tie_column_count *= floor_count;
+        out.tie_column_volume_m3 *= floor_count as f64;
+        out.tie_column_masonry_deduction_m3 *= floor_count as f64;
     }
 
     // 每幅一个根分部：分部名带 tag/楼层/同型层数（如有），
@@ -3825,5 +4112,61 @@ mod tests {
                 .any(|r| r.item_feature.contains("待补门窗高度"))
         );
         assert!(out.wall_volume_m3 > 0.0);
+    }
+
+    #[test]
+    fn beta35_tie_columns_counted_and_deducted_from_masonry() {
+        // GZ1 10根 240x240 马牙槎总宽120 柱高=净高3.0；
+        // 混凝土=(0.24+0.12)*0.24*3*10=2.592，砌体同额扣除
+        let mut input = gold_input();
+        let base = build_auto_takeoff(&input, &[]).unwrap();
+        let mut tie = AutoTieColumnInput::new("GZ1", 10, 0.24, 0.24);
+        tie.tooth_width_m = 0.12;
+        tie.wall_thickness_m = Some(0.24);
+        input.tie_columns = vec![tie];
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        let out = apply_auto_takeoff(&mut doc, &input).unwrap();
+        assert_eq!(out.tie_column_count, 10);
+        assert!(
+            (out.tie_column_volume_m3 - 2.592).abs() < 1e-9,
+            "{}",
+            out.tie_column_volume_m3
+        );
+        assert!((out.tie_column_masonry_deduction_m3 - 2.592).abs() < 1e-9);
+        assert!(
+            (base.wall_volume_m3 - out.wall_volume_m3 - 2.592).abs() < 1e-6,
+            "砌体应扣构造柱: {} -> {}",
+            base.wall_volume_m3,
+            out.wall_volume_m3
+        );
+        let row = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("构造柱 GZ1"))
+            .unwrap();
+        assert_eq!(row.unit, "m³");
+        assert!(row.formula.contains("马牙槎"), "{}", row.formula);
+        assert!((eval_of(&doc, row) - 2.592).abs() < 1e-6);
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
+        assert!(wall.formula.contains("扣构造柱体积"), "{}", wall.formula);
+        // 指明墙厚无该组：不串扣、警告
+        let mut input2 = gold_input();
+        let mut tie2 = AutoTieColumnInput::new("GZ2", 2, 0.2, 0.2);
+        tie2.wall_thickness_m = Some(0.2);
+        tie2.section_confirmed = false;
+        input2.tie_columns = vec![tie2];
+        let out2 = build_auto_takeoff(&input2, &[]).unwrap();
+        assert_eq!(out2.tie_column_masonry_deduction_m3, 0.0);
+        assert!(
+            out2.warnings.iter().any(|w| w.contains("不串扣")),
+            "{:?}",
+            out2.warnings
+        );
+        assert!(
+            out2.warnings.iter().any(|w| w.contains("占位推定")),
+            "{:?}",
+            out2.warnings
+        );
     }
 }
