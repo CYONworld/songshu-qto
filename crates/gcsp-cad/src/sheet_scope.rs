@@ -843,6 +843,115 @@ fn point_segment_claim(p: (f64, f64), a: (f64, f64), b: (f64, f64), tol: f64) ->
     ((p.0 - qx).powi(2) + (p.1 - qy).powi(2)).sqrt() <= tol
 }
 
+/// beta.34 A7 图幅去重描述（app 层填楼栋/楼层/图名后判重）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetDedupInfo {
+    /// 图幅下标（sheet_scopes 下标）
+    pub index: usize,
+    /// 楼栋标识（如 1-1#），未知为空
+    pub building: String,
+    /// 楼层标识（如 6-12F / 六至十二层归一后），未知为空
+    pub floor: String,
+    /// 图名/分幅名（归一前原文）
+    pub name: String,
+}
+
+/// 图名归一：去空白、去尾部拷贝后缀（副本/copy/(1)/-1 等）与
+/// 「平面图幅N」式自动编号——自动名本身不构成同名拷贝证据，
+/// 归一后为空或只剩泛称时返回空（不判同名重复）。
+fn normalize_sheet_name(name: &str) -> String {
+    let mut t: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+    for suf in ["副本", "拷贝", "copy", "Copy", "COPY"] {
+        if let Some(x) = t.strip_suffix(suf) {
+            t = x.to_string();
+        }
+    }
+    // 去尾部 (1)/（1）/-1/_1 拷贝序号
+    loop {
+        let trimmed = t.trim_end_matches(|c: char| c.is_ascii_digit());
+        let base = trimmed.trim_end_matches(['(', '（', ')', '）', '-', '_']);
+        if base.len() == t.len() || base.is_empty() {
+            break;
+        }
+        // 只在确实去掉了数字/括号后缀时继续，且保留含中文/字母的主体
+        if trimmed.len() == t.len() {
+            break;
+        }
+        t = base.to_string();
+    }
+    if ["平面图幅", "图幅", "平面图", "排除幅", "未知幅", ""].contains(&t.as_str()) {
+        return String::new();
+    }
+    t
+}
+
+/// beta.34 A7 重复组判定：返回重复组（每组下标列表，组内首幅为
+/// 保留幅、其余为跳过幅）。判重键优先级：
+/// 1. 楼栋+楼层都已知：同楼栋同楼层为一组；
+/// 2. 楼层已知、楼栋未知：同楼层+同归一图名（图名非泛称）；
+/// 3. 楼层未知：同归一图名（非泛称）为同名拷贝。
+/// 不同楼栋同楼层不判重（两栋楼各一幅是正常）；楼层不同不判重。
+pub fn duplicate_sheet_groups(infos_in: &[SheetDedupInfo]) -> Vec<Vec<usize>> {
+    // 真图首幅图名文字缺失（楼层未知）但同栋已有 >=2 幅同楼层
+    // 拷贝时，未知幅按该楼层参与判重（预览/结果明示跳过）；
+    // 同栋已知楼层不唯一时不猜。
+    let mut owned: Vec<SheetDedupInfo> = infos_in.to_vec();
+    for i in 0..owned.len() {
+        if !owned[i].floor.is_empty() || owned[i].building.is_empty() {
+            continue;
+        }
+        let building = owned[i].building.clone();
+        let known: Vec<&str> = owned
+            .iter()
+            .filter(|o| o.building == building && !o.floor.is_empty())
+            .map(|o| o.floor.as_str())
+            .collect();
+        if known.len() >= 2 && known.iter().all(|f| *f == known[0]) {
+            owned[i].floor = known[0].to_string();
+        }
+    }
+    let infos: &[SheetDedupInfo] = &owned;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut assigned: Vec<bool> = vec![false; infos.len()];
+    for i in 0..infos.len() {
+        if assigned[i] {
+            continue;
+        }
+        let mut group = vec![infos[i].index];
+        assigned[i] = true;
+        for j in (i + 1)..infos.len() {
+            if assigned[j] {
+                continue;
+            }
+            let (a, b) = (&infos[i], &infos[j]);
+            let same_building = !a.building.is_empty() && a.building == b.building;
+            let building_conflict =
+                !a.building.is_empty() && !b.building.is_empty() && a.building != b.building;
+            let same_floor = !a.floor.is_empty() && a.floor == b.floor;
+            let floor_conflict = !a.floor.is_empty() && !b.floor.is_empty() && a.floor != b.floor;
+            let (na, nb) = (normalize_sheet_name(&a.name), normalize_sheet_name(&b.name));
+            let same_name = !na.is_empty() && na == nb;
+            let dup = if building_conflict || floor_conflict {
+                false
+            } else if same_building && same_floor {
+                true
+            } else if same_floor && same_name {
+                true
+            } else {
+                a.floor.is_empty() && b.floor.is_empty() && same_name
+            };
+            if dup {
+                group.push(b.index);
+                assigned[j] = true;
+            }
+        }
+        if group.len() > 1 {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,5 +1295,54 @@ mod tests {
         let mut doc = doc_with(vec![]);
         add_text(&mut doc, 1000.0, 1000.0, "节点大样见详图");
         assert_eq!(classify_sheet_kind(&doc, &scope).0, SheetKind::Unknown);
+    }
+    #[test]
+    fn beta34_duplicate_sheet_groups() {
+        let info = |index, building: &str, floor: &str, name: &str| SheetDedupInfo {
+            index,
+            building: building.into(),
+            floor: floor.into(),
+            name: name.into(),
+        };
+        // 两栋楼各重复：同楼栋同楼层判重，不同楼栋不判
+        let infos = vec![
+            info(0, "1-1#", "6-12F", "平面图幅1"),
+            info(1, "1-2#", "6-12F", "平面图幅2"),
+            info(2, "1-1#", "6-12F", "平面图幅3"),
+            info(3, "1-1#", "13F", "平面图幅4"),
+        ];
+        assert_eq!(duplicate_sheet_groups(&infos), vec![vec![0, 2]]);
+        // 同名拷贝（楼层未知）
+        let infos = vec![
+            info(0, "", "", "六层平面图"),
+            info(1, "", "", "六层平面图副本"),
+            info(2, "", "", "七层平面图"),
+        ];
+        assert_eq!(duplicate_sheet_groups(&infos), vec![vec![0, 1]]);
+        // 自动泛称名不判同名；同楼层不同图名不判（楼栋未知）
+        let infos = vec![
+            info(0, "", "6F", "平面图幅1"),
+            info(1, "", "6F", "平面图幅2"),
+        ];
+        assert!(duplicate_sheet_groups(&infos).is_empty());
+        // 真图首幅楼层未知：同栋已有两幅同楼层拷贝时参与判重；
+        // 同栋已知楼层不唯一则不猜
+        let infos = vec![
+            info(0, "1-1#", "", "平面图幅1"),
+            info(1, "1-2#", "6-18F", "平面图幅2"),
+            info(2, "1-1#", "6-11F", "平面图幅3"),
+            info(3, "1-1#", "6-11F", "平面图幅5"),
+            info(4, "1-2#", "6-18F", "平面图幅4"),
+        ];
+        assert_eq!(
+            duplicate_sheet_groups(&infos),
+            vec![vec![0, 2, 3], vec![1, 4]]
+        );
+        let infos = vec![
+            info(0, "1-1#", "", "平面图幅1"),
+            info(1, "1-1#", "6F", "平面图幅2"),
+            info(2, "1-1#", "7F", "平面图幅3"),
+        ];
+        assert!(duplicate_sheet_groups(&infos).is_empty());
     }
 }

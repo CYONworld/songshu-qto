@@ -198,6 +198,82 @@ pub fn detect_geometry_candidates_assigned(
         .collect()
 }
 
+/// beta.34 A6 结构参照图层：末段（$0$ 后）以 S- / S_ 开头
+/// （S-WALL、S-核心筒、参照$0$S-WALL）。这类墙多为结构参照，
+/// 默认「待指认」不勾、不按砌体计，用户确认指认后以指认为准。
+pub fn is_structural_reference_layer(layer: &str) -> bool {
+    // 真图层名形如「S-1#楼-5层楼面~13层楼面-2023$0$WALL」：
+    // S- 在 $0$ 前段，任一段以 S-/S_ 开头即结构参照
+    layer.split("$0$").any(|seg| {
+        let up = seg.trim().to_ascii_uppercase();
+        up.starts_with("S-") || up.starts_with("S_")
+    })
+}
+
+/// beta.34 A6 可疑墙图层：电梯/看线等非墙图层名（EVTR、电梯、
+/// 看线、井道、扶梯…）。已有明确墙层时这类墙候选默认不勾。
+pub fn is_suspicious_wall_layer(layer: &str) -> bool {
+    let seg = layer.rsplit("$0$").next().unwrap_or(layer);
+    let up = seg.to_ascii_uppercase();
+    ["EVTR", "ELEV", "LIFT", "ESCALATOR"]
+        .iter()
+        .any(|k| up.contains(k))
+        || ["电梯", "看线", "井道", "扶梯", "楼梯井", "设备井", "管井"]
+            .iter()
+            .any(|k| seg.contains(k))
+}
+
+/// beta.34 A6 默认勾选修正报告（界面明示待核对用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuspiciousWallReport {
+    /// 因可疑/非墙图层被默认取消勾选的墙候选数
+    pub unchecked_suspicious: usize,
+    /// 因 S- 结构参照被默认取消勾选（待指认）的墙候选数
+    pub unchecked_structural: usize,
+    /// 本批是否存在明确墙层墙候选
+    pub has_explicit_wall_layer: bool,
+}
+
+/// beta.34 A6：在阈值默认勾选结果上修正墙候选——
+/// - S- 结构参照墙：默认不勾（待指认），除非该图层已被用户
+///   确认指认为墙体/混凝土墙（confirmed_wall_layers 含该层名）；
+/// - 已存在明确墙层（非 S- 的墙类图层墙候选，或确认指认墙层）
+///   时，其他图层（非墙类，含 EVTR/看线等可疑层）的墙候选
+///   默认不勾；无明确墙层时不一刀切（无墙层图纸仍靠几何候选）。
+/// 只改墙候选的 checked，其余类别不动；返回报告供明示。
+pub fn apply_suspicious_wall_defaults(
+    cands: &[GeoCandidate],
+    checked: &mut [bool],
+    confirmed_wall_layers: &std::collections::HashSet<String>,
+) -> SuspiciousWallReport {
+    let has_explicit = cands.iter().any(|c| {
+        c.kind == GeoKind::Wall
+            && !is_structural_reference_layer(&c.layer)
+            && (classify_layer_category(&c.layer).is_wall()
+                || confirmed_wall_layers.contains(&c.layer))
+    });
+    let mut report = SuspiciousWallReport {
+        has_explicit_wall_layer: has_explicit,
+        ..Default::default()
+    };
+    for (c, ck) in cands.iter().zip(checked.iter_mut()) {
+        if c.kind != GeoKind::Wall || !*ck {
+            continue;
+        }
+        if confirmed_wall_layers.contains(&c.layer) {
+            continue;
+        }
+        if is_structural_reference_layer(&c.layer) {
+            *ck = false;
+            report.unchecked_structural += 1;
+        } else if has_explicit && !classify_layer_category(&c.layer).is_wall() {
+            *ck = false;
+            report.unchecked_suspicious += 1;
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +573,52 @@ mod tests {
         assert!(awall.is_concrete_wall, "{out:?}");
         // 未指认的 S-SHEAR 墙候选被排除
         assert!(out.iter().all(|c| c.layer != "S-SHEAR"), "{out:?}");
+    }
+    #[test]
+    fn beta34_suspicious_and_structural_wall_defaults() {
+        let wall = |layer: &str| GeoCandidate {
+            kind: GeoKind::Wall,
+            confidence: 0.9,
+            length_m: 3.0,
+            width_m: 0.2,
+            layer: layer.into(),
+            ..Default::default()
+        };
+        assert!(is_structural_reference_layer("S-WALL"));
+        assert!(is_structural_reference_layer(
+            "S-1#楼-5层楼面~13层楼面-2023$0$WALL"
+        ));
+        assert!(is_structural_reference_layer("参照$0$S-核心筒"));
+        assert!(!is_structural_reference_layer("A-WALL"));
+        assert!(is_suspicious_wall_layer("EVTR"));
+        assert!(is_suspicious_wall_layer("看线"));
+        assert!(is_suspicious_wall_layer("电梯井"));
+        // 有明确墙层：EVTR/看线/其他层墙默认不勾，S- 待指认不勾，真墙保留
+        let cands = vec![
+            wall("A-WALL"),
+            wall("EVTR"),
+            wall("看线"),
+            wall("S-WALL"),
+            wall("0"),
+        ];
+        let mut checked = vec![true; cands.len()];
+        let report = apply_suspicious_wall_defaults(&cands, &mut checked, &Default::default());
+        assert_eq!(checked, vec![true, false, false, false, false]);
+        assert!(report.has_explicit_wall_layer);
+        assert_eq!(report.unchecked_suspicious, 3);
+        assert_eq!(report.unchecked_structural, 1);
+        // 无明确墙层：非墙层几何墙不一刀切，但 S- 仍待指认
+        let cands = vec![wall("EVTR"), wall("S-墙")];
+        let mut checked = vec![true, true];
+        let report = apply_suspicious_wall_defaults(&cands, &mut checked, &Default::default());
+        assert_eq!(checked, vec![true, false]);
+        assert!(!report.has_explicit_wall_layer);
+        // 用户确认指认 S- 层为墙后尊重指认
+        let cands = vec![wall("A-WALL"), wall("S-WALL")];
+        let mut checked = vec![true, true];
+        let confirmed: std::collections::HashSet<String> =
+            ["S-WALL".to_string()].into_iter().collect();
+        apply_suspicious_wall_defaults(&cands, &mut checked, &confirmed);
+        assert_eq!(checked, vec![true, true]);
     }
 }

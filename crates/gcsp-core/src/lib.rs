@@ -26,10 +26,10 @@ pub use diff::{
     apply_measurement_diff_at, diff_measurements, diff_report_markdown, diff_report_summary,
 };
 pub use door_window::{
-    DoorWindowInput, DoorWindowKind, DoorWindowOptions, DoorWindowSpec, DoorWindowSpecGroup,
-    build_door_window_rows, group_door_window_specs,
-    input_from_measurement as door_window_input_from_measurement, parse_door_window_code,
-    parse_door_window_schedule,
+    DoorWindowInput, DoorWindowKind, DoorWindowOptions, DoorWindowScheduleEntry, DoorWindowSpec,
+    DoorWindowSpecGroup, build_door_window_rows, group_door_window_specs,
+    input_from_measurement as door_window_input_from_measurement, match_door_window_schedule,
+    parse_door_window_code, parse_door_window_schedule, parse_door_window_schedule_entries,
 };
 pub use feedback::{
     CandidateFeedback, CandidateKind, DEFAULT_CHECK_THRESHOLD, FeedbackStats, FeedbackStore,

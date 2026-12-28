@@ -27,7 +27,9 @@ pub use geometry::{
     geo_group_key_title, nearest_geo_candidate, parse_door_window_spec,
 };
 pub use layer_assign::{
-    AssignKind, LayerAssignment, detect_geometry_candidates_assigned, preselect_assignments,
+    AssignKind, LayerAssignment, SuspiciousWallReport, apply_suspicious_wall_defaults,
+    detect_geometry_candidates_assigned, is_structural_reference_layer, is_suspicious_wall_layer,
+    preselect_assignments,
 };
 pub use pdf::{
     PdfImportError, TwoPointCalibration, calibrate_from_pixel_distance, calibrate_two_point,
@@ -43,8 +45,8 @@ pub use room_face::{
     detect_room_faces, estimate_building_area_m2, is_room_name_noise,
 };
 pub use sheet_scope::{
-    SheetKind, SheetScope, SheetScopeSource, classify_sheet_kind, detect_sheet_frames,
-    filter_doc_to_scope, unclaimed_wall_primitives,
+    SheetDedupInfo, SheetKind, SheetScope, SheetScopeSource, classify_sheet_kind,
+    detect_sheet_frames, duplicate_sheet_groups, filter_doc_to_scope, unclaimed_wall_primitives,
 };
 pub use storey_height::{storey_height_texts, storey_height_texts_in_scope};
 pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};

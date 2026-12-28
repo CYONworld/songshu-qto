@@ -6,11 +6,13 @@ mod tray;
 use gcsp_cad::{
     AssignKind, BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
     ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, ImportDiagnostics, LayerAssignment,
-    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetKind, SheetScope, SheetScopeSource,
-    UncertainItem, UnitSource, block_indices_near, build_demo_drawing, build_wall_network,
-    category_summaries, check_room_coverage as cad_check_room_coverage, classify_layer_category,
-    classify_sheet_kind, closed_region_refs, count_blocks, detect_geometry_candidates_assigned,
-    detect_room_faces, detect_sheet_frames, filter_doc_to_scope, layer_bounds, load_cad_file,
+    LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetDedupInfo, SheetKind, SheetScope,
+    SheetScopeSource, UncertainItem, UnitSource, apply_suspicious_wall_defaults,
+    block_indices_near, build_demo_drawing, build_wall_network, category_summaries,
+    check_room_coverage as cad_check_room_coverage, classify_layer_category, classify_sheet_kind,
+    closed_region_refs, count_blocks, detect_geometry_candidates_assigned, detect_room_faces,
+    detect_sheet_frames, duplicate_sheet_groups, filter_doc_to_scope,
+    is_structural_reference_layer, is_suspicious_wall_layer, layer_bounds, load_cad_file,
     load_cad_file_typed, measure_closed_area_at, measure_distance, nearest_closed_region,
     nearest_geo_candidate, pad_bounds, parse_rebar_annotations, preselect_assignments,
     rebar_unit_weight_kg_per_m, region_global_number, render_cad_preview_png_with_blocks,
@@ -30,9 +32,9 @@ use gcsp_core::{
     SheetScopeRecord, Specialty, StoreyHeightEntry, SummaryDimension, SummaryEntry,
     WallDeductionOptions, apply_auto_takeoff, apply_measurement_diff, build_room_rows,
     build_wall_deduction_formula, building_tag_in_text, builtin_constants, check_project,
-    check_room_coverage as core_check_room_coverage, evaluate_tree, parameter_vars,
-    parse_door_window_schedule, parse_floor_label, parse_storey_height_table,
-    storey_height_candidates_for_floor, summarize, validate_mapping,
+    check_room_coverage as core_check_room_coverage, evaluate_tree, match_door_window_schedule,
+    parameter_vars, parse_door_window_schedule_entries, parse_floor_label,
+    parse_storey_height_table, storey_height_candidates_for_floor, summarize, validate_mapping,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -196,7 +198,11 @@ fn wall_material_for_layer(layer: &str, assignments: &[LayerAssignment]) -> Wall
             WallMaterial::Masonry
         };
     }
-    if classify_layer_category(layer) == ComponentCategory::ConcreteWall {
+    // beta.34 A6：S- 结构参照墙不按砌体计（默认待指认不勾；
+    // 用户手动勾选但未指认时按混凝土墙计，确认指认优先于此）
+    if is_structural_reference_layer(layer)
+        || classify_layer_category(layer) == ComponentCategory::ConcreteWall
+    {
         WallMaterial::Concrete
     } else {
         WallMaterial::Masonry
@@ -667,7 +673,6 @@ enum AppMsg {
     ToggleMinimizeToTray,
     ToggleDarkTheme,
     ToggleWizardPanel,
-    ToggleTreeShowItems,
     ToggleConstants,
     /// beta.9 拖拽预览线开关（设置面板）
     ToggleDragPreviewLine,
@@ -787,7 +792,6 @@ enum AppMsg {
     SetCadCategoryFilter(Option<ComponentCategory>),
     CadShowFullBounds,
     CadCycleCanvasSize,
-    CadResetView,
     ImportCadLayerLength(String),
     ImportCadClosedRegion(String, usize, bool),
     ImportCadBlockCount(String, String),
@@ -922,6 +926,15 @@ enum AppMsg {
     ToggleTableColumn(u8),
     /// beta.33 A4 预览里填门窗分组高度（键, 文本）
     EditDwHeight(String, String),
+    /// beta.34 顶栏菜单：新建 ▾ / 打开 ▾ 展开行
+    ToggleNewMenu,
+    ToggleOpenMenu,
+    /// beta.34 本分部全部标为已核对
+    VerifyCurrentDivision,
+    /// beta.34 点来源列跳图上对应墙段（行下标）
+    LocateRowSource(usize),
+    /// beta.34 适应（墙柱外包+5%边距）
+    CadFitAdapt,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -1248,8 +1261,9 @@ fn dynamic_table_cols(
     [
         GridLength::Pixel(cw[0].clamp(56.0, 140.0)),
         GridLength::Pixel(cw[1].clamp(110.0, 360.0)),
-        // beta.22 公式列保底加宽，来源列手工算量时收起让宽
-        GridLength::Pixel(cw[2].clamp(220.0, 680.0)),
+        // beta.34 公式列取剩余宽度（Star），不再固定 220px 被截断；
+        // cw[2] 仅作拖宽记录/下限参考，实际宽由剩余空间决定
+        GridLength::Star(1.0),
         GridLength::Pixel(64.0), // 件数
         GridLength::Pixel(cw[3].clamp(86.0, 140.0)),
         GridLength::Pixel(cw[4].clamp(78.0, 180.0)),
@@ -1266,8 +1280,9 @@ fn dynamic_table_cols(
             150.0
         }),
         GridLength::Pixel(if narrow { 72.0 } else { 92.0 }),
+        // beta.34 备注默认 160px 只留差异信息，来源说明放选中行详情
         if show_note {
-            GridLength::Star(1.0)
+            GridLength::Pixel(if narrow { 110.0 } else { 160.0 })
         } else {
             GridLength::Pixel(0.0)
         },
@@ -1362,6 +1377,62 @@ fn row_source_short(row: &CalcRow) -> String {
         "仅公式".into()
     } else {
         "—".into()
+    }
+}
+
+/// beta.34 备注列差异显示：备注原文含大量重复来源说明，表格里
+/// 只留差异/待办段（待补/待核对/占位/未挂载/扣减口径等），
+/// 完整来源说明在选中行 fx 详情里看；原文不改（导出/追溯不变）。
+fn note_diff_display(note: &str) -> String {
+    let keep_keys = [
+        "待",
+        "⚠",
+        "未",
+        "占位",
+        "粗估",
+        "请",
+        "扣",
+        "件数×",
+        "净高",
+        "挂载",
+        "覆盖",
+        "锁定",
+        "井道",
+        "桥接",
+        "不计",
+        "防重复",
+        "只计一面",
+        "人工",
+    ];
+    let drop_keys = [
+        "[自动算量]",
+        "[几何识别]",
+        "来源图纸",
+        "来源[",
+        "重复生成",
+        "单一自动算量",
+        "候选为推定",
+        "只作",
+        "不参与小计",
+        "本分部为分幅",
+    ];
+    let kept: Vec<&str> = note
+        .split(['；', ';'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .filter(|seg| !drop_keys.iter().any(|k| seg.contains(k)))
+        .filter(|seg| keep_keys.iter().any(|k| seg.contains(k)))
+        .collect();
+    if kept.is_empty() {
+        // 无差异段：手工备注短则原样，长来源串不占备注列
+        let t = note.trim();
+        if t.chars().count() <= 24 && !t.contains("[自动算量]") {
+            t.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        kept.join("；")
     }
 }
 
@@ -1820,7 +1891,18 @@ struct GcspApp {
     settings: AppSettings,
     show_settings: bool,
     show_new_proj_bar: bool,
-    tree_show_items: bool,
+    /// beta.34 顶栏「新建 ▾」「打开 ▾」菜单展开行
+    show_new_menu: bool,
+    show_open_menu: bool,
+    /// beta.34 公式模板覆盖式抽屉（同设置弹窗，不占右栏布局；
+    /// 启动默认关，settings.show_wizard 仅作旧设置兼容同步）
+    show_wizard_drawer: bool,
+    /// beta.34 步骤失效标记：前面步骤改动后，该步起结果
+    /// 标「需重新生成」（None=无失效）
+    cad_stale_from: Option<usize>,
+    /// beta.34 图幅楼栋/楼层缓存 (key, buildings, floors)：左侧
+    /// 图幅列表每帧渲染不重扫全图文字
+    scope_meta_cache: std::cell::RefCell<(String, Vec<String>, Vec<String>)>,
     new_proj_name: String,
     new_proj_divs: [bool; 9],
     active_drag_edge: u8,
@@ -3196,14 +3278,60 @@ impl GcspApp {
                     .find(|r| r.number == n && r.layer == meas.layer)
             })
         });
-        match hit {
-            Some(r) => self.focus_cad_region(&r.layer.clone(), r.region_index),
-            None => self.focus_cad_layer(&meas.layer.clone()),
+        // beta.34 点来源跳图上对应墙段：几何候选在时按行名墙厚+
+        // 量测图层匹配墙段并高亮定位；无候选退回闭合环/整图层
+        let row_name = self.doc.rows[idx].name.clone();
+        let thick_mm: Option<f64> = row_name
+            .split('厚')
+            .next()
+            .and_then(|pre| {
+                let digits: String = pre
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                digits.parse::<f64>().ok()
+            })
+            .filter(|v| *v >= 50.0 && *v <= 600.0);
+        let geo_hit = self
+            .geo_candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.kind == GeoKind::Wall)
+            .filter(|(_, c)| {
+                meas.layer.is_empty()
+                    || meas.layer.split('/').any(|l| l.trim() == c.layer)
+                    || c.layer == meas.layer
+            })
+            .filter(|(_, c)| thick_mm.is_none_or(|t| (c.width_m * 1000.0 - t).abs() <= 30.0))
+            .max_by(|a, b| {
+                a.1.length_m
+                    .partial_cmp(&b.1.length_m)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, c)| (i, c.bounds, c.layer.clone()));
+        match (geo_hit, hit) {
+            (Some((gi, bounds, layer)), _) => {
+                self.geo_selected = Some(gi);
+                self.rebar_selected = None;
+                self.cad_highlight_layer = Some(layer);
+                self.cad_focus_bounds = Some(pad_bounds(bounds, 0.35, 1.0));
+                self.cad_zoom = 1.0;
+                self.cad_pan_x = 0.0;
+                self.cad_pan_y = 0.0;
+                self.cad_view_changed();
+            }
+            (None, Some(r)) => self.focus_cad_region(&r.layer.clone(), r.region_index),
+            (None, None) => self.focus_cad_layer(&meas.layer.clone()),
         }
         self.selected_row_idx = Some(idx);
         self.load_row_into_draft(idx);
         self.tab = WorkspaceTab::Cad;
         self.settings.show_wizard = false;
+        self.show_wizard_drawer = false;
         self.rerender_cad_preview();
         self.status_text = format!("已在图纸中定位来源（红色编号徽章）: {}", meas.label);
         true
@@ -3220,6 +3348,52 @@ impl GcspApp {
             end += 1;
         }
         g_idx..end
+    }
+
+    /// beta.34 本分部全部标为已核对：选中行所属顶层分部（或
+    /// 选中分组本身）下全部明细置 Verified（错误行不改，仍报错；
+    /// 锁定/人工覆盖行保留原状态不覆盖）。返回改动行数。
+    fn verify_current_division(&mut self) -> usize {
+        let Some(sel) = self.selected_row_idx.filter(|&i| i < self.doc.rows.len()) else {
+            return 0;
+        };
+        // 顶层分部：向上找 level0 分组；选中本身是分组则用其分支
+        let mut root = sel;
+        if self.doc.rows[sel].kind != RowKind::Group || self.doc.rows[sel].level != 0 {
+            for i in (0..=sel).rev() {
+                let r = &self.doc.rows[i];
+                if r.kind == RowKind::Group && r.level == 0 {
+                    root = i;
+                    break;
+                }
+                if r.kind == RowKind::Group {
+                    root = i;
+                }
+            }
+        }
+        let range = self.branch_range(root);
+        let mut changed = 0usize;
+        for i in range {
+            let is_err = self
+                .cached_evals
+                .get(i)
+                .is_some_and(|e| e.subtotal.is_err());
+            let row = &mut self.doc.rows[i];
+            if row.kind == RowKind::Item
+                && !is_err
+                && !row.locked
+                && !row.manual_override
+                && row.review_status != ReviewStatus::Verified
+            {
+                row.review_status = ReviewStatus::Verified;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.is_dirty = true;
+            self.recalc_cache();
+        }
+        changed
     }
 
     fn load_wizard_defaults(&mut self, kind: WizardKind) {
@@ -3277,11 +3451,7 @@ impl GcspApp {
         } else {
             self.settings.left_width.clamp(160.0, 360.0) + 8.0
         };
-        let right = if self.settings.show_wizard {
-            self.settings.right_width.clamp(200.0, 480.0) + 8.0
-        } else {
-            0.0
-        };
+        let right = 0.0;
         let table_w: f64 = self.settings.col_widths.iter().sum::<f64>() + 150.0 + 92.0 + 24.0;
         // 未实测前不误触发窄屏折叠（启动初期短暂折叠再恢复更差）：
         // 推导值下限取阈值，窄屏只由真实客户区宽度触发。
@@ -3299,7 +3469,8 @@ impl GcspApp {
 
     /// 窄屏自动折叠公式模板区（右栏，用户设置保留，拉宽恢复）
     fn eff_show_wizard(&self) -> bool {
-        self.settings.show_wizard && !self.is_narrow()
+        // beta.34 覆盖式抽屉：不占右栏，窄屏也可开
+        self.show_wizard_drawer
     }
 
     fn eff_left_w(&self) -> f64 {
@@ -3312,11 +3483,8 @@ impl GcspApp {
 
     /// 中央区可用宽（扣除边距/左栏/分隔/右栏 effective 宽）
     fn eff_center_w(&self) -> f64 {
-        let right = if self.eff_show_wizard() {
-            self.settings.right_width.clamp(200.0, 480.0) + 8.0
-        } else {
-            0.0
-        };
+        // beta.34 模板抽屉覆盖式，不扣中央区宽度
+        let right = 0.0;
         let left = self.eff_left_w() + if self.sidebar_collapsed { 0.0 } else { 8.0 };
         (self.avail_width_dip() - 16.0 - left - right).max(320.0)
     }
@@ -3473,12 +3641,23 @@ impl GcspApp {
                     continue;
                 }
                 lines.push(format!(
-                    "{}：楼层{} 层高{} 层数{}",
+                    "{}：楼栋{} 楼层{} 层高{} 层数{}",
                     sc.name,
-                    if sc.floor.trim().is_empty() {
-                        "⚠未填".into()
-                    } else {
-                        sc.floor.clone()
+                    {
+                        let b = self.scope_building(i);
+                        if b.is_empty() {
+                            "未识别".to_string()
+                        } else {
+                            b
+                        }
+                    },
+                    {
+                        let f = self.scope_floor_label(i);
+                        if f.is_empty() {
+                            "⚠未识别".to_string()
+                        } else {
+                            f
+                        }
                     },
                     sc.storey_height_m
                         .map(|h| format!("{h}m"))
@@ -3486,6 +3665,38 @@ impl GcspApp {
                     sc.floor_count
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "1（默认）".into()),
+                ));
+            }
+        }
+        if all && !self.sheet_scopes.is_empty() {
+            let plan: Vec<usize> = (0..self.sheet_scopes.len())
+                .filter(|&i| {
+                    self.sheet_kinds_cache
+                        .get(i)
+                        .copied()
+                        .unwrap_or(SheetKind::Unknown)
+                        == SheetKind::Plan
+                })
+                .collect();
+            let (keep, dup) = self.plan_scope_dedup(&plan);
+            if dup.is_empty() {
+                lines.push(format!(
+                    "去重：平面图幅 {} 幅无重复（同楼栋同楼层/同名拷贝判定），全部生成",
+                    keep.len()
+                ));
+            } else {
+                lines.push(format!(
+                    "去重：平面图幅 {} 幅，重复组只选一幅生成 {} 幅，跳过 {} 幅（{}）",
+                    plan.len(),
+                    keep.len(),
+                    dup.len(),
+                    dup.iter()
+                        .map(|(d, k)| format!(
+                            "「{}」重复于「{}」跳过",
+                            self.sheet_scopes[*d].name, self.sheet_scopes[*k].name
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("、")
                 ));
             }
         }
@@ -4313,20 +4524,6 @@ impl GcspApp {
     }
 
     /// 画布快捷键动作（钩子截获与画布焦点两路共用）
-    /// beta.30 B3 类别图层图元数（筛选按钮数字口径，与画布高亮同源）
-    fn cad_category_entity_count(&self, cat: ComponentCategory) -> usize {
-        match &self.cad_doc {
-            Some(cad) => cad
-                .layers
-                .iter()
-                .filter(|(lname, stat)| {
-                    stat.visible && gcsp_cad::classify_layer_category(lname) == cat
-                })
-                .map(|(_, stat)| stat.entity_count)
-                .sum(),
-            None => 0,
-        }
-    }
 
     fn apply_cad_key(&mut self, action: CadKeyAction) {
         match action {
@@ -4336,11 +4533,16 @@ impl GcspApp {
             CadKeyAction::ZoomOut => {
                 self.cad_zoom = (self.cad_zoom / 1.3).clamp(CAD_ZOOM_MIN, CAD_ZOOM_MAX)
             }
-            CadKeyAction::Reset | CadKeyAction::FitBody => {
+            CadKeyAction::Reset => {
                 self.cad_zoom = 1.0;
                 self.cad_pan_x = 0.0;
                 self.cad_pan_y = 0.0;
                 self.cad_focus_bounds = None;
+            }
+            CadKeyAction::FitBody => {
+                // 直接走适应逻辑（下方 settle 渲染与之重复无害）
+                self.cad_fit_adapt();
+                return;
             }
             CadKeyAction::PanLeft => self.cad_pan_x -= 0.12 / self.cad_zoom,
             CadKeyAction::PanRight => self.cad_pan_x += 0.12 / self.cad_zoom,
@@ -4376,8 +4578,8 @@ impl GcspApp {
 
     /// 中键双击/F：适应窗口（主体范围）
     fn cad_fit_body(&mut self) {
-        self.apply_cad_key(CadKeyAction::FitBody);
-        self.status_text = "已适应窗口（中键双击/F）".into();
+        // beta.34 中键双击/F 同「适应」：墙柱外包+5%边距
+        self.cad_fit_adapt();
     }
 
     /// 钢筋平法识别：扫描当前图纸文字标注（cad 层 parse_rebar_annotations），
@@ -4695,7 +4897,7 @@ impl GcspApp {
     /// 几何候选默认勾选（扫描列表与批量逐幅生成共用同一口径）：
     /// 置信度阈值（反馈微调）或墙图层墙候选 ≥50%。
     fn default_geo_checked(&self, cands: &[GeoCandidate]) -> Vec<bool> {
-        cands
+        let mut checked: Vec<bool> = cands
             .iter()
             .map(|c: &GeoCandidate| {
                 c.confidence >= self.geo_feedback.threshold(c.kind)
@@ -4706,7 +4908,289 @@ impl GcspApp {
                         && classify_layer_category(&c.layer).is_wall()
                         && c.confidence >= 0.50)
             })
-            .collect()
+            .collect();
+        // beta.34 A6 可疑图层：有明确墙层时其他图层墙候选默认不勾；
+        // S- 结构参照墙默认待指认不勾（确认指认墙层除外）
+        let confirmed_wall_layers: HashSet<String> = self
+            .effective_assignments()
+            .iter()
+            .filter(|a| {
+                a.confirmed
+                    && !a.is_block
+                    && matches!(a.kind, AssignKind::Wall | AssignKind::ConcreteWall)
+            })
+            .map(|a| a.name.clone())
+            .collect();
+        apply_suspicious_wall_defaults(cands, &mut checked, &confirmed_wall_layers);
+        checked
+    }
+
+    /// beta.34 A6 可疑/结构参照墙计数（扫描状态与识别组标题明示）
+    fn suspicious_wall_counts(&self, cands: &[GeoCandidate], checked: &[bool]) -> (usize, usize) {
+        let mut susp = 0usize;
+        let mut structural = 0usize;
+        for (c, ck) in cands.iter().zip(checked.iter()) {
+            if c.kind != GeoKind::Wall || *ck {
+                continue;
+            }
+            if is_structural_reference_layer(&c.layer) {
+                structural += 1;
+            } else if is_suspicious_wall_layer(&c.layer)
+                || !classify_layer_category(&c.layer).is_wall()
+            {
+                susp += 1;
+            }
+        }
+        (susp, structural)
+    }
+
+    /// beta.34 A7 图幅楼栋：分幅名/幅内图名文字中的楼栋标识
+    /// （1-1# 等）；多值冲突取首个图名式提及，无则空。
+    fn compute_scope_building(&self, idx: usize) -> String {
+        let Some(sc) = self.sheet_scopes.get(idx) else {
+            return String::new();
+        };
+        if let Some(b) = building_tag_in_text(&sc.name) {
+            return b;
+        }
+        if let Some(cad) = &self.cad_doc {
+            for t in cad.text_items.iter().filter(|t| sc.contains(t.x, t.y)) {
+                if t.text.contains("平面图") {
+                    if let Some(b) = building_tag_in_text(&t.text) {
+                        return b;
+                    }
+                }
+            }
+            // 图名无楼栋时退到幅内任意楼栋标识（标高表等不算：
+            // 只认带平面/楼层字样的文字，防混表误归栋）
+            for t in cad.text_items.iter().filter(|t| sc.contains(t.x, t.y)) {
+                // 标高一览表题名（1-1#栋标高一览表）/独立楼栋号
+                // 文字（1-1#）同为本幅楼栋证据（真图图名分两段）
+                let txt = t.text.trim();
+                if txt.contains("层") || txt.contains("标高") || txt.len() <= 8 {
+                    if let Some(b) = building_tag_in_text(txt) {
+                        return b;
+                    }
+                }
+            }
+        }
+        // 图纸文件名楼栋（单栋文件时各幅同栋）
+        self.active_drawing_idx
+            .and_then(|i| self.doc.drawings.get(i))
+            .and_then(|d| {
+                building_tag_in_text(&d.name).or_else(|| {
+                    let b = d.building.trim();
+                    (!b.is_empty()).then(|| b.to_string())
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// beta.34 A7 图幅楼层标识（归一 label，如 6-12F）；未知空
+    fn compute_scope_floor_label(&self, idx: usize) -> String {
+        let (Some(cad), Some(sc)) = (&self.cad_doc, self.sheet_scopes.get(idx)) else {
+            return String::new();
+        };
+        infer_scope_floor(cad, sc)
+            .map(|(f, _)| f.label())
+            .unwrap_or_else(|| sc.floor.trim().to_string())
+    }
+
+    fn scope_meta(&self) -> (Vec<String>, Vec<String>) {
+        let key = format!(
+            "{}|{}",
+            self.active_drawing_id(),
+            self.sheet_scopes
+                .iter()
+                .map(|sc| format!("{}:{}:{}", sc.name, sc.floor, sc.bounds.0 as i64))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+        {
+            let cache = self.scope_meta_cache.borrow();
+            if cache.0 == key && cache.1.len() == self.sheet_scopes.len() {
+                return (cache.1.clone(), cache.2.clone());
+            }
+        }
+        let buildings: Vec<String> = (0..self.sheet_scopes.len())
+            .map(|i| self.compute_scope_building(i))
+            .collect();
+        let floors: Vec<String> = (0..self.sheet_scopes.len())
+            .map(|i| self.compute_scope_floor_label(i))
+            .collect();
+        *self.scope_meta_cache.borrow_mut() = (key, buildings.clone(), floors.clone());
+        (buildings, floors)
+    }
+
+    fn scope_building(&self, idx: usize) -> String {
+        self.scope_meta().0.get(idx).cloned().unwrap_or_default()
+    }
+
+    fn scope_floor_label(&self, idx: usize) -> String {
+        self.scope_meta().1.get(idx).cloned().unwrap_or_default()
+    }
+
+    /// beta.34 A7 平面图幅重复组：(保留幅下标集, 跳过幅→保留幅)
+    fn plan_scope_dedup(&self, plan_indices: &[usize]) -> (Vec<usize>, Vec<(usize, usize)>) {
+        let infos: Vec<SheetDedupInfo> = plan_indices
+            .iter()
+            .map(|&i| SheetDedupInfo {
+                index: i,
+                building: self.scope_building(i),
+                floor: self.scope_floor_label(i),
+                name: self.sheet_scopes[i].name.clone(),
+            })
+            .collect();
+        let groups = duplicate_sheet_groups(&infos);
+        let mut skipped: Vec<(usize, usize)> = Vec::new();
+        for g in &groups {
+            if let Some((&keep, rest)) = g.split_first() {
+                for &dup in rest {
+                    skipped.push((dup, keep));
+                }
+            }
+        }
+        let keep: Vec<usize> = plan_indices
+            .iter()
+            .copied()
+            .filter(|i| !skipped.iter().any(|(d, _)| d == i))
+            .collect();
+        (keep, skipped)
+    }
+
+    /// beta.34 图幅是否已生成（计算书含该幅 scope_tag 自动行）
+    fn scope_generated(&self, idx: usize) -> bool {
+        let Some(sc) = self.sheet_scopes.get(idx) else {
+            return false;
+        };
+        let tag = scope_tag_for(sc);
+        let needle = format!("〔{tag}〕");
+        self.doc.rows.iter().any(|r| {
+            r.note.contains(&needle) || r.source_label.as_deref().is_some_and(|l| l.contains(&tag))
+        })
+    }
+
+    /// beta.34 步骤失效：改动第 step 步（0起）后，后面已生成
+    /// 结果标需重新生成；重新生成成功后清除（见生成入口）。
+    fn mark_cad_stale_from(&mut self, step: usize) {
+        let has_result = self.doc.rows.iter().any(|r| r.note.contains("[自动算量]"));
+        if has_result {
+            self.cad_stale_from = Some(match self.cad_stale_from {
+                Some(old) => old.min(step + 1),
+                None => step + 1,
+            });
+        }
+    }
+
+    /// beta.34 筛选按钮构件数：几何候选按类别计数（墙147/门窗83
+    /// 口径），未扫描时退回闭合环/图块计数，不再显示线条数。
+    fn cad_category_component_count(&self, cat: ComponentCategory) -> usize {
+        let active_id = self.active_drawing_id();
+        if self.geo_scanned_for.as_deref() == Some(active_id.as_str())
+            && !self.geo_candidates.is_empty()
+        {
+            return self
+                .geo_candidates
+                .iter()
+                .filter(|c| match cat {
+                    ComponentCategory::Wall => c.kind == GeoKind::Wall && !c.is_concrete_wall,
+                    ComponentCategory::ConcreteWall => {
+                        c.kind == GeoKind::Wall && c.is_concrete_wall
+                    }
+                    ComponentCategory::Column => c.kind == GeoKind::Column,
+                    ComponentCategory::DoorWindow => {
+                        matches!(c.kind, GeoKind::Door | GeoKind::Window)
+                    }
+                    _ => false,
+                })
+                .count();
+        }
+        // 未扫描：闭合环+图块件数（构件口径），轴线/标注/梁无构件数记 0
+        match &self.cad_doc {
+            Some(cad) => cad
+                .layers
+                .iter()
+                .filter(|(lname, stat)| stat.visible && classify_layer_category(lname) == cat)
+                .map(|(_, stat)| {
+                    stat.closed_regions.len() + stat.block_counts.values().sum::<usize>()
+                })
+                .sum(),
+            None => 0,
+        }
+    }
+
+    /// beta.34「适应」：按墙和柱外包范围留 5% 边距定位；
+    /// 无候选时按墙/柱图层范围，再退回选定分幅/主体范围。
+    fn cad_fit_adapt(&mut self) {
+        let mut bounds: Option<(f64, f64, f64, f64)> = None;
+        fn grow(bounds: &mut Option<(f64, f64, f64, f64)>, b: (f64, f64, f64, f64)) {
+            *bounds = Some(match *bounds {
+                None => b,
+                Some(o) => (o.0.min(b.0), o.1.min(b.1), o.2.max(b.2), o.3.max(b.3)),
+            });
+        }
+        let active_id = self.active_drawing_id();
+        if self.geo_scanned_for.as_deref() == Some(active_id.as_str()) {
+            for c in self
+                .geo_candidates
+                .iter()
+                .filter(|c| matches!(c.kind, GeoKind::Wall | GeoKind::Column))
+            {
+                // 只算当前分幅内的墙柱（整图时全算）
+                if let Some(sc) = self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+                    if !sc.contains(c.center.0, c.center.1) {
+                        continue;
+                    }
+                }
+                grow(&mut bounds, c.bounds);
+            }
+        }
+        if bounds.is_none() {
+            if let Some(cad) = &self.cad_doc {
+                for (lname, stat) in &cad.layers {
+                    let cat = classify_layer_category(lname);
+                    if stat.visible && (cat.is_wall() || cat == ComponentCategory::Column) {
+                        if let Some(b) = layer_bounds(cad, lname) {
+                            // 分幅内图层范围与分幅求交，防整图墙层撑爆单幅
+                            let b = match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+                                Some(sc) => (
+                                    b.0.max(sc.bounds.0),
+                                    b.1.max(sc.bounds.1),
+                                    b.2.min(sc.bounds.2),
+                                    b.3.min(sc.bounds.3),
+                                ),
+                                None => b,
+                            };
+                            if b.2 > b.0 && b.3 > b.1 {
+                                grow(&mut bounds, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match bounds {
+            Some(b) if b.2 > b.0 && b.3 > b.1 => {
+                // pad_bounds frac 为每侧比例：0.05 = 留 5% 边距
+                self.cad_focus_bounds = Some(pad_bounds(b, 0.05, 1.0));
+                self.status_text =
+                    "已适应：按墙和柱外包范围显示（留5%边距）；点「全图」看整幅图框".into();
+            }
+            _ => {
+                self.cad_focus_bounds = self
+                    .active_scope
+                    .and_then(|i| self.sheet_scopes.get(i))
+                    .map(|sc| sc.bounds);
+                self.status_text =
+                    "已适应：未识别墙柱，按选定图幅/主体范围显示；先几何识别后适应按墙柱外包"
+                        .into();
+            }
+        }
+        self.cad_zoom = 1.0;
+        self.cad_pan_x = 0.0;
+        self.cad_pan_y = 0.0;
+        self.cad_view_changed();
+        self.rerender_cad_preview();
     }
 
     fn scan_geometry(&mut self) {
@@ -4754,6 +5238,15 @@ impl GcspApp {
                 "；墙已勾选 {wall_checked}/{n_wall} 段、中心线合计 {wall_centerline:.2}m，自动算量将生成墙 m³ 行（砌体/混凝土按图层指认分部）"
             )
         };
+        // beta.34 A6 明示：可疑图层/S-结构参照墙默认未勾待核对
+        let (susp_n, struct_n) = self.suspicious_wall_counts(&cands, &self.geo_checked);
+        let susp_note: String = if susp_n + struct_n > 0 {
+            format!(
+                "；可疑图层墙 {susp_n} 段、S-结构参照墙 {struct_n} 段默认未勾选待核对/待指认（不按砌体计，确认是墙再勾选或先指认图层）"
+            )
+        } else {
+            String::new()
+        };
         // beta.26 标红只在扫描完成算一次（scoped 图纸坐标与整图
         // 图元下标一致性：分幅时候选来自裁后图纸，标红按整图
         // 候选中心线判定，网格索引后真图约 14ms 一次性）
@@ -4771,7 +5264,7 @@ impl GcspApp {
             "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或手动量测".into()
         } else {
             format!(
-                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}{wall_note}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
+                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}{wall_note}{susp_note}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
                 match &scope {
                     Some(sc) => format!("（仅{}「{}」范围）", sc.source.label(), sc.name),
                     None => String::new(),
@@ -5044,7 +5537,9 @@ impl GcspApp {
             input.columns.push(col);
         }
         // 门窗：编号规格优先，门窗表文字尺寸覆盖编号推算（评审步骤5）
-        let schedule = parse_door_window_schedule(
+        // beta.34 A5：门窗表带编号匹配——有编号只按编号对尺寸，
+        // 表里无此编号不套同类别第一条；无编号才按类别+宽度回退
+        let schedule = parse_door_window_schedule_entries(
             &cad.text_items
                 .iter()
                 .map(|t| t.text.clone())
@@ -5081,23 +5576,20 @@ impl GcspApp {
             let mut height_confirmed = height_from_spec
                 || self.dw_height_overrides.contains_key(&dw_key)
                 || self.doc.parameter_value(hname).is_some_and(|v| v > 0.0);
-            if let Some(code) = &c.spec_code {
-                if let Some((_, sw, sh)) = schedule
-                    .iter()
-                    .find(|(cat, _, _)| {
-                        (kind == DoorWindowKind::Door && cat == "门")
-                            || (kind == DoorWindowKind::Window && cat == "窗")
-                    })
-                    .filter(|_| {
-                        cad.text_items
-                            .iter()
-                            .any(|t| t.text.to_uppercase().contains(&code.to_uppercase()))
-                    })
-                {
-                    width_m = sw / 1000.0;
-                    height_m = sh / 1000.0;
-                    height_confirmed = true;
-                }
+            let cat = if kind == DoorWindowKind::Door {
+                "门"
+            } else {
+                "窗"
+            };
+            if let Some(entry) = match_door_window_schedule(
+                &schedule,
+                c.spec_code.as_deref(),
+                cat,
+                Some(width_m * 1000.0),
+            ) {
+                width_m = entry.width_mm / 1000.0;
+                height_m = entry.height_mm / 1000.0;
+                height_confirmed = true;
             }
             let mut dw = AutoDoorWindowInput::new(kind, width_m, height_m, 1);
             dw.height_confirmed = height_confirmed;
@@ -5261,6 +5753,8 @@ impl GcspApp {
         }
         match apply_auto_takeoff(&mut self.doc, &input) {
             Ok(out) => {
+                // beta.34 重新生成成功：清除步骤失效标记
+                self.cad_stale_from = None;
                 let start: usize = self
                     .doc
                     .rows
@@ -5481,8 +5975,27 @@ impl GcspApp {
             ));
             return;
         }
+        // beta.34 A7 去重：同楼栋同楼层/同名拷贝只算一幅，
+        // 其余跳过并在结果明示（预览已列楼栋/楼层与重复组）
+        let (keep_indices, dup_skipped) = self.plan_scope_dedup(&plan_indices);
+        let dup_note = if dup_skipped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "；去重跳过{}幅重复图幅（{}）",
+                dup_skipped.len(),
+                dup_skipped
+                    .iter()
+                    .map(|(dup, keep)| format!(
+                        "「{}」与「{}」同楼栋/楼层或同名拷贝，只算后者",
+                        self.sheet_scopes[*dup].name, self.sheet_scopes[*keep].name
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            )
+        };
         // 至少一幅层高齐全才记撤销快照（全批一次撤销）
-        let any_ready = plan_indices.iter().any(|&i| {
+        let any_ready = keep_indices.iter().any(|&i| {
             self.sheet_scopes[i]
                 .storey_height_m
                 .is_some_and(|h| h.is_finite() && h > 0.0)
@@ -5494,7 +6007,7 @@ impl GcspApp {
         let mut done: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let (mut total_items, mut total_wall_vol) = (0usize, 0.0f64);
-        for &i in &plan_indices {
+        for &i in &keep_indices {
             let scope_name = self.sheet_scopes[i].name.clone();
             let Some((scoped, _)) = self.scoped_cad_for(Some(i)) else {
                 skipped.push(format!("「{scope_name}」图纸不可用"));
@@ -5535,7 +6048,7 @@ impl GcspApp {
             }
         }
         self.show_auto_result(format!(
-            "计算全部平面图幅：生成 {}/{} 幅（共{total_items}项、墙体积{total_wall_vol:.2}m³）{}{}{}{}",
+            "计算全部平面图幅：生成 {}/{} 幅（共{total_items}项、墙体积{total_wall_vol:.2}m³）{}{}{}{}{dup_note}",
             done.len(),
             plan_indices.len(),
             if done.is_empty() {
@@ -5698,7 +6211,11 @@ impl Component for GcspApp {
             settings,
             show_settings: false,
             show_new_proj_bar: false,
-            tree_show_items: true,
+            show_new_menu: false,
+            show_open_menu: false,
+            show_wizard_drawer: false,
+            cad_stale_from: None,
+            scope_meta_cache: std::cell::RefCell::new((String::new(), Vec::new(), Vec::new())),
             new_proj_name: "新建工程项目".into(),
             new_proj_divs: [true, true, true, true, true, false, true, true, true],
             active_drag_edge: 0,
@@ -5728,7 +6245,7 @@ impl Component for GcspApp {
             check_issues: Vec::new(),
             check_ran: false,
             status_text: format!(
-                "v{} · 空白工程：导入图纸自动算量，或顶部「打开示例」看示例",
+                "v{} · 空白工程：导入图纸自动算量，或顶部「打开 ▾」→「打开示例」看示例",
                 env!("CARGO_PKG_VERSION")
             ),
             wizard_spec: Specialty::Civil,
@@ -6036,11 +6553,45 @@ impl Component for GcspApp {
             AppMsg::ToggleSettingsPanel => {
                 self.show_settings = !self.show_settings;
                 self.show_mapping = false;
+                self.show_wizard_drawer = false;
+                self.show_new_menu = false;
+                self.show_open_menu = false;
                 self.show_new_proj_bar = false;
                 tray::sync_layout_snapshot(&self.settings, self.show_new_proj_bar);
             }
+            AppMsg::ToggleNewMenu => {
+                self.show_new_menu = !self.show_new_menu;
+                self.show_open_menu = false;
+                self.show_settings = false;
+            }
+            AppMsg::ToggleOpenMenu => {
+                self.show_open_menu = !self.show_open_menu;
+                self.show_new_menu = false;
+                self.show_settings = false;
+            }
+            AppMsg::VerifyCurrentDivision => {
+                self.push_undo();
+                let n = self.verify_current_division();
+                self.status_text = if n > 0 {
+                    format!("本分部已全部标为已核对（{n} 行；错误/锁定/人工覆盖行保留原状态）")
+                } else {
+                    "本分部无待核对行可标（或未选中分部行）".into()
+                };
+            }
+            AppMsg::LocateRowSource(idx) => {
+                self.selected_row_idx = Some(idx);
+                self.load_row_into_draft(idx);
+                if !self.locate_row_source_in_drawing(idx) {
+                    self.status_text = "该行无图纸来源（仅公式/手动行），无法跳到图上墙段".into();
+                }
+            }
+            AppMsg::CadFitAdapt => {
+                self.cad_fit_adapt();
+            }
             AppMsg::ToggleNewProjBar => {
                 self.show_new_proj_bar = !self.show_new_proj_bar;
+                self.show_new_menu = false;
+                self.show_open_menu = false;
                 self.show_settings = false;
                 tray::sync_layout_snapshot(&self.settings, self.show_new_proj_bar);
             }
@@ -6060,17 +6611,15 @@ impl Component for GcspApp {
                 });
             }
             AppMsg::ToggleWizardPanel => {
-                self.settings.show_wizard = !self.settings.show_wizard;
-                if self.is_narrow() && self.settings.show_wizard {
-                    self.status_text =
-                        "窄屏模式：公式模板区已自动折叠（设置已保留，拉宽窗口后自动恢复显示）"
-                            .into();
+                // beta.34 覆盖式抽屉（同设置弹窗），不挤压表格
+                self.show_wizard_drawer = !self.show_wizard_drawer;
+                self.settings.show_wizard = self.show_wizard_drawer;
+                if self.show_wizard_drawer {
+                    self.show_settings = false;
+                    self.show_mapping = false;
                 }
                 tray::save_settings(&self.settings);
                 tray::sync_layout_snapshot(&self.settings, self.show_new_proj_bar);
-            }
-            AppMsg::ToggleTreeShowItems => {
-                self.tree_show_items = !self.tree_show_items;
             }
             AppMsg::ToggleConstants => {
                 self.settings.show_constants = !self.settings.show_constants;
@@ -6133,6 +6682,9 @@ impl Component for GcspApp {
             AppMsg::SwitchTab(t) => {
                 self.show_settings = false;
                 self.show_mapping = false;
+                self.show_wizard_drawer = false;
+                self.show_new_menu = false;
+                self.show_open_menu = false;
                 self.tab = t;
                 // 进入汇总导出页时跑一次公式检查（结果页展示），不随渲染重算
                 if t == WorkspaceTab::Summary {
@@ -6141,6 +6693,7 @@ impl Component for GcspApp {
                 // 切到图纸算量时自动收起右侧公式模板，把最大画布空间留给图纸！
                 if t == WorkspaceTab::Cad && self.settings.show_wizard {
                     self.settings.show_wizard = false;
+                    self.show_wizard_drawer = false;
                     tray::sync_layout_snapshot(&self.settings, self.show_new_proj_bar);
                 }
             }
@@ -6268,6 +6821,8 @@ impl Component for GcspApp {
             // beta.31 C4 新建空白 / 打开示例：同新建走未保存拦截，
             // 确认条二次确认后重入（pending==自身即放行）
             AppMsg::NewBlankProject => {
+                self.show_new_menu = false;
+                self.show_open_menu = false;
                 if self.is_dirty && self.pending_unsaved != Some(PendingUnsavedAction::BlankProject)
                 {
                     self.pending_unsaved = Some(PendingUnsavedAction::BlankProject);
@@ -6286,6 +6841,8 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::OpenSampleProject => {
+                self.show_new_menu = false;
+                self.show_open_menu = false;
                 if self.is_dirty
                     && self.pending_unsaved != Some(PendingUnsavedAction::SampleProject)
                 {
@@ -6314,6 +6871,8 @@ impl Component for GcspApp {
                 self.is_dirty = true;
             }
             AppMsg::PickOpenProject => {
+                self.show_new_menu = false;
+                self.show_open_menu = false;
                 // v1.2.0: 未保存拦截（同新建）
                 if self.is_dirty && self.pending_unsaved != Some(PendingUnsavedAction::OpenProject)
                 {
@@ -6560,6 +7119,15 @@ impl Component for GcspApp {
                     }
                     if let Ok(v) = text.trim().parse::<f64>() {
                         if v.is_finite() {
+                            let pname = self
+                                .doc
+                                .parameters
+                                .get(idx)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_default();
+                            if ["层高", "墙厚", "梁高"].contains(&pname.trim()) {
+                                self.mark_cad_stale_from(2);
+                            }
                             if let Some(param) = self.doc.parameters.get_mut(idx) {
                                 param.value = v;
                                 // beta.29 手改「层高」即确认整图层高
@@ -6589,68 +7157,71 @@ impl Component for GcspApp {
                 // 纯布局/视图消息：只改页码，不 recalc
                 self.table_page = (self.table_page as i64 + delta as i64).max(0) as usize;
             }
-            AppMsg::DetectSheetScopes => match &self.cad_doc {
-                None => self.status_text = "请先导入图纸，再自动分幅".into(),
-                Some(cad) => {
-                    let scopes = detect_sheet_frames(cad);
-                    if scopes.is_empty() {
-                        // 整图一幅也整图提取层高表预填/提示冲突候选
-                        let storey_note = self.prefill_storey_heights(None, true);
-                        self.status_text = format!(
-                            "自动分幅：未检出图框且图元为一簇（整图一幅）；多层平面并排时可用「分幅框选」工具手动框选{}",
-                            if storey_note.is_empty() {
-                                String::new()
-                            } else {
-                                format!("；{storey_note}")
+            AppMsg::DetectSheetScopes => {
+                self.mark_cad_stale_from(0);
+                match &self.cad_doc {
+                    None => self.status_text = "请先导入图纸，再自动分幅".into(),
+                    Some(cad) => {
+                        let scopes = detect_sheet_frames(cad);
+                        if scopes.is_empty() {
+                            // 整图一幅也整图提取层高表预填/提示冲突候选
+                            let storey_note = self.prefill_storey_heights(None, true);
+                            self.status_text = format!(
+                                "自动分幅：未检出图框且图元为一簇（整图一幅）；多层平面并排时可用「分幅框选」工具手动框选{}",
+                                if storey_note.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("；{storey_note}")
+                                }
+                            );
+                        } else {
+                            let desc: Vec<String> = scopes
+                                .iter()
+                                .map(|sc| format!("{}({})", sc.name, sc.source.label()))
+                                .collect();
+                            self.sheet_scopes = scopes;
+                            // 新分幅清单：旧预填记录作废，auto_select 内
+                            // 整图提取层高表按分幅楼层重新预填
+                            self.storey_prefilled_heights.clear();
+                            self.active_scope = None;
+                            self.auto_select_plan_scope();
+                            // 输入框跟随选定分幅的楼层/预填层高，不再清空
+                            match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
+                                Some(sc) => {
+                                    self.scope_floor_input = sc.floor.clone();
+                                    self.scope_height_input = sc
+                                        .storey_height_m
+                                        .map(|v| format!("{v}"))
+                                        .unwrap_or_default();
+                                    self.scope_floor_count_input =
+                                        sc.floor_count.map(|v| format!("{v}")).unwrap_or_default();
+                                }
+                                None => {
+                                    self.scope_floor_input.clear();
+                                    self.scope_height_input.clear();
+                                    self.scope_floor_count_input.clear();
+                                }
                             }
-                        );
-                    } else {
-                        let desc: Vec<String> = scopes
-                            .iter()
-                            .map(|sc| format!("{}({})", sc.name, sc.source.label()))
-                            .collect();
-                        self.sheet_scopes = scopes;
-                        // 新分幅清单：旧预填记录作废，auto_select 内
-                        // 整图提取层高表按分幅楼层重新预填
-                        self.storey_prefilled_heights.clear();
-                        self.active_scope = None;
-                        self.auto_select_plan_scope();
-                        // 输入框跟随选定分幅的楼层/预填层高，不再清空
-                        match self.active_scope.and_then(|i| self.sheet_scopes.get(i)) {
-                            Some(sc) => {
-                                self.scope_floor_input = sc.floor.clone();
-                                self.scope_height_input = sc
-                                    .storey_height_m
-                                    .map(|v| format!("{v}"))
-                                    .unwrap_or_default();
-                                self.scope_floor_count_input =
-                                    sc.floor_count.map(|v| format!("{v}")).unwrap_or_default();
-                            }
-                            None => {
-                                self.scope_floor_input.clear();
-                                self.scope_height_input.clear();
-                                self.scope_floor_count_input.clear();
-                            }
+                            // 分幅随图纸存入工程，保存 .gcsp 后重开不需重新分幅
+                            self.sync_sheet_scopes_into_doc();
+                            self.is_dirty = true;
+                            self.geo_candidates.clear();
+                            self.geo_scanned_for = None;
+                            self.status_text = format!(
+                                "自动分幅检出 {} 幅：{}；已选定平面图幅，识别/算量只算该幅，逐幅核对楼层/层高/层数后单幅算量或点「计算全部平面图幅」；分幅随图纸存入工程，保存后重开保留{}",
+                                self.sheet_scopes.len(),
+                                desc.join("、"),
+                                if self.storey_prefill_note.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("；{}", self.storey_prefill_note)
+                                }
+                            );
+                            self.rerender_cad_preview();
                         }
-                        // 分幅随图纸存入工程，保存 .gcsp 后重开不需重新分幅
-                        self.sync_sheet_scopes_into_doc();
-                        self.is_dirty = true;
-                        self.geo_candidates.clear();
-                        self.geo_scanned_for = None;
-                        self.status_text = format!(
-                            "自动分幅检出 {} 幅：{}；已选定平面图幅，识别/算量只算该幅，逐幅核对楼层/层高/层数后单幅算量或点「计算全部平面图幅」；分幅随图纸存入工程，保存后重开保留{}",
-                            self.sheet_scopes.len(),
-                            desc.join("、"),
-                            if self.storey_prefill_note.is_empty() {
-                                String::new()
-                            } else {
-                                format!("；{}", self.storey_prefill_note)
-                            }
-                        );
-                        self.rerender_cad_preview();
                     }
                 }
-            },
+            }
             AppMsg::SelectSheetScope(idx) => {
                 self.active_scope = idx.filter(|&i| i < self.sheet_scopes.len());
                 // beta.27 选幅时按该幅楼层整图层高表预填层高
@@ -6709,6 +7280,7 @@ impl Component for GcspApp {
                 self.rerender_cad_preview();
             }
             AppMsg::EditScopeField(field, val) => {
+                self.mark_cad_stale_from(2);
                 match field {
                     0 => self.scope_floor_input = val.clone(),
                     2 => self.scope_floor_count_input = val.clone(),
@@ -6811,6 +7383,7 @@ impl Component for GcspApp {
                 tray::save_settings(&self.settings);
             }
             AppMsg::ConfirmWholeStoreyHeight => {
+                self.mark_cad_stale_from(2);
                 self.confirm_whole_storey_height();
             }
             AppMsg::ToggleReviewColoring => {
@@ -6837,6 +7410,7 @@ impl Component for GcspApp {
             AppMsg::SetCadSideTab(t) => {
                 self.show_settings = false;
                 self.show_mapping = false;
+                self.show_wizard_drawer = false;
                 self.cad_side_tab = t;
             }
             AppMsg::ToggleDiagBanner => {
@@ -6852,6 +7426,7 @@ impl Component for GcspApp {
                 self.show_mapping = !self.show_mapping;
                 if self.show_mapping {
                     self.show_settings = false;
+                    self.show_wizard_drawer = false;
                 }
             }
             AppMsg::ToggleLayerRegions(layer) => {
@@ -6895,6 +7470,7 @@ impl Component for GcspApp {
                 *self.geo_group_visible.entry(key).or_insert(100) += 100;
             }
             AppMsg::SetGeoGroupChecked(key) => {
+                self.mark_cad_stale_from(3);
                 let idxs: Vec<usize> = self
                     .geo_candidates
                     .iter()
@@ -7635,7 +8211,7 @@ impl Component for GcspApp {
                     self.cad_view_changed();
                     self.rerender_cad_preview();
                     self.status_text =
-                        "已显示全图范围（含远处图框/离群图元）；点「主体」回到自动缩放".into();
+                        "已显示全图（含远处图框/离群图元）；点「适应」按墙柱外包显示".into();
                 }
             }
             AppMsg::CadCycleCanvasSize => {
@@ -7940,29 +8516,22 @@ impl Component for GcspApp {
                 self.rerender_cad_preview();
                 self.status_text = match cat {
                     Some(c) => {
-                        let n = self.cad_category_entity_count(c);
+                        let n = self.cad_category_component_count(c);
                         if n == 0 {
                             format!(
-                                "只看{}：无{}图层图元（按钮数字为图层图元数），请查图层指认/天正代理实体；其余类别已压到35%亮度",
+                                "只看{}：无{}构件（按钮数字为构件数，未识别时先几何识别），请查图层指认/天正代理实体；其余类别已压到35%亮度",
                                 c.label(),
                                 c.label()
                             )
                         } else {
                             format!(
-                                "只看{}（{n}个图层图元）：其余类别降到35%亮度不隐藏，点「全部」恢复",
+                                "只看{}（{n}个构件）：其余类别降到35%亮度不隐藏，点「全部」恢复",
                                 c.label()
                             )
                         }
                     }
                     None => "已显示全部类别（墙橙/柱品红/梁蓝/门窗绿）".into(),
                 };
-            }
-            AppMsg::CadResetView => {
-                self.cad_zoom = 1.0;
-                self.cad_pan_x = 0.0;
-                self.cad_pan_y = 0.0;
-                self.cad_focus_bounds = None;
-                self.cad_view_changed_settle();
             }
             AppMsg::GenerateComponentRows => {
                 self.auto_preview = Some((self.auto_preview_text(false), false));
@@ -8102,6 +8671,7 @@ impl Component for GcspApp {
                 self.rerender_cad_preview();
             }
             AppMsg::ScanGeometry => {
+                self.mark_cad_stale_from(3);
                 self.scan_geometry();
                 self.rerender_cad_preview();
             }
@@ -8134,6 +8704,7 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::ToggleGeoChecked(i) => {
+                self.mark_cad_stale_from(3);
                 if let Some(c) = self.geo_checked.get_mut(i) {
                     *c = !*c;
                     let now_checked = *c;
@@ -8162,6 +8733,7 @@ impl Component for GcspApp {
                 self.rerender_cad_preview();
             }
             AppMsg::SetAllGeoChecked(on) => {
+                self.mark_cad_stale_from(3);
                 for c in &mut self.geo_checked {
                     *c = on;
                 }
@@ -8197,6 +8769,7 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::CycleAssignKind(i) => {
+                self.mark_cad_stale_from(1);
                 if let Some(a) = self.layer_assignments.get_mut(i) {
                     let all = AssignKind::all();
                     let pos = all.iter().position(|k| *k == a.kind).unwrap_or(0);
@@ -8205,6 +8778,7 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::ConfirmLayerAssign => {
+                self.mark_cad_stale_from(1);
                 for a in &mut self.layer_assignments {
                     a.confirmed = true;
                 }
@@ -9506,10 +10080,10 @@ impl Component for GcspApp {
         // 折叠常量区/公式模板区、压缩列宽、缩短工具栏文案、收缩画布；
         // 全部为 effective 值，用户 settings 不改写，拉宽自动恢复。
         let narrow = self.is_narrow();
-        let eff_show_constants = self.eff_show_constants();
+        let eff_show_constants = self.eff_show_constants() && self.tab != WorkspaceTab::Cad;
         let eff_show_wizard = self.eff_show_wizard();
         let eff_canvas_w = self.eff_canvas_w();
-        tray::set_effective_wizard_visible(eff_show_wizard);
+        tray::set_effective_wizard_visible(false);
         // 发布滚轮画布区域（近似左缘=边距8+左侧栏+分隔8+内衬6），供子类化判断光标是否在画布列
         // beta.19：只发布激活与尺寸，画布左上角由指针事件动态记录
         tray::set_wheel_canvas(
@@ -9653,41 +10227,41 @@ impl Component for GcspApp {
                         .spacing(5.0)
                         .grid_column(1)
                         .children((
+                            // beta.34 顶栏合成「新建 ▾」「打开 ▾」两个菜单
+                            // （展开行见 sub_bar，功能不丢：自定义新建/
+                            // 新建空白/打开工程/打开示例）
                             Button::new()
-                                .background(Brush::Solid(if self.show_new_proj_bar {
-                                    pal.btn_active_bg
-                                } else {
-                                    pal.btn_bg
-                                }))
+                                .background(Brush::Solid(
+                                    if self.show_new_menu || self.show_new_proj_bar {
+                                        pal.btn_active_bg
+                                    } else {
+                                        pal.btn_bg
+                                    },
+                                ))
                                 .content(btn_txt(
-                                    "新建",
-                                    if self.show_new_proj_bar {
+                                    "新建 ▾",
+                                    if self.show_new_menu || self.show_new_proj_bar {
                                         pal.text_acc
                                     } else {
                                         pal.text_pri
                                     },
                                 ))
-                                .on_click(context.message(AppMsg::ToggleNewProjBar)),
-                            // beta.31 C4 默认空白工程，示例/空白均从
-                            // 顶部按钮显式打开（窄屏用短文案防挤压）
+                                .on_click(context.message(AppMsg::ToggleNewMenu)),
                             Button::new()
-                                .background(Brush::Solid(pal.btn_bg))
+                                .background(Brush::Solid(if self.show_open_menu {
+                                    pal.btn_active_bg
+                                } else {
+                                    pal.btn_bg
+                                }))
                                 .content(btn_txt(
-                                    if narrow { "空白" } else { "新建空白" },
-                                    pal.text_pri,
+                                    "打开 ▾",
+                                    if self.show_open_menu {
+                                        pal.text_acc
+                                    } else {
+                                        pal.text_pri
+                                    },
                                 ))
-                                .on_click(context.message(AppMsg::NewBlankProject)),
-                            Button::new()
-                                .background(Brush::Solid(pal.btn_bg))
-                                .content(btn_txt(
-                                    if narrow { "示例" } else { "打开示例" },
-                                    pal.text_pri,
-                                ))
-                                .on_click(context.message(AppMsg::OpenSampleProject)),
-                            Button::new()
-                                .background(Brush::Solid(pal.btn_bg))
-                                .content(btn_txt("打开", pal.text_pri))
-                                .on_click(context.message(AppMsg::PickOpenProject)),
+                                .on_click(context.message(AppMsg::ToggleOpenMenu)),
                             Button::new()
                                 .background(Brush::Solid(if self.is_dirty {
                                     pal.btn_active_bg
@@ -9745,11 +10319,9 @@ impl Component for GcspApp {
                                     pal.btn_bg
                                 }))
                                 .content(btn_txt(
-                                    if narrow && self.settings.show_wizard {
-                                        "模板·窄屏折叠"
-                                    } else if narrow {
+                                    if narrow {
                                         "模板"
-                                    } else if self.settings.show_wizard {
+                                    } else if eff_show_wizard {
                                         "收起公式模板"
                                     } else {
                                         "公式模板"
@@ -9790,6 +10362,8 @@ impl Component for GcspApp {
             64.0
         } else if self.show_new_proj_bar {
             104.0
+        } else if self.show_new_menu || self.show_open_menu {
+            48.0
         } else {
             0.0
         };
@@ -9802,6 +10376,25 @@ impl Component for GcspApp {
                     Button::new().background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 5.0, 10.0, 5.0)).content(btn_txt("放弃未保存并继续", pal.text_acc)).on_click(context.message(AppMsg::ConfirmDiscardPending)).grid_column(1),
                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(10.0, 5.0, 10.0, 5.0)).content(btn_txt("取消", pal.text_pri)).on_click(context.message(AppMsg::CancelDiscardPending)).grid_column(2),
                 )),
+            )
+        } else if self.show_new_menu || self.show_open_menu {
+            // beta.34 新建/打开菜单展开行
+            let items: Vec<View> = if self.show_new_menu {
+                vec![
+                    TextBlock::new().text("新建：").foreground(fg_mut.clone()).font_size(12.0).vertical_alignment(VerticalAlignment::Center).into(),
+                    Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("自定义新建（选分部）", pal.text_acc)).on_click(context.message(AppMsg::ToggleNewProjBar)).into(),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("新建空白", pal.text_pri)).on_click(context.message(AppMsg::NewBlankProject)).into(),
+                ]
+            } else {
+                vec![
+                    TextBlock::new().text("打开：").foreground(fg_mut.clone()).font_size(12.0).vertical_alignment(VerticalAlignment::Center).into(),
+                    Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("打开工程 (.gcsp)", pal.text_acc)).on_click(context.message(AppMsg::PickOpenProject)).into(),
+                    Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("打开示例", pal.text_pri)).on_click(context.message(AppMsg::OpenSampleProject)).into(),
+                ]
+            };
+            round_card(
+                pal.grp1_bg, pal.border, Thickness::new(12.0, 6.0, 12.0, 6.0), 8.0,
+                StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children(items),
             )
         } else if self.show_new_proj_bar {
             let sel_cnt = self.new_proj_divs.iter().filter(|&&b| b).count();
@@ -9834,130 +10427,175 @@ impl Component for GcspApp {
             )
         } else { Grid::new() }.height(sub_h).min_height(sub_h).max_height(sub_h).grid_row(1);
 
-        // 2. 左侧栏：工程目录树（支持折叠+显示明细）+ 图纸集列表 + 常用常量
+        // 2. 左侧栏 beta.34：计算书只显示到分部一级（level0），
+        // 图纸页换图幅列表（楼栋/楼层/层高/是否已生成，可收起）
         let mut tree_nav_btns: Vec<View> = Vec::new();
-        for (di, drw) in self.doc.drawings.iter().enumerate() {
-            let active = self.active_drawing_idx == Some(di);
+        if self.tab == WorkspaceTab::Cad {
             tree_nav_btns.push(
                 instant_select_row(
-                    if active {
-                        pal.btn_active_bg
+                    if self.active_scope.is_none() {
+                        pal.row_sel
                     } else {
                         pal.surface_bg
                     },
-                    active,
+                    self.active_scope.is_none(),
                     pal.sel_bar,
                     pal.grid_line,
-                    26.0,
+                    28.0,
                     Grid::new().children((TextBlock::new()
-                        .text(format!("图 [{}] {}", drw.id, drw.meta_label()))
+                        .text("整图（未选图幅）")
                         .foreground(fg_acc.clone())
-                        .font_size(11.5)
+                        .font_size(12.0)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .margin(Thickness::new(8.0, 0.0, 4.0, 0.0)),)),
-                    context.message(AppMsg::SelectSavedDrawing(di)),
+                        .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
+                    context.message(AppMsg::SelectSheetScope(None)),
                 )
                 .into(),
             );
-        }
-        tree_nav_btns.push(
-            instant_select_row(
-                if self.focus_group_idx.is_none() {
-                    pal.row_sel
-                } else {
-                    pal.surface_bg
-                },
-                self.focus_group_idx.is_none(),
-                pal.sel_bar,
-                pal.grid_line,
-                28.0,
-                Grid::new().children((TextBlock::new()
-                    .text("全部工程总表")
-                    .foreground(fg_acc.clone())
-                    .font_size(12.5)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
-                context.message(AppMsg::FocusTreeBranch(None)),
-            )
-            .into(),
-        );
-        let mut tree_built = 0usize;
-        for (idx, (row, ev)) in self.doc.rows.iter().zip(evals.iter()).enumerate() {
-            if !ev.visible {
-                continue;
-            }
-            if !self.tree_show_items && row.kind != RowKind::Group {
-                continue;
-            }
-            // beta.8 目录树构建上限：大工程整树重建时封顶节点数
-            tree_built += 1;
-            if tree_built > 400 {
-                break;
-            }
-            let is_sel = self.selected_row_idx == Some(idx)
-                || (row.kind == RowKind::Group && self.focus_group_idx == Some(idx));
-            let indent = "  ".repeat(row.level as usize);
-            if row.kind == RowKind::Group {
-                let arrow = if row.collapsed { "▶" } else { "▼" };
-                let row_grid = Grid::new()
-                    .columns([GridLength::Pixel(24.0), GridLength::Star(1.0)])
-                    .children((
-                        Button::new()
-                            .padding(Thickness::uniform(0.0))
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .background(Brush::Solid(Color::transparent()))
-                            .content(btn_txt(arrow, pal.text_acc))
-                            .on_click(context.message(AppMsg::ToggleGroupCollapse(idx)))
-                            .grid_column(0),
-                        TextBlock::new()
-                            .text(format!("{indent}{} {}", ev.tree_code, row.name))
-                            .foreground(fg_pri.clone())
-                            .font_size(12.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1),
-                    ));
-                let mut g_children: Vec<View> = vec![
-                    Border::new()
-                        .background(Brush::Solid(if is_sel {
-                            pal.row_sel
-                        } else {
-                            pal.surface_bg
-                        }))
-                        .into(),
-                ];
-                if is_sel {
-                    g_children.push(
-                        Border::new()
-                            .background(Brush::Solid(pal.sel_bar))
-                            .width(3.0)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .into(),
-                    );
-                }
-                g_children.push(row_grid.into());
-                g_children.push(
-                    Border::new()
-                        .background(Brush::Solid(pal.grid_line))
-                        .height(1.0)
-                        .vertical_alignment(VerticalAlignment::Bottom)
+            if self.sheet_scopes.is_empty() {
+                tree_nav_btns.push(
+                    TextBlock::new()
+                        .text(
+                            "尚未分幅：导入图纸后点①自动分幅，这里列各图幅楼栋/楼层/层高/生成状态",
+                        )
+                        .foreground(fg_mut.clone())
+                        .font_size(11.5)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .margin(Thickness::new(10.0, 8.0, 8.0, 0.0))
                         .into(),
                 );
-                tree_nav_btns.push(Grid::new().height(28.0).children(g_children).into());
-            } else {
+            }
+            for (i, sc) in self.sheet_scopes.iter().enumerate() {
+                let active = self.active_scope == Some(i);
+                let kind = self
+                    .sheet_kinds_cache
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SheetKind::Unknown);
+                let building = self.scope_building(i);
+                let floor = self.scope_floor_label(i);
+                let generated = self.scope_generated(i);
+                let label = format!(
+                    "{} {}{}{} · 层高{} · {}",
+                    sc.name,
+                    if building.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{building} ")
+                    },
+                    if floor.is_empty() {
+                        "楼层未填".to_string()
+                    } else {
+                        floor
+                    },
+                    match kind {
+                        SheetKind::Plan => "",
+                        SheetKind::Excluded => "（排除）",
+                        SheetKind::Unknown => "（未知）",
+                    },
+                    sc.storey_height_m
+                        .map(|h| format!("{h}m"))
+                        .unwrap_or_else(|| "未填".into()),
+                    if generated {
+                        "✓已生成"
+                    } else {
+                        "未生成"
+                    },
+                );
+                tree_nav_btns.push(
+                    instant_select_row(
+                        if active { pal.row_sel } else { pal.surface_bg },
+                        active,
+                        pal.sel_bar,
+                        pal.grid_line,
+                        30.0,
+                        Grid::new().children((TextBlock::new()
+                            .text(label)
+                            .foreground(if generated {
+                                fg_acc.clone()
+                            } else {
+                                fg_pri.clone()
+                            })
+                            .font_size(11.5)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .margin(Thickness::new(8.0, 0.0, 4.0, 0.0)),)),
+                        context.message(AppMsg::SelectSheetScope(Some(i))),
+                    )
+                    .into(),
+                );
+            }
+        } else {
+            for (di, drw) in self.doc.drawings.iter().enumerate() {
+                let active = self.active_drawing_idx == Some(di);
+                tree_nav_btns.push(
+                    instant_select_row(
+                        if active {
+                            pal.btn_active_bg
+                        } else {
+                            pal.surface_bg
+                        },
+                        active,
+                        pal.sel_bar,
+                        pal.grid_line,
+                        26.0,
+                        Grid::new().children((TextBlock::new()
+                            .text(format!("图 [{}] {}", drw.id, drw.meta_label()))
+                            .foreground(fg_acc.clone())
+                            .font_size(11.5)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .margin(Thickness::new(8.0, 0.0, 4.0, 0.0)),)),
+                        context.message(AppMsg::SelectSavedDrawing(di)),
+                    )
+                    .into(),
+                );
+            }
+            tree_nav_btns.push(
+                instant_select_row(
+                    if self.focus_group_idx.is_none() {
+                        pal.row_sel
+                    } else {
+                        pal.surface_bg
+                    },
+                    self.focus_group_idx.is_none(),
+                    pal.sel_bar,
+                    pal.grid_line,
+                    28.0,
+                    Grid::new().children((TextBlock::new()
+                        .text("全部工程总表")
+                        .foreground(fg_acc.clone())
+                        .font_size(12.5)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
+                    context.message(AppMsg::FocusTreeBranch(None)),
+                )
+                .into(),
+            );
+            // 只到分部一级：仅 level0 分组，明细/子分部在表格里看
+            for (idx, (row, ev)) in self.doc.rows.iter().zip(evals.iter()).enumerate() {
+                if row.kind != RowKind::Group || row.level != 0 {
+                    continue;
+                }
+                let is_sel =
+                    self.selected_row_idx == Some(idx) || self.focus_group_idx == Some(idx);
                 tree_nav_btns.push(
                     instant_select_row(
                         if is_sel { pal.row_sel } else { pal.surface_bg },
                         is_sel,
                         pal.sel_bar,
                         pal.grid_line,
-                        25.0,
+                        28.0,
                         Grid::new().children((TextBlock::new()
-                            .text(format!("{indent}  └ {} {}", ev.tree_code, row.name))
-                            .foreground(fg_mut.clone())
-                            .font_size(11.5)
+                            .text(format!(
+                                "{} {}",
+                                ev.tree_code,
+                                row.name.split('#').next().unwrap_or(&row.name)
+                            ))
+                            .foreground(fg_pri.clone())
+                            .font_size(12.0)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(8.0, 0.0, 4.0, 0.0)),)),
-                        context.message(AppMsg::SelectRow(idx)),
+                            .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
+                        context.message(AppMsg::FocusTreeBranch(Some(idx))),
                     )
                     .into(),
                 );
@@ -10038,7 +10676,11 @@ impl Component for GcspApp {
                                 .grid_row(1)
                                 .children((
                                     TextBlock::new()
-                                        .text("工程目录树")
+                                        .text(if self.tab == WorkspaceTab::Cad {
+                                            "图幅列表"
+                                        } else {
+                                            "分部目录"
+                                        })
                                         .foreground(fg_mut.clone())
                                         .font_size(11.5)
                                         .vertical_alignment(VerticalAlignment::Center)
@@ -10046,15 +10688,8 @@ impl Component for GcspApp {
                                     Button::new()
                                         .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
                                         .background(Brush::Solid(pal.btn_bg))
-                                        .content(btn_txt(
-                                            if self.tree_show_items {
-                                                "只看分部"
-                                            } else {
-                                                "显示明细"
-                                            },
-                                            pal.text_acc,
-                                        ))
-                                        .on_click(context.message(AppMsg::ToggleTreeShowItems))
+                                        .content(btn_txt("收起", pal.text_acc))
+                                        .on_click(context.message(AppMsg::ToggleSidebar))
                                         .grid_column(1),
                                 )),
                             ScrollViewer::new()
@@ -10352,7 +10987,8 @@ impl Component for GcspApp {
                         Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("复制", pal.text_pri)).on_click(context.message(AppMsg::DuplicateSelectedRow)),
                         Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除", pal.text_pri)).on_click(context.message(AppMsg::DeleteSelectedRow)),
                         Button::new().background(Brush::Solid(if self.show_more_buttons { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.show_more_buttons { "收起更多" } else { "更多 ▾" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleMoreButtons)),
-                        Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("公式检查", pal.text_acc)).on_click(context.message(AppMsg::RunFormulaCheck)),
+                        Button::new().background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if self.check_ran && self.check_issues.is_empty() { "公式检查 ✓" } else if self.check_ran { "公式检查 ⚠" } else { "公式检查" }, pal.text_acc)).on_click(context.message(AppMsg::RunFormulaCheck)),
+                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("本分部全部标为已核对", pal.text_pri)).on_click(context.message(AppMsg::VerifyCurrentDivision)),
                         Button::new().background(Brush::Solid(if self.show_params { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(&format!("工程参数({})", self.doc.parameters.len()), if self.show_params { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleParamsPanel)),
                     )),
                     if self.show_more_buttons {
@@ -10411,15 +11047,29 @@ impl Component for GcspApp {
                         btns.push(Button::new().background(Brush::Solid(if r.locked { pal.btn_active_bg } else { pal.btn_bg }))
                             .content(btn_txt_small(if r.locked { "解锁" } else { "锁定" }, if r.locked { pal.text_acc } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::ToggleRowLocked(sel_idx_for_status))).into());
-                        btns.push(TextBlock::new().text(match (&r.source_measurement_id, &r.source_label) {
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(btns).into()
+                    }
+                    Some(r) => {
+                        // beta.34 选中分部显示小计摘要（fx 固定高内）
+                        let ev = self.selected_row_idx.and_then(|i| evals.get(i));
+                        let totals = ev.map(|e| e.group_totals.iter().map(|(u, v)| format!("{} {u}", fmt_qty(*v, d))).collect::<Vec<_>>().join(" | ")).unwrap_or_default();
+                        TextBlock::new().text(format!("分部小计：{}{}", r.name.split('#').next().unwrap_or(&r.name), if totals.is_empty() { " —".to_string() } else { format!(" {totals}") }))
+                            .foreground(fg_acc.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into()
+                    }
+                    None => TextBlock::new().text("未选中行").foreground(fg_mut.clone()).font_size(11.5).into(),
+                };
+                // beta.34 选中行详情：来源说明+完整备注（备注列只留差异）
+                let detail_text: String = match sel_row_ref {
+                    Some(r) => {
+                        let src = match (&r.source_measurement_id, &r.source_label) {
                             (Some(id), Some(label)) => format!("来源：{id} · {label}"),
                             (Some(id), None) => format!("来源：{id}"),
                             (None, Some(label)) => format!("来源：{label}"),
                             (None, None) => "来源：无（手动/公式）".into(),
-                        }).foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
-                        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(btns).into()
+                        };
+                        if r.note.trim().is_empty() { src } else { format!("{src}；备注：{}", r.note) }
                     }
-                    _ => TextBlock::new().text("").into(),
+                    None => String::new(),
                 };
                 // beta.9 公式自动补全下拉：公式输入框下方最多 8 条
                 // （工程参数名 + 量测变量 id + 内置函数，core
@@ -10473,45 +11123,43 @@ impl Component for GcspApp {
                             all_items.into_iter().take(8).collect()
                         };
                     if items.is_empty() {
-                        Grid::new().into()
+                        // beta.34 fx 固定高：无补全时显示来源详情行
+                        TextBlock::new().text(detail_text.as_str())
+                            .foreground(fg_mut.clone()).font_size(11.0)
+                            .text_wrapping(TextWrapping::NoWrap)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .max_lines(1).into()
                     } else {
+                        // 补全改横向 chips 占详情行高度，表格不上下跳
                         let mut btns: Vec<View> = vec![TextBlock::new()
-                            .text("公式补全（点击插入；工程参数/量测变量/函数）：")
-                            .foreground(fg_mut.clone())
-                            .font_size(11.0)
-                            .into()];
-                        for item in items {
+                            .text("补全：")
+                            .foreground(fg_mut.clone()).font_size(11.0)
+                            .vertical_alignment(VerticalAlignment::Center).into()];
+                        for item in items.into_iter().take(5) {
                             let chosen: String = item.text.clone();
                             btns.push(
                                 Button::new()
                                     .background(Brush::Solid(pal.btn_bg))
-                                    .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
-                                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                                    .content(btn_txt_small(
-                                        &format!("{} · {}", item.text, item.detail),
-                                        pal.text_pri,
-                                    ))
-                                    .on_click(
-                                        context.message(AppMsg::ApplyFormulaCompletion(chosen)),
-                                    )
+                                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                                    .content(btn_txt_small(&item.text, pal.text_pri))
+                                    .on_click(context.message(AppMsg::ApplyFormulaCompletion(chosen)))
                                     .into(),
                             );
                         }
-                        StackPanel::new().spacing(2.0).children(btns).into()
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(btns).into()
                     }
                 };
-                // beta.32 fx 多行自动增高：按公式长度估行数（约90字/行），
-                // 1~6 行，内容到末端向下拓展不再隐藏
-                let fx_lines = ((self.draft.formula.chars().count() as f64 / 90.0).ceil() as usize)
-                    .clamp(1, 6);
-                let fx_h = 30.0 + (fx_lines - 1) as f64 * 19.0;
+                // beta.34 fx 卡片高度固定（公式46+编码行32+详情20+
+                // 间距/内衬），选中分部/明细切换表格不上下跳；
+                // 长公式在固定框内换行滚动查看
+                let fx_h = 46.0;
                 let fx_bar = round_card(
                     pal.surface_bg, pal.border, Thickness::new(8.0, 4.0, 8.0, 4.0), 8.0,
                     StackPanel::new().spacing(4.0).children((
                     Grid::new().columns([GridLength::Auto, GridLength::Star(1.0), GridLength::Auto, GridLength::Auto]).column_spacing(8.0).children((
                         TextBlock::new().text(format!("fx  [{sel_code}]")).foreground(fg_acc.clone()).font_size(12.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
                         themed_text_box(&pal)
-                            .placeholder_text(if self.selected_is_group() { "分组自动汇总下属工程量" } else { "长公式栏：支持 [注释]、5%、SIND(角度)、PRISMOID(...)、D01_M001 来源变量" })
+                            .placeholder_text(if self.selected_is_group() { "分部行：小计见下方编码行摘要，明细公式在各明细行编辑" } else { "长公式栏：支持 [注释]、5%、SIND(角度)、PRISMOID(...)、D01_M001 来源变量" })
                             .text(if self.selected_is_group() { "" } else { self.draft.formula.as_str() })
                             .text_wrapping(TextWrapping::Wrap)
                             .accepts_return(false)
@@ -10520,19 +11168,21 @@ impl Component for GcspApp {
                         Grid::new().grid_column(2).children((locate_btn,)),
                         TextBlock::new().text(self.fx_status_text()).foreground(if sel_row_ref.map(|r| r.manual_override).unwrap_or(false) { Brush::Solid(pal.warn) } else { fg_acc.clone() }).font_size(12.5).vertical_alignment(VerticalAlignment::Center).grid_column(3),
                     )),
-                    Grid::new().columns([GridLength::Auto, GridLength::Pixel(170.0), GridLength::Auto, GridLength::Star(1.0)]).column_spacing(6.0).children((
+                    Grid::new().columns([GridLength::Auto, GridLength::Pixel(150.0), GridLength::Auto, GridLength::Star(1.0), GridLength::Auto]).column_spacing(6.0).children((
                         TextBlock::new().text("项目编码").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(0),
                         themed_text_box(&pal).placeholder_text("如 010401001001").text(self.draft.item_code.as_str()).on_text_changed(context.callback(msg_edit_item_code)).grid_column(1),
                         TextBlock::new().text("项目特征").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(2),
                         themed_text_box(&pal).placeholder_text("如 240厚页岩砖，M5砂浆（导出清单用）").text(self.draft.item_feature.as_str()).on_text_changed(context.callback(msg_edit_item_feature)).grid_column(3),
+                        // beta.34 状态按钮并入编码行
+                        Grid::new().grid_column(4).children((status_row,)),
                     )),
-                    formula_completion_view,
-                    status_row,
+                    Grid::new().height(20.0).min_height(20.0).max_height(20.0).children((formula_completion_view,)),
                     )),
-                ).grid_row(1);
+                ).height(122.0).min_height(122.0).max_height(122.0).grid_row(1);
 
                 // 公式检查结果条（点「公式检查」后显示，可定位行）
-                let check_panel: View = if self.check_ran {
+                // beta.34 无问题只在按钮显示 ✓，不常驻一行
+                let check_panel: View = if self.check_ran && !self.check_issues.is_empty() {
                     let errs = self.check_issues.iter().filter(|i| i.is_error()).count();
                     let warns = self.check_issues.len() - errs;
                     let mut items: Vec<View> = vec![
@@ -10720,7 +11370,7 @@ impl Component for GcspApp {
                 if self.doc.rows.is_empty() {
                     row_views.push(
                         TextBlock::new()
-                            .text("空白工程：顶部「导入 DWG/DXF/PDF」导入图纸后自动算量，或点「+明细」手工录入；想先看效果点顶部「打开示例」。")
+                            .text("空白工程：顶部「导入 DWG/DXF/PDF」导入图纸后自动算量，或点「+明细」手工录入；想先看效果点顶部「打开 ▾」→「打开示例」。")
                             .foreground(fg_mut.clone())
                             .font_size(12.5)
                             .text_wrapping(TextWrapping::Wrap)
@@ -10780,14 +11430,19 @@ impl Component for GcspApp {
                                 lined_cell(6, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(7, "", pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(8, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(9, row.note.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, false),
+                                lined_cell(9, &note_diff_display(&row.note), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, false),
                             ));
                             row_views.push(instant_select_row(bg, false, pal.sel_bar, pal.grid_line, row_h, rg, context.message(AppMsg::SelectRow(idx))).into());
                         }
                     } else {
                         let bg = if is_sel { pal.row_sel } else if idx % 2 == 0 { pal.row_even } else { pal.row_odd };
                         let qty_s = match &ev.subtotal { Ok(v) => fmt_qty(*v, d), Err(_) => "错误".into() };
-                        let note_display = if row.manual_override { format!("⚠覆盖 {}", row.note) } else { row.note.clone() };
+                        // beta.34 备注列只留差异信息，来源说明在 fx 详情
+                        let note_display = if row.manual_override {
+                            format!("⚠覆盖 {}", note_diff_display(&row.note))
+                        } else {
+                            note_diff_display(&row.note)
+                        };
                         let row_status = row.effective_review_status(ev.subtotal.is_err());
                         let status_txt = format!("{}{}", if row.locked { "🔒" } else { "" }, row_status.label());
                         let status_fg = match row_status {
@@ -10805,7 +11460,13 @@ impl Component for GcspApp {
                                 ComboBox::new().items_source(UNIT_OPTIONS).selected_index(cur_unit_idx).horizontal_alignment(HorizontalAlignment::Stretch).vertical_alignment(VerticalAlignment::Center).on_selection_changed(context.callback(AppMsg::SelectUnitDropdown)).margin(Thickness::uniform(2.0)).grid_column(4),
                                 lined_cell(5, &qty_s, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
                                 themed_text_box(&pal).placeholder_text("代码").text(self.draft.var_name.as_str()).on_text_changed(context.callback(msg_edit_var_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(6),
-                                lined_cell(7, &source_txt, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                                Grid::new().grid_column(7).children((
+                                    Button::new().padding(Thickness::uniform(0.0)).horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .background(Brush::Solid(Color::transparent()))
+                                        .content(btn_txt_small(&format!("↗{source_txt}"), pal.text_acc))
+                                        .on_click(context.message(AppMsg::LocateRowSource(idx))),
+                                    Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
+                                )),
                                 lined_cell(8, &status_txt, status_fg, HorizontalAlignment::Center, pal.grid_line, true),
                                 themed_text_box(&pal).placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(9),
                             ));
@@ -10821,7 +11482,13 @@ impl Component for GcspApp {
                                 lined_cell(4, row.unit.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(5, &qty_s, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
                                 lined_cell(6, row.var_name.as_str(), pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(7, &source_txt, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                                Grid::new().grid_column(7).children((
+                                    Button::new().padding(Thickness::uniform(0.0)).horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .background(Brush::Solid(Color::transparent()))
+                                        .content(btn_txt_small(&format!("↗{source_txt}"), pal.text_acc))
+                                        .on_click(context.message(AppMsg::LocateRowSource(idx))),
+                                    Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
+                                )),
                                 Grid::new().grid_column(8).children((
                                     Button::new().padding(Thickness::uniform(0.0)).horizontal_alignment(HorizontalAlignment::Stretch)
                                         .background(Brush::Solid(Color::transparent()))
@@ -11285,13 +11952,18 @@ impl Component for GcspApp {
                                 chips.push(TextBlock::new().text("›").foreground(fg_mut.clone())
                                     .font_size(12.0).vertical_alignment(VerticalAlignment::Center).into());
                             }
-                            let badge = if i == 2 && missing_h > 0 {
+                            // beta.34 前面步骤改动后后面标需重新生成
+                            let stale = self.cad_stale_from.is_some_and(|f| i >= f)
+                                && step_done[4];
+                            let badge = if stale {
+                                " 需重新生成".to_string()
+                            } else if i == 2 && missing_h > 0 {
                                 format!(" ⚠{missing_h}")
                             } else { String::new() };
                             chips.push(Button::new()
-                                .background(Brush::Solid(if i == disp_step { pal.btn_active_bg } else if step_done[i] { pal.grp1_bg } else { pal.btn_bg }))
-                                .content(btn_txt(&format!("{}{label}{badge}", if step_done[i] { "✓ " } else { "" }),
-                                    if i == 2 && missing_h > 0 { pal.warn } else if i == disp_step { pal.text_acc } else if step_done[i] { pal.text_pri } else { pal.text_mut }))
+                                .background(Brush::Solid(if stale { pal.grp1_bg } else if i == disp_step { pal.btn_active_bg } else if step_done[i] { pal.grp1_bg } else { pal.btn_bg }))
+                                .content(btn_txt(&format!("{}{label}{badge}", if step_done[i] && !stale { "✓ " } else { "" }),
+                                    if stale || (i == 2 && missing_h > 0) { pal.warn } else if i == disp_step { pal.text_acc } else if step_done[i] { pal.text_pri } else { pal.text_mut }))
                                 .on_click(context.message(AppMsg::SetCadStep(i)))
                                 .into());
                         }
@@ -11316,7 +11988,7 @@ impl Component for GcspApp {
                     };
                     // 操作说明默认收起（点步骤条「说明」展开），省画布高度
                     let help_view: View = if self.cad_help_expanded {
-                        TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；编号徽章固定小尺寸偏环右上角，默认只显示选中/悬停（其余抽稀小点），鼠标移开即消失，Esc 清除选中；点「编号徽章:选中/悬停」可切全部显示（全部时常显）；筛选按钮数字为该类别图层图元数，只看某类时其余降到35%亮度不隐藏、柱实心加粗；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into()
+                        TextBlock::new().text("着色：墙橙红 / 柱品红 / 梁蓝 / 门窗绿，编号徽章同色；编号徽章固定小尺寸偏环右上角，默认只显示选中/悬停（其余抽稀小点），鼠标移开即消失，Esc 清除选中；点「编号徽章:选中/悬停」可切全部显示（全部时常显）；筛选按钮数字为构件数（墙/门窗等识别候选数），只看某类时其余降到35%亮度不隐藏、柱实心加粗；复核着色开时未被认领的墙线标红。分幅：自动分幅按图框切分多层平面，或用分幅框选工具拖拽框选，选定后识别/算量只算该幅。操作：滚轮以光标为中心缩放、中键拖拽平移、中键双击/F 适应、左键点击徽章选中闭合环；光标停在画布上即可用快捷键 +/- 缩放、0 复位、方向键平移、Esc 取消工具。").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into()
                     } else {
                         Grid::new().into()
                     };
@@ -11350,8 +12022,8 @@ impl Component for GcspApp {
                                         if sc.floor.is_empty() { String::new() } else { format!("({})", sc.floor) }),
                                         self.active_scope == Some(i), AppMsg::SelectSheetScope(Some(i)));
                                 }
-                                push_btn(&mut btns, "主体".into(), false, AppMsg::CadResetView);
-                                push_btn(&mut btns, "全范围".into(), false, AppMsg::CadShowFullBounds);
+                                push_btn(&mut btns, "适应".into(), false, AppMsg::CadFitAdapt);
+                                push_btn(&mut btns, "全图".into(), false, AppMsg::CadShowFullBounds);
                                 push_btn(&mut btns, format!("画布{}px", eff_canvas_w as i32), false, AppMsg::CadCycleCanvasSize);
                                 push_btn(&mut btns, "批量导入".into(), false, AppMsg::PickImportCadBatch);
                                 push_btn(&mut btns, if narrow { "重新导入".into() } else { "重新导入(差异对比)".into() }, false, AppMsg::PickReimportCad);
@@ -11369,9 +12041,19 @@ impl Component for GcspApp {
                                 btns.push(TextBlock::new().text("筛选:").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).into());
                                 push_btn(&mut btns, "全部".into(), self.cad_category_filter.is_none(), AppMsg::SetCadCategoryFilter(None));
                                 for cat in [ComponentCategory::Wall, ComponentCategory::ConcreteWall, ComponentCategory::Column, ComponentCategory::Beam, ComponentCategory::DoorWindow, ComponentCategory::Axis, ComponentCategory::Annotation] {
-                                    // B3 按钮带图层图元数量，如 梁0
-                                    let n = self.cad_category_entity_count(cat);
-                                    push_btn(&mut btns, format!("{}{n}", cat.label()),
+                                    // beta.34 筛选显示构件数（如墙147/门窗83），非线条数
+                                    let n = self.cad_category_component_count(cat);
+                                    let short = match cat {
+                                        ComponentCategory::Wall => "墙",
+                                        ComponentCategory::ConcreteWall => "混凝土墙",
+                                        ComponentCategory::Column => "柱",
+                                        ComponentCategory::Beam => "梁",
+                                        ComponentCategory::DoorWindow => "门窗",
+                                        ComponentCategory::Axis => "轴线",
+                                        ComponentCategory::Annotation => "标注",
+                                        ComponentCategory::Other => "其他",
+                                    };
+                                    push_btn(&mut btns, format!("{short}{n}"),
                                         self.cad_category_filter == Some(cat), AppMsg::SetCadCategoryFilter(Some(cat)));
                                 }
                                 push_btn(&mut btns, if self.review_coloring { "复核着色:开(未认领标红)".into() } else { "复核着色:关".into() },
@@ -11391,6 +12073,8 @@ impl Component for GcspApp {
                                 push_btn(&mut btns, "几何识别".into(), true, AppMsg::ScanGeometry);
                                 push_btn(&mut btns, if narrow { "平法识别".into() } else { "钢筋平法识别".into() }, true, AppMsg::ScanRebarAnnotations);
                                 push_btn(&mut btns, if narrow { "OCR".into() } else { "OCR识别文字".into() }, false, AppMsg::RunOcr);
+                                push_btn(&mut btns, "适应".into(), false, AppMsg::CadFitAdapt);
+                                push_btn(&mut btns, "全图".into(), false, AppMsg::CadShowFullBounds);
                                 for tool in [CadTool::Pick, CadTool::MeasureLength, CadTool::MeasureArea, CadTool::MeasurePolygon, CadTool::BlockExclude] {
                                     push_btn(&mut btns, tool.label().into(), self.cad_tool == tool, AppMsg::SetCadTool(tool));
                                 }
@@ -11414,8 +12098,8 @@ impl Component for GcspApp {
                                     push_btn(&mut btns, "计算全部平面图幅".into(), false, AppMsg::GenerateAllPlanScopes);
                                 }
                                 push_btn(&mut btns, format!("映射模板（{} 条）▸", self.doc.mappings.len()), self.show_mapping, AppMsg::ToggleMappingPanel);
-                                push_btn(&mut btns, "主体".into(), false, AppMsg::CadResetView);
-                                push_btn(&mut btns, "全范围".into(), false, AppMsg::CadShowFullBounds);
+                                push_btn(&mut btns, "适应".into(), false, AppMsg::CadFitAdapt);
+                                push_btn(&mut btns, "全图".into(), false, AppMsg::CadShowFullBounds);
                             }
                         }
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children(btns).into()
@@ -11756,6 +12440,15 @@ impl Component for GcspApp {
                                     (lo.min(c), hi.max(c))
                                 });
                                 let needs_review = low > 0 || g_checked < idxs.len();
+                                // beta.34 A6 组标题明示可疑/S-待指认
+                                let susp_tag = {
+                                    let first = &self.geo_candidates[idxs[0]];
+                                    if first.kind == GeoKind::Wall && is_structural_reference_layer(&first.layer) {
+                                        "（S-结构参照·待指认）"
+                                    } else if first.kind == GeoKind::Wall && is_suspicious_wall_layer(&first.layer) {
+                                        "（可疑图层·待核对）"
+                                    } else { "" }
+                                };
                                 let open = (default_open || needs_review) && !self.geo_expanded_groups.contains(&format!("!{key}"))
                                     || self.geo_expanded_groups.contains(&key);
                                 let tri = if g_checked == idxs.len() { "☑" } else if g_checked == 0 { "☐" } else { "◐" };
@@ -11766,7 +12459,7 @@ impl Component for GcspApp {
                                     Button::new().background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                         .content(btn_txt_small(tri, if g_checked > 0 { pal.text_acc } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetGeoGroupChecked(key.clone()))),
-                                    TextBlock::new().text(format!("{} 共{} 已勾{} 置信{:.0}-{:.0}%{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
+                                    TextBlock::new().text(format!("{}{susp_tag} 共{} 已勾{} 置信{:.0}-{:.0}%{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
                                         if low > 0 { format!("（低置信{low}）") } else { String::new() }))
                                         .foreground(fg_acc.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
                                 )).into());
@@ -12341,10 +13034,20 @@ impl Component for GcspApp {
                     .row_spacing(6.0)
                     .children((
                         StackPanel::new().spacing(5.0).grid_row(0).children((
-                            TextBlock::new()
-                                .text("参数化公式模板")
-                                .foreground(fg_pri.clone())
-                                .font_size(12.5),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .children((
+                                    TextBlock::new()
+                                        .text("参数化公式模板")
+                                        .foreground(fg_pri.clone())
+                                        .font_size(12.5)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    Button::new()
+                                        .background(Brush::Solid(pal.btn_bg))
+                                        .content(btn_txt_small("✕ 关闭", pal.text_pri))
+                                        .on_click(context.message(AppMsg::ToggleWizardPanel)),
+                                )),
                             spec_tabs,
                             StackPanel::new().spacing(3.0).children(kinds_btns),
                             TextBlock::new()
@@ -12640,10 +13343,18 @@ impl Component for GcspApp {
                             .grid_row(4),
                     )),
             )
-            .grid_column(4)
+            // beta.34 覆盖式抽屉（同设置弹窗）：右上浮层不占布局列
+            .width(if self.client_size_dip.0 > 0.0 {
+                (self.client_size_dip.0 - 32.0).clamp(300.0, 380.0)
+            } else {
+                360.0
+            })
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .margin(Thickness::new(0.0, 52.0, 12.0, 36.0))
             .into()
         } else {
-            Grid::new().grid_column(4).into()
+            Grid::new().into()
         };
 
         // beta.31 C5 状态栏精简：只显示选中分部小计、错误数、
@@ -12662,11 +13373,8 @@ impl Component for GcspApp {
         )
         .grid_row(3);
 
-        let (r_split, r_w) = if eff_show_wizard {
-            (8.0, self.settings.right_width)
-        } else {
-            (0.0, 0.0)
-        };
+        // beta.34 模板抽屉覆盖式，右栏列宽恒 0（表格不被挤窄）
+        let (r_split, r_w) = (0.0, 0.0);
         let left_w = self.eff_left_w();
         let mid_cols = [
             GridLength::Pixel(left_w),
@@ -12685,7 +13393,7 @@ impl Component for GcspApp {
             .corner_radius(CornerRadius::uniform(2.0))
             .margin(Thickness::new(2.0, 36.0, 2.0, 36.0))
             .grid_column(1);
-        let right_handle = if eff_show_wizard {
+        let right_handle = if false {
             Border::new()
                 .background(Brush::Solid(handle_col(2)))
                 .width(if matches!(self.drag_preview, Some((2, ..))) {
@@ -12718,7 +13426,7 @@ impl Component for GcspApp {
                     left_handle,
                     center_workspace,
                     right_handle,
-                    wizard_panel,
+                    Grid::new().grid_column(4),
                 )),
                 status_bar,
             ));
@@ -13201,6 +13909,7 @@ impl Component for GcspApp {
         let outer = Grid::new().children((
             Border::new().background(Brush::Solid(pal.canvas_bg)),
             root_grid,
+            wizard_panel,
             overlay_panel,
             auto_result_panel,
             auto_preview_panel,

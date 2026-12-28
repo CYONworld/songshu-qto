@@ -99,6 +99,9 @@ pub(crate) fn spec_code_key(code: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct FoundCode {
+    /// 编号原文归一（M0921/FM-0921→FM0921，门0921→M0921），
+    /// beta.34 A5 门窗表按编号匹配用
+    code: String,
     /// 类别「门」/「窗」
     category: &'static str,
     width_mm: f64,
@@ -181,6 +184,7 @@ fn find_spec_codes(text: &str) -> Vec<FoundCode> {
                     .map(|(b, _)| *b)
                     .unwrap_or(text.len());
                 out.push(FoundCode {
+                    code: format!("{}{digits}", if ch == '门' { "M" } else { "C" }),
                     category: if ch == '门' { "门" } else { "窗" },
                     width_mm: w,
                     height_mm: h,
@@ -231,6 +235,7 @@ fn find_spec_codes(text: &str) -> Vec<FoundCode> {
                     .map(|(b, _)| *b)
                     .unwrap_or(text.len());
                 out.push(FoundCode {
+                    code: format!("{prefix}{digits}"),
                     category,
                     width_mm,
                     height_mm,
@@ -378,7 +383,7 @@ fn find_dimension(text: &str) -> Option<(f64, f64)> {
 /// 序号式编号（M1/C2/FM1/MC1…）的类别：推不出规格，
 /// 仅在门窗表行内与明示尺寸搭配时用。数字段 1~3 位且非
 /// 规格编号（4 位已由 [`find_spec_codes`] 处理）。
-fn find_serial_code_category(text: &str) -> Option<&'static str> {
+fn find_serial_code(text: &str) -> Option<(String, &'static str)> {
     let text = normalize_fullwidth(text);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut i = 0usize;
@@ -410,11 +415,16 @@ fn find_serial_code_category(text: &str) -> Option<&'static str> {
         if (1..=3).contains(&digit_len)
             && let Some(cat) = code_prefix_category(&prefix)
         {
-            return Some(cat);
+            let digits: String = chars[k..k + digit_len].iter().map(|(_, c)| *c).collect();
+            return Some((format!("{prefix}{digits}"), cat));
         }
         i = if digit_len > 0 { k + digit_len } else { j };
     }
     None
+}
+
+fn find_serial_code_category(text: &str) -> Option<&'static str> {
+    find_serial_code(text).map(|(_, c)| c)
 }
 
 /// 无编号时由中文类别词判门/窗：「防火门/入户门」→门、「百叶窗」→窗；
@@ -429,40 +439,63 @@ fn category_from_chinese(text: &str) -> Option<&'static str> {
     }
 }
 
-/// 从门窗表文字提取规格清单：每条返回 (类别「门」/「窗」, 宽 mm, 高 mm)，
-/// 按首次出现顺序、去重（同类别同规格只留一条，樘数不由此函数返回）。
-///
-/// - 行内有规格编号时以编号定类别；**表内明示尺寸优先于编号推算**
-///   （`M0921 1000×2100` → 门 1000×2100），无明示尺寸用编号推算；
-/// - 序号式编号/中文类别 + 明示尺寸也可提取（`M1 1000×2100`、
-///   `入户门 1000×2100`）；只有尺寸、无编号无类别的行不取
-///   （房间尺寸等不误入）；
-/// - 表格单元格被拆成多个文字实体时（`["M0921", "1000×2100", "3"]`），
-///   编号行向后找最近的纯尺寸行配对（遇下一编号即止，不跨行误配）；
-/// - 一行多编号时各自取其后至下一编号前的尺寸。
-pub fn parse_door_window_schedule(texts: &[String]) -> Vec<(String, f64, f64)> {
+/// 门窗表一条（beta.34 A5）：带编号，匹配时先按编号精确对，
+/// 不再只看门/窗类别把所有有编号的窗套第一条尺寸。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DoorWindowScheduleEntry {
+    /// 编号归一（M0921/C1515/FM0921/M1…）；中文类别行无编号为 None
+    #[serde(default)]
+    pub code: Option<String>,
+    /// 类别「门」/「窗」
+    pub category: String,
+    pub width_mm: f64,
+    pub height_mm: f64,
+}
+
+/// 从门窗表文字提取规格清单（带编号版，beta.34 A5）。
+/// 去重：有编号按编号键（同编号只留首条，表内尺寸优先于编号推算）；
+/// 无编号按类别+规格去重。其余提取口径同旧版：
+/// - 行内规格编号定类别，表内明示尺寸优先，无明示用编号推算；
+/// - 序号编号/中文类别 + 明示尺寸也可提取；只有尺寸无类别不取；
+/// - 单元格拆分时编号行向后找最近纯尺寸行配对（遇下一编号即止）；
+/// - 一行多编号各自取其后至下一编号前的尺寸。
+pub fn parse_door_window_schedule_entries(texts: &[String]) -> Vec<DoorWindowScheduleEntry> {
     let normalized: Vec<String> = texts.iter().map(|t| normalize_fullwidth(t)).collect();
     let codes_per: Vec<Vec<FoundCode>> = normalized.iter().map(|t| find_spec_codes(t)).collect();
     let mut consumed = vec![false; texts.len()];
-    let mut out: Vec<(String, f64, f64)> = Vec::new();
-    let push = |category: &str, w: f64, h: f64, out: &mut Vec<(String, f64, f64)>| {
-        let entry = (category.to_string(), w, h);
-        if !out
-            .iter()
-            .any(|(c, ow, oh)| *c == entry.0 && (*ow - w).abs() < 0.5 && (*oh - h).abs() < 0.5)
-        {
-            out.push(entry);
+    let mut out: Vec<DoorWindowScheduleEntry> = Vec::new();
+    let push = |code: Option<String>,
+                category: &str,
+                w: f64,
+                h: f64,
+                out: &mut Vec<DoorWindowScheduleEntry>| {
+        let dup = match &code {
+            Some(c) => {
+                let key = spec_code_key(c);
+                out.iter()
+                    .any(|e| e.code.as_deref().is_some_and(|oc| spec_code_key(oc) == key))
+            }
+            None => out.iter().any(|e| {
+                e.code.is_none()
+                    && e.category == category
+                    && (e.width_mm - w).abs() < 0.5
+                    && (e.height_mm - h).abs() < 0.5
+            }),
+        };
+        if !dup {
+            out.push(DoorWindowScheduleEntry {
+                code,
+                category: category.to_string(),
+                width_mm: w,
+                height_mm: h,
+            });
         }
     };
-    // 编号/类别行无行内尺寸时，向后至多 3 个文字找纯尺寸行
-    // （中间可隔材质/樘数等无尺寸单元格；遇下一编号/类别行即止）
     let lookahead_dim = |from: usize, consumed: &mut [bool]| -> Option<(f64, f64)> {
         for j in (from + 1)..=(from + 3).min(texts.len().saturating_sub(1)) {
             if j >= texts.len() {
                 break;
             }
-            // 遇下一编号即止（不跨行误配）；「木门/铝合金窗」等类型
-            // 单元格在编号与尺寸之间是常态，不作停止条件
             if !codes_per[j].is_empty() || find_serial_code_category(&normalized[j]).is_some() {
                 break;
             }
@@ -473,7 +506,6 @@ pub fn parse_door_window_schedule(texts: &[String]) -> Vec<(String, f64, f64)> {
         }
         None
     };
-
     for i in 0..texts.len() {
         if consumed[i] {
             continue;
@@ -482,8 +514,6 @@ pub fn parse_door_window_schedule(texts: &[String]) -> Vec<(String, f64, f64)> {
         let codes = &codes_per[i];
         if !codes.is_empty() {
             for (idx, code) in codes.iter().enumerate() {
-                // 本编号段：编号之后至下一编号之前找尺寸；
-                // 单编号时尺寸也可写在编号之前（900×2100 M0921）
                 let seg_end = codes.get(idx + 1).map(|c| c.start).unwrap_or(text.len());
                 let dim = find_dimension(&text[code.end..seg_end])
                     .or_else(|| {
@@ -501,19 +531,67 @@ pub fn parse_door_window_schedule(texts: &[String]) -> Vec<(String, f64, f64)> {
                         }
                     });
                 let (w, h) = dim.unwrap_or((code.width_mm, code.height_mm));
-                push(code.category, w, h, &mut out);
+                push(Some(code.code.clone()), code.category, w, h, &mut out);
             }
             continue;
         }
-        // 无规格编号：序号编号或中文类别 + 明示尺寸（行内或紧随的尺寸行）
-        let category = find_serial_code_category(text).or_else(|| category_from_chinese(text));
+        // 无规格编号：序号编号（带编号）或中文类别（无编号）+ 明示尺寸
+        let serial = find_serial_code(text);
+        let (code, category) = match &serial {
+            Some((c, cat)) => (Some(c.clone()), Some(*cat)),
+            None => (None, category_from_chinese(text)),
+        };
         if let Some(category) = category
             && let Some((w, h)) = find_dimension(text).or_else(|| lookahead_dim(i, &mut consumed))
         {
-            push(category, w, h, &mut out);
+            push(code, category, w, h, &mut out);
         }
     }
     out
+}
+
+/// 旧口径（类别,宽,高）清单：由带编号版投影并按类别+规格去重，
+/// 保留兼容既有调用/测试；新匹配请用 entries + matcher。
+pub fn parse_door_window_schedule(texts: &[String]) -> Vec<(String, f64, f64)> {
+    let mut out: Vec<(String, f64, f64)> = Vec::new();
+    for e in parse_door_window_schedule_entries(texts) {
+        if !out.iter().any(|(c, w, h)| {
+            *c == e.category && (*w - e.width_mm).abs() < 0.5 && (*h - e.height_mm).abs() < 0.5
+        }) {
+            out.push((e.category, e.width_mm, e.height_mm));
+        }
+    }
+    out
+}
+
+/// beta.34 A5 门窗表匹配：
+/// - 候选有编号：只按编号键精确匹配（FM-0921≡FM0921），
+///   表里无此编号返回 None，绝不回退套同类别第一条；
+/// - 候选无编号：按类别+宽度回退——同类别中宽差 ≤150mm
+///   （或 ≤宽的 15%）里取最接近者，无接近者返回 None。
+pub fn match_door_window_schedule<'a>(
+    entries: &'a [DoorWindowScheduleEntry],
+    code: Option<&str>,
+    category: &str,
+    width_mm: Option<f64>,
+) -> Option<&'a DoorWindowScheduleEntry> {
+    if let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) {
+        let key = spec_code_key(code);
+        return entries
+            .iter()
+            .find(|e| e.code.as_deref().is_some_and(|c| spec_code_key(c) == key));
+    }
+    let w = width_mm.filter(|v| v.is_finite() && *v > 0.0)?;
+    let tol = 150.0f64.max(w * 0.15);
+    entries
+        .iter()
+        .filter(|e| e.category == category && (e.width_mm - w).abs() <= tol)
+        .min_by(|a, b| {
+            (a.width_mm - w)
+                .abs()
+                .partial_cmp(&(b.width_mm - w).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
 }
 
 /// 规格分组选项：占位高度可改（工程参数「门高」/「窗高」优先），
@@ -1437,5 +1515,44 @@ mod tests {
         )
         .unwrap();
         assert!(rows[0].note.contains("待补参数"), "{}", rows[0].note);
+    }
+    #[test]
+    fn beta34_schedule_match_by_code_not_first_of_category() {
+        let texts: Vec<String> = [
+            "C1515 1500×1500",
+            "C0915 900×1800",
+            "M0921 900×2100",
+            "M1 1000×2400",
+            "入户门 1200×2100",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let entries = parse_door_window_schedule_entries(&texts);
+        assert_eq!(entries.len(), 5, "{entries:?}");
+        assert_eq!(entries[1].code.as_deref(), Some("C0915"));
+        // 有编号的窗按编号取自己的尺寸，不套第一条窗 1500×1500
+        let m = match_door_window_schedule(&entries, Some("C0915"), "窗", Some(900.0)).unwrap();
+        assert_eq!((m.width_mm, m.height_mm), (900.0, 1800.0));
+        // 分隔符/大小写等价
+        assert!(match_door_window_schedule(&entries, Some("c-0915"), "窗", None).is_some());
+        // 序号编号同样按编号
+        let m = match_door_window_schedule(&entries, Some("M1"), "门", None).unwrap();
+        assert_eq!(m.height_mm, 2400.0);
+        // 有编号但表里没有：不回退第一条
+        assert!(match_door_window_schedule(&entries, Some("C1815"), "窗", Some(1800.0)).is_none());
+        // 无编号按类别+宽度回退取最接近
+        let m = match_door_window_schedule(&entries, None, "窗", Some(920.0)).unwrap();
+        assert_eq!(m.code.as_deref(), Some("C0915"));
+        // 无编号且宽度差太远不乱套
+        assert!(match_door_window_schedule(&entries, None, "窗", Some(3000.0)).is_none());
+        // 类别不符不套
+        assert!(
+            match_door_window_schedule(&entries, None, "门", Some(1500.0)).is_none()
+                || match_door_window_schedule(&entries, None, "门", Some(1500.0))
+                    .unwrap()
+                    .category
+                    == "门"
+        );
     }
 }
