@@ -376,8 +376,8 @@ pub struct AppSettings {
     /// beta.33 常用常量默认折叠（旧设置已存 true 的保留用户选择）
     #[serde(default = "def_false")]
     pub show_constants: bool,
-    /// beta.33 计算书列显隐（引用代码/来源/备注），默认显示
-    #[serde(default = "def_true")]
+    /// v1.2.0 引用代码列默认隐藏（更多▾列开关可开，宽度让给备注）
+    #[serde(default = "def_false")]
     pub show_ref_col: bool,
     #[serde(default = "def_true")]
     pub show_source_col: bool,
@@ -387,6 +387,19 @@ pub struct AppSettings {
     /// 0=自动（宽屏 160/窄屏 110），旧设置无此字段默认 0。
     #[serde(default)]
     pub note_col_width: f64,
+    /// beta.37 公式/件数/来源/状态列宽：0=自动（公式=剩余宽、
+    /// 件数 64、来源 150/104、状态 92/72）。拖件数往后任一列界
+    /// 时公式宽先固化为当前剩余宽写入 formula_col_width，此后
+    /// 各列界拖动 1:1 跟随光标（旧版公式列吸收增量，件数后列
+    /// 界不动、列向左长，看似拖拽方向反了）。旧设置无字段默认 0。
+    #[serde(default)]
+    pub formula_col_width: f64,
+    #[serde(default)]
+    pub count_col_width: f64,
+    #[serde(default)]
+    pub source_col_width: f64,
+    #[serde(default)]
+    pub status_col_width: f64,
     /// beta.9 拖拽预览线：true=拖分隔条时内容区冻结、只显示预览线
     /// 目标值，松手才应用布局；false=beta.8 实时跟随。旧设置文件
     /// 无此字段时默认 true。
@@ -408,10 +421,14 @@ impl Default for AppSettings {
             row_height: def_row_h(),
             col_widths: def_cols(),
             show_constants: false,
-            show_ref_col: true,
+            show_ref_col: false,
             show_source_col: true,
             show_note_col: true,
             note_col_width: 0.0,
+            formula_col_width: 0.0,
+            count_col_width: 0.0,
+            source_col_width: 0.0,
+            status_col_width: 0.0,
             drag_preview_line: true,
         }
     }
@@ -446,6 +463,19 @@ pub fn load_settings() -> AppSettings {
     if cfg.note_col_width > 0.0 {
         cfg.note_col_width = cfg.note_col_width.clamp(80.0, 420.0);
     }
+    // beta.37 新增列宽：0=自动，非 0 钳到拖宽范围
+    if cfg.formula_col_width > 0.0 {
+        cfg.formula_col_width = cfg.formula_col_width.clamp(220.0, 1400.0);
+    }
+    if cfg.count_col_width > 0.0 {
+        cfg.count_col_width = cfg.count_col_width.clamp(44.0, 120.0);
+    }
+    if cfg.source_col_width > 0.0 {
+        cfg.source_col_width = cfg.source_col_width.clamp(70.0, 320.0);
+    }
+    if cfg.status_col_width > 0.0 {
+        cfg.status_col_width = cfg.status_col_width.clamp(64.0, 180.0);
+    }
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
     sync_layout_snapshot(&cfg, false);
     cfg
@@ -461,12 +491,21 @@ pub fn sync_native_theme(is_dark: bool, freeze: bool) {
     }
     unsafe {
         let v: i32 = if is_dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
+        // Win10 22H2 兼容：属性20(20H1+)失败时回退19(1809-1909)，均失败忽略不阻启动
+        let hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             &v as *const i32 as *const core::ffi::c_void,
             core::mem::size_of::<i32>() as u32,
         );
+        if hr < 0 {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                19,
+                &v as *const i32 as *const core::ffi::c_void,
+                core::mem::size_of::<i32>() as u32,
+            );
+        }
         // beta.12 冻结一帧：先把窗口类背景刷设为目标主题底色并锁定
         // 更新，整树重建期间擦除背景即为目标色，不再闪白/残影；
         // 解锁由 app 在下一帧 view 后调用 unfreeze_frame。

@@ -567,6 +567,13 @@ pub struct AutoTakeoffParams {
     pub beam_height_m: Option<f64>,
     #[serde(default)]
     pub beam_height_expr: Option<String>,
+    /// v1.2.0 层高已由分幅表/用户确认（公式写字面量也不算缺参数）
+    #[serde(default)]
+    pub storey_height_confirmed: bool,
+    /// v1.2.0 抹灰口径开关：false=按净高(层高-梁高，默认)，
+    /// true=含梁侧按毛层高。仅砌体墙抹灰受梁高影响。
+    #[serde(default)]
+    pub plaster_include_beam_side: bool,
 }
 
 /// 井道判定默认阈值（m²）：房间净面积 < 2m² 默认井道/待核对。
@@ -602,6 +609,8 @@ impl Default for AutoTakeoffParams {
             plaster_sides: 2.0,
             beam_height_m: None,
             beam_height_expr: None,
+            storey_height_confirmed: false,
+            plaster_include_beam_side: false,
         }
     }
 }
@@ -614,9 +623,11 @@ impl AutoTakeoffParams {
     /// 层高是否待补参数：无参数表达式（公式只能写字面量/默认值，
     /// 即工程参数「层高」缺失）。为 true 时用到层高的行标「待补参数」。
     pub fn storey_height_needs_parameter(&self) -> bool {
-        self.storey_height_expr
-            .as_deref()
-            .is_none_or(|e| e.trim().is_empty())
+        !self.storey_height_confirmed
+            && self
+                .storey_height_expr
+                .as_deref()
+                .is_none_or(|e| e.trim().is_empty())
     }
 
     /// 默认墙厚是否待补参数：判定同层高。仅用到默认墙厚
@@ -1384,17 +1395,6 @@ pub fn build_auto_takeoff(
                     "{wall_desc}洞口面积 {opening_area:.3}m² 已达到毛墙面 {gross_area:.3}m²，净墙面为零，请核对中心线长、层高与洞口是否重复"
                 ));
             }
-            // 抹灰净墙面表达式：始终扣洞口面积 m²
-            let net_expr = match &opening_meas {
-                Some(om) => format!(
-                    "({}[墙中心线长:{mat_qual}{t_mm}厚]*{storey_expr}[层高]-{}[扣门窗洞口])",
-                    len_meas.id, om.id
-                ),
-                None => format!(
-                    "{}[墙中心线长:{mat_qual}{t_mm}厚]*{storey_expr}[层高]",
-                    len_meas.id
-                ),
-            };
             let thickness_expr = if *t_mm == mm(p.default_wall_thickness_m) {
                 expr_or_literal(&p.default_wall_thickness_expr, thickness_m)
             } else {
@@ -1611,15 +1611,54 @@ pub fn build_auto_takeoff(
                     WallMaterial::Concrete => "混凝土墙体积",
                     WallMaterial::Unknown => "墙体积（材质待核对）",
                 };
+                // v1.2.0 P0-2 抹灰与砌体统一净高口径；开关含梁侧才用毛层高
+                let plaster_beam_h = if p.plaster_include_beam_side {
+                    0.0
+                } else {
+                    beam_h
+                };
+                let plaster_height_expr = if plaster_beam_h > 0.0 {
+                    let beam_expr = expr_or_literal(&p.beam_height_expr, plaster_beam_h);
+                    format!("({storey_expr}[层高]-{beam_expr}[梁高])[按净高]")
+                } else if beam_h > 0.0 {
+                    format!("{storey_expr}[层高][含梁侧/按毛层高]")
+                } else {
+                    format!("{storey_expr}[层高]")
+                };
+                let plaster_net_expr = match &opening_meas {
+                    Some(om) => format!(
+                        "({}[墙中心线长:{mat_qual}{t_mm}厚]*{plaster_height_expr}-{}[扣门窗洞口])",
+                        len_meas.id, om.id
+                    ),
+                    None => format!(
+                        "{}[墙中心线长:{mat_qual}{t_mm}厚]*{plaster_height_expr}",
+                        len_meas.id
+                    ),
+                };
+                let plaster_basis_txt = if plaster_beam_h > 0.0 {
+                    format!(
+                        "抹灰高度按净高（层高{}-梁高{}={}m）",
+                        fmt_num(p.storey_height_m),
+                        fmt_num(plaster_beam_h),
+                        fmt_num(p.storey_height_m - plaster_beam_h)
+                    )
+                } else if beam_h > 0.0 {
+                    "抹灰高度含梁侧/按毛层高（口径开关已开）".to_string()
+                } else {
+                    "抹灰高度按层高".to_string()
+                };
                 let mut plaster = CalcRow::item_from_measurement(
                     2,
                     Specialty::Civil,
                     plaster_name,
                     // 抹灰下限 0：洞口封顶后净墙面至多为零，参数改动也不负
-                    format!("MAX(0,{net_expr}*{}[抹灰{sides_txt}])", fmt_num(sides)),
+                    format!(
+                        "MAX(0,{plaster_net_expr}*{}[抹灰{sides_txt}])",
+                        fmt_num(sides)
+                    ),
                     "m²",
                     format!(
-                        "{mark_prefix}；{wall_desc}{sides_txt}抹灰按 m² 结算，单独进「墙体抹灰工程」分部（与{volume_kind_txt} m³ 分开计量、不得相加，不计入砌体工程小计；有房间时室内面由房间墙面计、本行只计一面防重复）；公式 MAX(0,（中心线长×层高-洞口面积）×面数)；{}",
+                        "{mark_prefix}；{wall_desc}{sides_txt}抹灰按 m² 结算，单独进「墙体抹灰工程」分部（与{volume_kind_txt} m³ 分开计量、不得相加，不计入砌体工程小计；有房间时室内面由房间墙面计、本行只计一面防重复）；公式 MAX(0,（中心线长×抹灰高度-洞口面积）×面数)，{plaster_basis_txt}；{}",
                         if opening_meas.is_some() {
                             format!(
                                 "已扣门窗洞口面积 {opening_area:.3}m²（抹灰按面积扣，不扣洞口/柱重叠体积）{pending_txt}{review_txt}"
@@ -1642,6 +1681,9 @@ pub fn build_auto_takeoff(
                         "墙体抹灰（材质待核对）按面积 m² 结算，扣门窗洞口；非墙体体积".into()
                     }
                 };
+                plaster
+                    .item_feature
+                    .push_str(&format!("；{plaster_basis_txt}"));
                 if !pending_txt.is_empty() {
                     plaster.item_feature.push_str("；待补参数（见备注）");
                 }
@@ -4106,12 +4148,45 @@ mod tests {
             .find(|r| r.name.contains("墙面抹灰"))
             .unwrap();
         assert!(plaster.name.contains("单面"), "{}", plaster.name);
+        // v1.2.0 P0-2 抹灰同净高 4.9 而非毛层高 5.5
+        assert!(plaster.formula.contains("[按净高]"), "{}", plaster.formula);
+        assert!(plaster.note.contains("抹灰高度按净高"), "{}", plaster.note);
+        assert!(plaster.item_feature.contains("按净高"));
         assert!(
             doc.rows
                 .iter()
                 .any(|r| r.item_feature.contains("待补门窗高度"))
         );
         assert!(out.wall_volume_m3 > 0.0);
+    }
+
+    #[test]
+    fn v120_plaster_beam_side_switch_and_confirmed_storey_no_pending() {
+        let mut input = two_room_input();
+        input.params.storey_height_m = 5.5;
+        input.params.storey_height_confirmed = true;
+        input.params.beam_height_m = Some(0.6);
+        input.params.plaster_include_beam_side = true;
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &input).unwrap();
+        let plaster = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("墙面抹灰"))
+            .unwrap();
+        assert!(
+            plaster.formula.contains("[含梁侧/按毛层高]"),
+            "{}",
+            plaster.formula
+        );
+        assert!(plaster.note.contains("含梁侧/按毛层高"));
+        // P0-3 层高已确认：柱/墙行不残留待补参数（层高）
+        assert!(
+            doc.rows.iter().all(|r| !r.note.contains("待补参数：层高")),
+            "{:?}",
+            doc.rows.iter().map(|r| &r.note).collect::<Vec<_>>()
+        );
     }
 
     #[test]
