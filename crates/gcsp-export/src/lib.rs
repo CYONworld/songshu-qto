@@ -1698,11 +1698,11 @@ mod tests {
                 .find(|b| b.item_name == name)
                 .unwrap_or_else(|| panic!("清单缺 {name}：{bill:?}"))
         };
-        // 砌体 m³ 金样、抹灰 m² 单独、房间三类汇总 m²
-        assert_eq!(bill_qty("砌体墙体积（墙体砌筑，240厚）").unit, "m³");
-        assert!((bill_qty("砌体墙体积（墙体砌筑，240厚）").quantity - 23.314).abs() < 0.01);
-        assert_eq!(bill_qty("墙体抹灰面积（240厚，双面）").unit, "m²");
-        assert!((bill_qty("墙体抹灰面积（240厚，双面）").quantity - 194.28).abs() < 0.01);
+        // 砌体 m³ 金样、抹灰 m² 单独（beta.33 A1 有房间只计一面 97.14，室内面在墙面汇总）、房间三类汇总 m²
+        assert_eq!(bill_qty("240厚 砌体墙").unit, "m³");
+        assert!((bill_qty("240厚 砌体墙").quantity - 23.314).abs() < 0.01);
+        assert_eq!(bill_qty("240厚 墙面抹灰（单面）").unit, "m²");
+        assert!((bill_qty("240厚 墙面抹灰（单面）").quantity - 97.14).abs() < 0.01);
         assert!((bill_qty("地面汇总").quantity - 39.0).abs() < 1e-9);
         assert!((bill_qty("踢脚线汇总").quantity - 3.42).abs() < 1e-9);
         assert!((bill_qty("墙面汇总").quantity - 104.61).abs() < 1e-9);

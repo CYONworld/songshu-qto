@@ -38,6 +38,10 @@ pub struct StoreyHeightEntry {
     pub height_derived_from_elevation: bool,
     /// 来源文字（追溯/展示用）
     pub source_text: String,
+    /// beta.33 A2 楼栋标识（如「1-1#」）：表名/来源文字含楼栋号时
+    /// 记录，多栋层高表分组取值不混。旧数据默认空。
+    #[serde(default)]
+    pub building: String,
 }
 
 impl StoreyHeightEntry {
@@ -426,9 +430,31 @@ fn value_after(text: &str, keyword_end: usize) -> Option<(usize, f64)> {
         })
 }
 
+/// beta.33 A2 从表名/来源文字提取楼栋标识（如「1-1#」「1-2#栋」→「1-1#」）
+pub fn building_tag_in_text(text: &str) -> Option<String> {
+    let t = normalize(text);
+    let bytes: Vec<char> = t.chars().collect();
+    for i in 0..bytes.len() {
+        if bytes[i] == '#' && i >= 2 {
+            // 向前取 数字-数字 形态
+            let mut j = i;
+            while j > 0 && (bytes[j - 1].is_ascii_digit() || bytes[j - 1] == '-') {
+                j -= 1;
+            }
+            let tag: String = bytes[j..=i].iter().collect();
+            if tag.chars().any(|c| c.is_ascii_digit()) && tag.len() >= 3 {
+                return Some(tag);
+            }
+        }
+    }
+    None
+}
+
 fn is_table_header(text: &str) -> bool {
     let t = normalize(text);
     t.contains("层高表")
+        || t.contains("标高一览")
+        || t.contains("标高表")
         || t.contains("楼层表")
         || ((t.contains("层号") || t.contains("楼层"))
             && (t.contains("标高") || t.contains("层高")))
@@ -462,6 +488,7 @@ pub fn parse_storey_heights_from_text(text: &str) -> Vec<StoreyHeightEntry> {
             elevation_m: None,
             height_derived_from_elevation: false,
             source_text: text.trim().to_string(),
+            building: building_tag_in_text(text).unwrap_or_default(),
         });
     }
     // 标高关键词（楼面标高/地面标高/标高）
@@ -490,6 +517,7 @@ pub fn parse_storey_heights_from_text(text: &str) -> Vec<StoreyHeightEntry> {
             elevation_m: Some(elevation),
             height_derived_from_elevation: false,
             source_text: text.trim().to_string(),
+            building: building_tag_in_text(text).unwrap_or_default(),
         });
     }
     out
@@ -539,6 +567,7 @@ fn parse_table_row(text: &str) -> Option<StoreyHeightEntry> {
         elevation_m: elevation,
         height_derived_from_elevation: false,
         source_text: text.trim().to_string(),
+        building: building_tag_in_text(text).unwrap_or_default(),
     })
 }
 
@@ -562,21 +591,38 @@ fn pure_number_cell(text: &str) -> Option<f64> {
 pub fn parse_storey_height_table(texts: &[String]) -> Vec<StoreyHeightEntry> {
     let mut out: Vec<StoreyHeightEntry> = Vec::new();
     let mut header_ttl = 0usize;
+    let mut current_building = String::new();
     let mut i = 0;
     while i < texts.len() {
         let text = &texts[i];
         if is_table_header(text) {
             header_ttl = 240;
+            if let Some(b) = building_tag_in_text(text) {
+                current_building = b;
+            }
+        } else if header_ttl == 0 {
+            if let Some(b) = building_tag_in_text(text) {
+                // 表名行（如「1-1#栋标高一览表」前一行楼栋名）先记下
+                current_building = b;
+            }
         }
-        let keyword_entries = parse_storey_heights_from_text(text);
+        let mut keyword_entries = parse_storey_heights_from_text(text);
         if !keyword_entries.is_empty() {
+            for e in keyword_entries.iter_mut() {
+                if e.building.is_empty() {
+                    e.building = current_building.clone();
+                }
+            }
             out.extend(keyword_entries);
             i += 1;
             header_ttl = header_ttl.saturating_sub(1);
             continue;
         }
         if header_ttl > 0 {
-            if let Some(entry) = parse_table_row(text) {
+            if let Some(mut entry) = parse_table_row(text) {
+                if entry.building.is_empty() {
+                    entry.building = current_building.clone();
+                }
                 out.push(entry);
                 i += 1;
                 header_ttl -= 1;
@@ -618,6 +664,7 @@ pub fn parse_storey_height_table(texts: &[String]) -> Vec<StoreyHeightEntry> {
                             elevation_m: elevation,
                             height_derived_from_elevation: false,
                             source_text: texts[i..j].join(" "),
+                            building: current_building.clone(),
                         });
                         header_ttl = header_ttl.saturating_sub(j - i);
                         i = j;
@@ -640,16 +687,18 @@ pub fn parse_storey_height_table(texts: &[String]) -> Vec<StoreyHeightEntry> {
                 && e.floor_to == entry.floor_to
                 && e.height_m == entry.height_m
                 && e.elevation_m == entry.elevation_m
+                && e.building == entry.building
         });
         if identical {
             continue;
         }
         // 并入同区间且不冲突的已有条目（补齐缺失的层高/标高）
         let mut absorbed = false;
-        for existing in merged
-            .iter_mut()
-            .filter(|e| e.floor_from == entry.floor_from && e.floor_to == entry.floor_to)
-        {
+        for existing in merged.iter_mut().filter(|e| {
+            e.floor_from == entry.floor_from
+                && e.floor_to == entry.floor_to
+                && e.building == entry.building
+        }) {
             let height_conflict = matches!(
                 (existing.height_m, entry.height_m),
                 (Some(a), Some(b)) if (a - b).abs() > 0.001
@@ -894,5 +943,41 @@ mod tests {
             vec![3.7, 5.5]
         );
         assert_eq!(storey_height_candidates_for_floor(&entries, 6), vec![5.5]);
+    }
+
+    #[test]
+    fn beta33_biaogao_yilan_table_and_building_groups() {
+        let entries = parse_storey_height_table(&texts(&[
+            "1-1#栋标高一览表",
+            "楼层",
+            "标高",
+            "层高",
+            "六层",
+            "27.500",
+            "5.500",
+            "1-2#栋标高一览表",
+            "楼层",
+            "标高",
+            "层高",
+            "六层",
+            "16.500",
+            "3.700",
+        ]));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.building == "1-1#" && e.height_m == Some(5.5)),
+            "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.building == "1-2#" && e.height_m == Some(3.7)),
+            "{entries:?}"
+        );
+        assert_eq!(
+            building_tag_in_text("1-1#六至十二层平面图"),
+            Some("1-1#".into())
+        );
     }
 }

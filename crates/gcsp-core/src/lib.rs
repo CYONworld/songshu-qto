@@ -57,7 +57,7 @@ pub use rooms::{
     check_room_coverage, is_room_linked_row, is_room_name_noise, room_coverage_warning,
 };
 pub use storey_height::{
-    StoreyHeightEntry, parse_floor_label, parse_storey_height_table,
+    StoreyHeightEntry, building_tag_in_text, parse_floor_label, parse_storey_height_table,
     parse_storey_heights_from_text, storey_height_candidates_for_floor, storey_height_for_floor,
     storey_height_for_floor_label,
 };

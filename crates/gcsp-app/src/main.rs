@@ -29,7 +29,7 @@ use gcsp_core::{
     ProjectDoc, ProjectParameter, ReviewStatus, RoomLinkInput, RowKind, SavedCadDrawing,
     SheetScopeRecord, Specialty, StoreyHeightEntry, SummaryDimension, SummaryEntry,
     WallDeductionOptions, apply_auto_takeoff, apply_measurement_diff, build_room_rows,
-    build_wall_deduction_formula, builtin_constants, check_project,
+    build_wall_deduction_formula, building_tag_in_text, builtin_constants, check_project,
     check_room_coverage as core_check_room_coverage, evaluate_tree, parameter_vars,
     parse_door_window_schedule, parse_floor_label, parse_storey_height_table,
     storey_height_candidates_for_floor, summarize, validate_mapping,
@@ -913,6 +913,15 @@ enum AppMsg {
     ToggleCadHelp,
     /// beta.31 C5 关闭自动算量结果面板
     CloseAutoResult,
+    /// beta.33 生成前预览确认（true=计算全部图幅，false=单幅自动算量）
+    ConfirmAutoPreview(bool),
+    CancelAutoPreview,
+    /// beta.33 待处理整组忽略/恢复（按类型键）
+    TogglePendingGroupIgnored(String),
+    /// beta.33 计算书列显隐开关（0引用 1来源 2备注）
+    ToggleTableColumn(u8),
+    /// beta.33 A4 预览里填门窗分组高度（键, 文本）
+    EditDwHeight(String, String),
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -1229,7 +1238,13 @@ fn msg_col_moved(info: PointerEventInfo) -> AppMsg {
     AppMsg::ColDragMoved(info.x, info.is_left_button_pressed)
 }
 
-fn dynamic_table_cols(cw: &[f64; 6], narrow: bool, show_source: bool) -> [GridLength; 10] {
+fn dynamic_table_cols(
+    cw: &[f64; 6],
+    narrow: bool,
+    show_source: bool,
+    show_ref: bool,
+    show_note: bool,
+) -> [GridLength; 10] {
     [
         GridLength::Pixel(cw[0].clamp(56.0, 140.0)),
         GridLength::Pixel(cw[1].clamp(110.0, 360.0)),
@@ -1238,7 +1253,11 @@ fn dynamic_table_cols(cw: &[f64; 6], narrow: bool, show_source: bool) -> [GridLe
         GridLength::Pixel(64.0), // 件数
         GridLength::Pixel(cw[3].clamp(86.0, 140.0)),
         GridLength::Pixel(cw[4].clamp(78.0, 180.0)),
-        GridLength::Pixel(cw[5].clamp(64.0, 140.0)),
+        GridLength::Pixel(if show_ref {
+            cw[5].clamp(64.0, 140.0)
+        } else {
+            0.0
+        }),
         GridLength::Pixel(if !show_source {
             0.0
         } else if narrow {
@@ -1247,7 +1266,11 @@ fn dynamic_table_cols(cw: &[f64; 6], narrow: bool, show_source: bool) -> [GridLe
             150.0
         }),
         GridLength::Pixel(if narrow { 72.0 } else { 92.0 }),
-        GridLength::Star(1.0),
+        if show_note {
+            GridLength::Star(1.0)
+        } else {
+            GridLength::Pixel(0.0)
+        },
     ]
 }
 
@@ -1930,6 +1953,13 @@ struct GcspApp {
     /// beta.31 C5 自动算量结果说明（生成/未生成原因）：结果面板
     /// 显示、✕ 关闭；不再塞进状态栏长文案
     auto_result: Option<String>,
+    /// beta.33 生成前预览（文本, 是否计算全部图幅）；确认后才写入
+    auto_preview: Option<(String, bool)>,
+    /// beta.33 待处理已忽略的类型键集合（整组忽略，不计页签数）
+    pending_ignored_groups: HashSet<String>,
+    /// beta.33 A4 门窗高度分组填写（键「门900」→高m），预览里填
+    dw_height_overrides: HashMap<String, f64>,
+    dw_height_inputs: HashMap<String, String>,
     /// beta.4 小屏：左侧栏折叠（窄窗口默认折叠，可手动展开）
     sidebar_collapsed: bool,
     /// 工程参数表编辑区展开状态（计算书页）
@@ -2429,7 +2459,16 @@ impl GcspApp {
         // 整图提取：cad 按阅读顺序挑层高相关文字，core 解析层高表。
         // 无层高表时不早退：文件名楼层后备/层数推断仍要预填，
         // 层高缺失留待生成入口拦截提示手填（beta.29 A1）。
-        let entries = parse_storey_height_table(&storey_height_texts(&cad));
+        let entries_all = parse_storey_height_table(&storey_height_texts(&cad));
+        // beta.33 A2 多栋层高表按楼栋分组：图纸名含楼栋号（如
+        // 1-1#）时只取该栋+无楼栋条目，13-18层 3.7/5.5 不再混
+        let entries: Vec<StoreyHeightEntry> = match building_tag_in_text(&cad.display_name) {
+            Some(tag) if entries_all.iter().any(|e| e.building == tag) => entries_all
+                .into_iter()
+                .filter(|e| e.building.is_empty() || e.building == tag)
+                .collect(),
+            _ => entries_all,
+        };
         // 文件名楼层后备（beta.29 A1）：幅内图名推不出时用
         let filename_floor = self.drawing_filename_floor();
         let mut notes: Vec<String> = Vec::new();
@@ -2983,11 +3022,11 @@ impl GcspApp {
         }
         let (item, note) = match classify_layer_category(layer) {
             ComponentCategory::ConcreteWall => (
-                format!("混凝土墙体积({name_hint})"),
+                format!("混凝土墙({name_hint})"),
                 "混凝土墙闭合环为平面截面，体积=截面×层高；注意：墙线在门窗处断开时，窗下墙与过梁以上部分不在此截面面积内，须另行补算；抹灰为 m² 另建行",
             ),
             ComponentCategory::Wall => (
-                format!("砌体墙体积({name_hint})"),
+                format!("砌体墙({name_hint})"),
                 "墙闭合环为平面截面，体积=截面×层高；注意：墙线在门窗处断开时，窗下墙与过梁以上部分不在此截面面积内，须另行补算；抹灰为 m² 另建行",
             ),
             ComponentCategory::Column => (
@@ -3391,7 +3430,7 @@ impl GcspApp {
         // status_text）须有可见出口：结果面板未打开时以短提示
         // 附在末尾（截断 60 字），不恢复旧长汇总串。
         let hint = if self.auto_result.is_none() && !self.status_text.trim().is_empty() {
-            let t: String = self.status_text.chars().take(60).collect();
+            let t: String = self.status_text.chars().take(40).collect();
             format!("   |   {t}")
         } else {
             String::new()
@@ -3401,6 +3440,70 @@ impl GcspApp {
 
     /// beta.31 C5 自动算量说明进结果面板（状态栏已精简，不再
     /// 承载长说明）；status_text 同步保留供内部/日志口径一致。
+    /// beta.33 生成前预览文本：图幅/层高/层数/已勾选构件/缺项，
+    /// 只读汇总不改动工程；缺层高在此明示，确认后仍由生成逻辑拦截。
+    fn auto_preview_text(&self, all: bool) -> String {
+        let checked = self.geo_checked.iter().filter(|&&c| c).count();
+        let mut lines = vec![if all {
+            "计算全部平面图幅（逐幅生成一个分部）".to_string()
+        } else {
+            "自动算量（当前选定图幅）".to_string()
+        }];
+        if self.sheet_scopes.is_empty() {
+            let (h, _) = self.whole_storey_height();
+            lines.push(format!(
+                "整图：层高 {h}m{}",
+                if self.whole_storey_confirmed() {
+                    "（已确认）"
+                } else {
+                    "（⚠未确认，生成将被拦截）"
+                }
+            ));
+        } else {
+            for (i, sc) in self.sheet_scopes.iter().enumerate() {
+                let kind = self
+                    .sheet_kinds_cache
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SheetKind::Unknown);
+                if kind == SheetKind::Excluded {
+                    continue;
+                }
+                if !all && self.active_scope != Some(i) {
+                    continue;
+                }
+                lines.push(format!(
+                    "{}：楼层{} 层高{} 层数{}",
+                    sc.name,
+                    if sc.floor.trim().is_empty() {
+                        "⚠未填".into()
+                    } else {
+                        sc.floor.clone()
+                    },
+                    sc.storey_height_m
+                        .map(|h| format!("{h}m"))
+                        .unwrap_or_else(|| "⚠缺层高（该幅不生成）".into()),
+                    sc.floor_count
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "1（默认）".into()),
+                ));
+            }
+        }
+        lines.push(format!(
+            "几何识别已勾选构件 {checked} 条（共 {} 条）；门窗按规格樘、墙柱梁按 m³、抹灰 m² 单独分部",
+            self.geo_candidates.len()
+        ));
+        lines.push(
+            "确认后写入计算书（同图幅旧自动行将被替换，人工覆盖/锁定行保留）；取消不改动。".into(),
+        );
+        lines.push(format!(
+            "砌筑净高=层高-梁高{}m（{}）；有房间时墙体抹灰只计一面防重复。门窗高度下方按类型+宽度分组填写，未填占位并标待补。",
+            self.doc.parameter_value("梁高").unwrap_or(0.6),
+            if self.doc.parameter_value("梁高").is_some() { "工程参数" } else { "默认粗估，请按结构图核对" }
+        ));
+        lines.join("\n")
+    }
+
     fn show_auto_result(&mut self, text: String) {
         self.status_text = text.clone();
         self.auto_result = Some(text);
@@ -4827,6 +4930,10 @@ impl GcspApp {
                 skirting_height_expr: pexpr("踢脚高"),
                 include_wall_plaster: true,
                 plaster_sides: 2.0,
+                // beta.33 A3 砌筑净高扣梁高：工程参数「梁高」优先，
+                // 无参数按默认 0.6m 粗估（预览/备注明示待核对）
+                beam_height_m: Some(pv("梁高", 0.6)),
+                beam_height_expr: pexpr("梁高"),
                 ..Default::default()
             },
             ..Default::default()
@@ -4954,11 +5061,26 @@ impl GcspApp {
                 .map(|v| v / 1000.0)
                 .filter(|v| *v > 0.0)
                 .unwrap_or(c.length_m);
+            let dw_key = format!(
+                "{}{}",
+                if kind == DoorWindowKind::Door {
+                    "门"
+                } else {
+                    "窗"
+                },
+                spec_width_mm(width_m)
+            );
+            let height_from_spec = c.spec_height_mm.filter(|v| *v > 0.0).is_some();
             let mut height_m: f64 = c
                 .spec_height_mm
                 .map(|v| v / 1000.0)
                 .filter(|v| *v > 0.0)
+                .or_else(|| self.dw_height_overrides.get(&dw_key).copied())
                 .unwrap_or_else(|| pv(hname, hdef));
+            // A4 未确认：无编号高、无分组填写、无工程参数时占位
+            let mut height_confirmed = height_from_spec
+                || self.dw_height_overrides.contains_key(&dw_key)
+                || self.doc.parameter_value(hname).is_some_and(|v| v > 0.0);
             if let Some(code) = &c.spec_code {
                 if let Some((_, sw, sh)) = schedule
                     .iter()
@@ -4974,9 +5096,11 @@ impl GcspApp {
                 {
                     width_m = sw / 1000.0;
                     height_m = sh / 1000.0;
+                    height_confirmed = true;
                 }
             }
             let mut dw = AutoDoorWindowInput::new(kind, width_m, height_m, 1);
+            dw.height_confirmed = height_confirmed;
             dw.layer = c.layer.clone();
             dw.source_label = c.label.clone();
             if let Some(code) = &c.spec_code {
@@ -5656,6 +5780,10 @@ impl Component for GcspApp {
             col_drag: None,
             col_hover: None,
             auto_result: None,
+            auto_preview: None,
+            pending_ignored_groups: HashSet::new(),
+            dw_height_overrides: HashMap::new(),
+            dw_height_inputs: HashMap::new(),
             sidebar_collapsed: false,
             show_params: false,
             param_value_drafts: Vec::new(),
@@ -5927,7 +6055,7 @@ impl Component for GcspApp {
                 tray::save_settings(&self.settings);
                 // 冻结帧约 150ms 后解锁，此时新主题整树已重建绘制
                 std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(150));
+                    std::thread::sleep(Duration::from_millis(300)); // beta.33 冻结至新主题整树绘制后
                     tray::unfreeze_frame();
                 });
             }
@@ -6645,8 +6773,42 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::GenerateAllPlanScopes => {
-                self.generate_all_plan_scopes();
-                self.rerender_cad_preview();
+                // beta.33 生成前预览确认，确认后才写入
+                self.auto_preview = Some((self.auto_preview_text(true), true));
+            }
+            AppMsg::ConfirmAutoPreview(all) => {
+                self.auto_preview = None;
+                if all {
+                    self.generate_all_plan_scopes();
+                    self.rerender_cad_preview();
+                } else {
+                    self.generate_component_rows();
+                }
+            }
+            AppMsg::CancelAutoPreview => {
+                self.auto_preview = None;
+                self.status_text = "已取消生成，计算书未改动".into();
+            }
+            AppMsg::EditDwHeight(key, text) => {
+                if let Ok(v) = text.trim().parse::<f64>() {
+                    if v > 0.0 && v < 10.0 {
+                        self.dw_height_overrides.insert(key.clone(), v);
+                    }
+                }
+                self.dw_height_inputs.insert(key, text);
+            }
+            AppMsg::TogglePendingGroupIgnored(key) => {
+                if !self.pending_ignored_groups.remove(&key) {
+                    self.pending_ignored_groups.insert(key);
+                }
+            }
+            AppMsg::ToggleTableColumn(which) => {
+                match which {
+                    0 => self.settings.show_ref_col = !self.settings.show_ref_col,
+                    1 => self.settings.show_source_col = !self.settings.show_source_col,
+                    _ => self.settings.show_note_col = !self.settings.show_note_col,
+                }
+                tray::save_settings(&self.settings);
             }
             AppMsg::ConfirmWholeStoreyHeight => {
                 self.confirm_whole_storey_height();
@@ -6715,8 +6877,18 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::ToggleGeoGroup(key) => {
-                if !self.geo_expanded_groups.remove(&key) {
-                    self.geo_expanded_groups.insert(key);
+                // beta.33 待核对组默认展开：!key 表示手动收起
+                let neg = format!("!{key}");
+                if self.geo_expanded_groups.remove(&key) {
+                    self.geo_expanded_groups.insert(neg);
+                } else if !self.geo_expanded_groups.remove(&neg) {
+                    let needs_review = self.geo_candidates.iter().enumerate().any(|(i, c)| {
+                        gcsp_cad::geo_group_key_title(c).0 == key
+                            && (c.confidence < 0.6
+                                || !self.geo_checked.get(i).copied().unwrap_or(false))
+                    });
+                    self.geo_expanded_groups
+                        .insert(if needs_review { neg } else { key });
                 }
             }
             AppMsg::MoreGeoGroup(key) => {
@@ -6750,8 +6922,16 @@ impl Component for GcspApp {
                 );
             }
             AppMsg::ToggleRebarGroup(key) => {
-                if !self.rebar_expanded_groups.remove(&key) {
-                    self.rebar_expanded_groups.insert(key);
+                let neg = format!("!{key}");
+                if self.rebar_expanded_groups.remove(&key) {
+                    self.rebar_expanded_groups.insert(neg);
+                } else if !self.rebar_expanded_groups.remove(&neg) {
+                    let needs_review = self.rebar_annotations.iter().enumerate().any(|(i, a)| {
+                        gcsp_cad::rebar_group_key_title(a).0 == key
+                            && !self.rebar_checked.get(i).copied().unwrap_or(false)
+                    });
+                    self.rebar_expanded_groups
+                        .insert(if needs_review { neg } else { key });
                 }
             }
             AppMsg::MoreRebarGroup(key) => {
@@ -7785,7 +7965,7 @@ impl Component for GcspApp {
                 self.cad_view_changed_settle();
             }
             AppMsg::GenerateComponentRows => {
-                self.generate_component_rows();
+                self.auto_preview = Some((self.auto_preview_text(false), false));
             }
             AppMsg::ScanRebarAnnotations => {
                 self.scan_rebar_annotations();
@@ -8871,7 +9051,7 @@ impl Component for GcspApp {
                                     lvl,
                                     rule.specialty,
                                     if rule.item_name.trim().is_empty() {
-                                        format!("砌体墙体积（{:.0}厚）", thick * 1000.0)
+                                        format!("{:.0}厚 砌体墙", thick * 1000.0)
                                     } else {
                                         format!(
                                             "{}（{:.0}厚）",
@@ -9354,12 +9534,19 @@ impl Component for GcspApp {
         let d = self.doc.total_decimals;
         // 旧设置文件里可能存了低于下限的行高，渲染时再钳制一次防压缩重叠
         let row_h = self.settings.row_height.clamp(MIN_ROW_H, MAX_ROW_H);
-        let show_source_col = self
-            .doc
-            .rows
-            .iter()
-            .any(|r| r.source_measurement_id.is_some());
-        let cols = dynamic_table_cols(&self.eff_col_widths(), narrow, show_source_col);
+        let show_source_col = self.settings.show_source_col
+            && self
+                .doc
+                .rows
+                .iter()
+                .any(|r| r.source_measurement_id.is_some());
+        let cols = dynamic_table_cols(
+            &self.eff_col_widths(),
+            narrow,
+            show_source_col,
+            self.settings.show_ref_col,
+            self.settings.show_note_col,
+        );
         let handle_col = |id: u8| {
             if self.active_drag_edge == id {
                 pal.sel_bar
@@ -10180,6 +10367,9 @@ impl Component for GcspApp {
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("[注释]", pal.text_acc)).on_click(context.message(AppMsg::AppendFormulaToken("[注释]"))),
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("()", pal.text_acc)).on_click(context.message(AppMsg::AppendFormulaToken("()"))),
                             Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt("保存为模板", pal.text_pri)).on_click(context.message(AppMsg::SaveCurrentFormulaAsTemplate)),
+                            Button::new().background(Brush::Solid(if self.settings.show_ref_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_ref_col { "引用列✓" } else { "引用列" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleTableColumn(0))),
+                            Button::new().background(Brush::Solid(if self.settings.show_source_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_source_col { "来源列✓" } else { "来源列" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleTableColumn(1))),
+                            Button::new().background(Brush::Solid(if self.settings.show_note_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_note_col { "备注列✓" } else { "备注列" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleTableColumn(2))),
                         )))
                     } else { <Grid as Into<View>>::into(Grid::new()) },
                     Grid::new().columns([GridLength::Pixel(240.0), GridLength::Auto, GridLength::Star(1.0)]).column_spacing(6.0).children((
@@ -11136,6 +11326,14 @@ impl Component for GcspApp {
                     // 步骤③层高表格多行卡为例外（B5）。
                     let step_tools: View = {
                         let mut btns: Vec<View> = Vec::new();
+                        // beta.33 主按钮突出：加大内边距+强调底色，次要动作普通按钮
+                        let push_primary = |btns: &mut Vec<View>, label: String, msg: AppMsg| {
+                            btns.push(Button::new()
+                                .background(Brush::Solid(pal.sel_bar))
+                                .padding(Thickness::new(16.0, 7.0, 16.0, 7.0))
+                                .content(btn_txt(&label, Color::argb(255, 255, 255, 255)))
+                                .on_click(context.message(msg)).into());
+                        };
                         let push_btn = |btns: &mut Vec<View>, label: String, active: bool, msg: AppMsg| {
                             btns.push(Button::new()
                                 .background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
@@ -11211,9 +11409,9 @@ impl Component for GcspApp {
                                 }
                             }
                             _ => {
-                                push_btn(&mut btns, if narrow { "自动算量".into() } else { "⚙ 自动算量".into() }, true, AppMsg::GenerateComponentRows);
+                                push_primary(&mut btns, if narrow { "自动算量".into() } else { "⚙ 自动算量".into() }, AppMsg::GenerateComponentRows);
                                 if !self.sheet_scopes.is_empty() {
-                                    push_btn(&mut btns, "计算全部平面图幅".into(), true, AppMsg::GenerateAllPlanScopes);
+                                    push_btn(&mut btns, "计算全部平面图幅".into(), false, AppMsg::GenerateAllPlanScopes);
                                 }
                                 push_btn(&mut btns, format!("映射模板（{} 条）▸", self.doc.mappings.len()), self.show_mapping, AppMsg::ToggleMappingPanel);
                                 push_btn(&mut btns, "主体".into(), false, AppMsg::CadResetView);
@@ -11335,11 +11533,17 @@ impl Component for GcspApp {
                             Grid::new().into()
                         }
                     };
+                    // beta.33 步骤条与当前步工具并一行（窄屏两行防挤压溢出）
+                    let step_row: View = if narrow {
+                        StackPanel::new().spacing(4.0).children((step_bar, step_tools)).into()
+                    } else {
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0)
+                            .children((step_bar, step_tools)).into()
+                    };
                     let cad_toolbar = round_card(
                         pal.toolbar_bg, pal.border, Thickness::new(8.0, 6.0, 8.0, 6.0), 8.0,
                         StackPanel::new().spacing(4.0).children((
-                            step_bar,
-                            step_tools,
+                            step_row,
                             storey_table,
                             scan_banner,
                             calib_view,
@@ -11542,7 +11746,8 @@ impl Component for GcspApp {
                                 let (key, title) = gcsp_cad::geo_group_key_title(cand);
                                 groups.entry(key).or_insert_with(|| (title, Vec::new())).1.push(ai);
                             }
-                            let default_open = self.geo_candidates.len() <= 100;
+                            // beta.33 默认只展开待核对组（含低置信或未全勾），全勾高置信组收起
+                            let default_open = false;
                             for (key, (title, idxs)) in groups {
                                 let g_checked = idxs.iter().filter(|&&i| self.geo_checked.get(i).copied().unwrap_or(false)).count();
                                 let low = idxs.iter().filter(|&&i| self.geo_candidates[i].confidence < 0.6).count();
@@ -11550,7 +11755,9 @@ impl Component for GcspApp {
                                     let c = self.geo_candidates[i].confidence;
                                     (lo.min(c), hi.max(c))
                                 });
-                                let open = default_open || self.geo_expanded_groups.contains(&key);
+                                let needs_review = low > 0 || g_checked < idxs.len();
+                                let open = (default_open || needs_review) && !self.geo_expanded_groups.contains(&format!("!{key}"))
+                                    || self.geo_expanded_groups.contains(&key);
                                 let tri = if g_checked == idxs.len() { "☑" } else if g_checked == 0 { "☐" } else { "◐" };
                                 items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
@@ -11559,7 +11766,7 @@ impl Component for GcspApp {
                                     Button::new().background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                         .content(btn_txt_small(tri, if g_checked > 0 { pal.text_acc } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetGeoGroupChecked(key.clone()))),
-                                    TextBlock::new().text(format!("{title} 共{} 已勾{} 置信{:.0}-{:.0}%{}", idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
+                                    TextBlock::new().text(format!("{} 共{} 已勾{} 置信{:.0}-{:.0}%{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
                                         if low > 0 { format!("（低置信{low}）") } else { String::new() }))
                                         .foreground(fg_acc.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
                                 )).into());
@@ -11649,10 +11856,12 @@ impl Component for GcspApp {
                                 let (key, title) = gcsp_cad::rebar_group_key_title(ann);
                                 groups.entry(key).or_insert_with(|| (title, Vec::new())).1.push(ai);
                             }
-                            let default_open = self.rebar_annotations.len() <= 100;
+                            let default_open = false; // beta.33 同几何：只展开待核对组
                             for (key, (title, idxs)) in groups {
                                 let g_checked = idxs.iter().filter(|&&i| self.rebar_checked.get(i).copied().unwrap_or(false)).count();
-                                let open = default_open || self.rebar_expanded_groups.contains(&key);
+                                let needs_review = g_checked < idxs.len();
+                                let open = (default_open || needs_review) && !self.rebar_expanded_groups.contains(&format!("!{key}"))
+                                    || self.rebar_expanded_groups.contains(&key);
                                 let tri = if g_checked == idxs.len() { "☑" } else if g_checked == 0 { "☐" } else { "◐" };
                                 items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                     Button::new().background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
@@ -11661,7 +11870,7 @@ impl Component for GcspApp {
                                     Button::new().background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                         .content(btn_txt_small(tri, if g_checked > 0 { pal.text_acc } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetRebarGroupChecked(key.clone()))),
-                                    TextBlock::new().text(format!("{title} 共{} 已勾{}", idxs.len(), g_checked))
+                                    TextBlock::new().text(format!("{} 共{} 已勾{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked))
                                         .foreground(fg_acc.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
                                 )).into());
                                 if open {
@@ -11767,27 +11976,47 @@ impl Component for GcspApp {
                         sel_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
                     }
-                    // ---- ③ 待确认队列（待处理页签） ----
+                    // ---- ③ 待确认队列（待处理页签，beta.33 按类型分组整组忽略） ----
                     if self.cad_side_tab == CadSideTab::Pending {
+                        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                        for (ui, item) in self.cad_uncertain_cache.iter().enumerate() {
+                            groups.entry(item.kind.label().to_string()).or_default().push(ui);
+                        }
+                        let n_active: usize = groups.iter()
+                            .filter(|(k, _)| !self.pending_ignored_groups.contains(*k))
+                            .map(|(_, v)| v.len()).sum();
                         let mut items: Vec<View> = vec![
-                            TextBlock::new().text(format!("③ 待确认队列（{} 条）", self.cad_uncertain_cache.len()))
+                            TextBlock::new().text(format!("③ 待确认队列（待处理 {n_active} 条 / 共 {} 条）", self.cad_uncertain_cache.len()))
                                 .foreground(fg_acc.clone()).font_size(12.5).into(),
                         ];
                         if self.cad_uncertain_cache.is_empty() {
                             items.push(TextBlock::new().text("无待确认项 ✓").foreground(fg_mut.clone()).font_size(11.5).into());
                         }
-                        for (ui, item) in self.cad_uncertain_cache.iter().take(30).enumerate() {
+                        for (kind_label, idxs) in groups {
+                            let ignored = self.pending_ignored_groups.contains(&kind_label);
                             items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                                TextBlock::new().text(format!("[{}] {}", item.kind.label(), item.message))
-                                    .foreground(if item.severity == gcsp_cad::UncertainSeverity::Warning { Brush::Solid(pal.warn) } else { fg_pri.clone() })
-                                    .font_size(11.0).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
-                                Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("定位", pal.text_acc))
-                                    .on_click(context.message(AppMsg::FocusUncertain(ui))),
+                                TextBlock::new().text(format!("【{kind_label}】{} 条{}", idxs.len(), if ignored { "（已忽略）" } else { "" }))
+                                    .foreground(if ignored { fg_mut.clone() } else { fg_acc.clone() }).font_size(12.0).vertical_alignment(VerticalAlignment::Center),
+                                Button::new().background(Brush::Solid(pal.btn_bg))
+                                    .content(btn_txt_small(if ignored { "恢复" } else { "整组忽略" }, pal.text_pri))
+                                    .on_click(context.message(AppMsg::TogglePendingGroupIgnored(kind_label.clone()))),
                             )).into());
-                        }
-                        if self.cad_uncertain_cache.len() > 30 {
-                            items.push(TextBlock::new().text(format!("（共 {} 条，只显示前 30 条）", self.cad_uncertain_cache.len()))
-                                .foreground(fg_mut.clone()).font_size(11.0).into());
+                            if !ignored {
+                                for &ui in idxs.iter().take(20) {
+                                    let item = &self.cad_uncertain_cache[ui];
+                                    items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
+                                        TextBlock::new().text(item.message.clone())
+                                            .foreground(if item.severity == gcsp_cad::UncertainSeverity::Warning { Brush::Solid(pal.warn) } else { fg_pri.clone() })
+                                            .font_size(11.0).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
+                                        Button::new().background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("定位", pal.text_acc))
+                                            .on_click(context.message(AppMsg::FocusUncertain(ui))),
+                                    )).into());
+                                }
+                                if idxs.len() > 20 {
+                                    items.push(TextBlock::new().text(format!("（该组共 {} 条，只显示前 20 条）", idxs.len()))
+                                        .foreground(fg_mut.clone()).font_size(11.0).into());
+                                }
+                            }
                         }
                         pending_items.push(round_card(pal.surface_bg, pal.border, Thickness::uniform(7.0), 6.0,
                             StackPanel::new().spacing(3.0).children(items)).into());
@@ -11995,7 +12224,7 @@ impl Component for GcspApp {
                         let active_id = self.active_drawing_id();
                         let n_results = (if self.geo_scanned_for.as_deref() == Some(active_id.as_str()) { self.geo_candidates.len() } else { 0 })
                             + (if self.rebar_scanned_for.as_deref() == Some(active_id.as_str()) { self.rebar_annotations.len() } else { 0 });
-                        let n_pending = self.cad_uncertain_cache.len() + self.diff_held.len();
+                        let n_pending = self.cad_uncertain_cache.iter().filter(|it| !self.pending_ignored_groups.contains(it.kind.label())).count() + self.diff_held.len();
                         let mut btns: Vec<View> = Vec::new();
                         for t in [CadSideTab::Layers, CadSideTab::Selected, CadSideTab::Results, CadSideTab::Pending] {
                             let active = self.cad_side_tab == t;
@@ -12823,7 +13052,7 @@ impl Component for GcspApp {
                                     .content(btn_txt("✕ 关闭", pal.text_pri))
                                     .on_click(context.message(AppMsg::CloseAutoResult)),
                             )),
-                        ScrollViewer::new().max_height(420.0).content(
+                        ScrollViewer::new().max_height(150.0).content(
                             TextBlock::new()
                                 .text(text.as_str())
                                 .foreground(fg_pri.clone())
@@ -12832,10 +13061,138 @@ impl Component for GcspApp {
                         ),
                     )),
                 )
+                // beta.33 结果改底部条，不再遮挡画布中央/右上图纸
                 .width(panel_w)
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new(0.0, 52.0, 12.0, 0.0))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .margin(Thickness::new(12.0, 0.0, 12.0, 36.0))
+                .into()
+            }
+            None => Grid::new().into(),
+        };
+
+        // beta.33 A4 门窗高度分组（类型+规格宽，无编号高者）
+        let dw_height_rows: Vec<View> = {
+            let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+            for (i, c) in self.geo_candidates.iter().enumerate() {
+                if !self.geo_checked.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                if c.kind != GeoKind::Door && c.kind != GeoKind::Window {
+                    continue;
+                }
+                if c.spec_height_mm.filter(|v| *v > 0.0).is_some() {
+                    continue;
+                }
+                let w = c
+                    .spec_width_mm
+                    .map(|v| v / 1000.0)
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(c.length_m);
+                let key = format!(
+                    "{}{}",
+                    if c.kind == GeoKind::Door {
+                        "门"
+                    } else {
+                        "窗"
+                    },
+                    spec_width_mm(w)
+                );
+                *groups.entry(key).or_insert(0) += 1;
+            }
+            groups
+                .into_iter()
+                .take(12)
+                .map(|(key, n)| {
+                    let cur = self.dw_height_inputs.get(&key).cloned().unwrap_or_else(|| {
+                        self.dw_height_overrides
+                            .get(&key)
+                            .map(|v| v.to_string())
+                            .unwrap_or_default()
+                    });
+                    let k2 = key.clone();
+                    Grid::new()
+                        .columns([
+                            GridLength::Pixel(150.0),
+                            GridLength::Pixel(110.0),
+                            GridLength::Star(1.0),
+                        ])
+                        .column_spacing(6.0)
+                        .children((
+                            TextBlock::new()
+                                .text(format!("{key}宽 ×{n}樘 高(m)"))
+                                .foreground(fg_pri.clone())
+                                .font_size(12.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(0),
+                            themed_text_box(&pal)
+                                .placeholder_text(if key.starts_with('门') {
+                                    "如2.1"
+                                } else {
+                                    "如1.5"
+                                })
+                                .text(cur.as_str())
+                                .on_text_changed(context.callback(move |s: Rc<str>| {
+                                    AppMsg::EditDwHeight(k2.clone(), s.to_string())
+                                }))
+                                .grid_column(1),
+                            TextBlock::new()
+                                .text(if self.dw_height_overrides.contains_key(&key) {
+                                    "✓已填"
+                                } else {
+                                    "未填→占位待补"
+                                })
+                                .foreground(fg_mut.clone())
+                                .font_size(11.5)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(2),
+                        ))
+                        .into()
+                })
+                .collect()
+        };
+        // beta.33 生成前预览确认面板（底部居中，确认才写入）
+        let auto_preview_panel: View = match &self.auto_preview {
+            Some((text, all)) => {
+                let all = *all;
+                round_card(
+                    pal.grp1_bg,
+                    pal.sel_bar,
+                    Thickness::new(14.0, 10.0, 14.0, 10.0),
+                    10.0,
+                    StackPanel::new().spacing(8.0).children((
+                        TextBlock::new()
+                            .text("生成前预览（确认后写入计算书）")
+                            .foreground(fg_acc.clone())
+                            .font_size(14.0),
+                        ScrollViewer::new().max_height(220.0).content(
+                            TextBlock::new()
+                                .text(text.as_str())
+                                .foreground(fg_pri.clone())
+                                .font_size(12.5)
+                                .text_wrapping(TextWrapping::Wrap),
+                        ),
+                        StackPanel::new().spacing(4.0).children(dw_height_rows),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .children((
+                                Button::new()
+                                    .background(Brush::Solid(pal.sel_bar))
+                                    .padding(Thickness::new(16.0, 7.0, 16.0, 7.0))
+                                    .content(btn_txt("确认生成", Color::argb(255, 255, 255, 255)))
+                                    .on_click(context.message(AppMsg::ConfirmAutoPreview(all))),
+                                Button::new()
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .content(btn_txt("取消", pal.text_pri))
+                                    .on_click(context.message(AppMsg::CancelAutoPreview)),
+                            )),
+                    )),
+                )
+                .width(560.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .margin(Thickness::new(12.0, 0.0, 12.0, 36.0))
                 .into()
             }
             None => Grid::new().into(),
@@ -12846,6 +13203,7 @@ impl Component for GcspApp {
             root_grid,
             overlay_panel,
             auto_result_panel,
+            auto_preview_panel,
         ));
         let dirty_mark = if self.is_dirty { " *" } else { "" };
         let title = format!(

@@ -343,12 +343,15 @@ fn def_det() -> f64 {
 fn def_true() -> bool {
     true
 }
+fn def_false() -> bool {
+    false
+}
 fn def_row_h() -> f64 {
     // 与 main.rs MIN_ROW_H/标准档一致：低于 34 行内容会压缩溢出重叠
     36.0
 }
 fn def_cols() -> [f64; 6] {
-    [78.0, 188.0, 320.0, 86.0, 104.0, 82.0]
+    [78.0, 220.0, 320.0, 86.0, 104.0, 82.0]
 } // v1.2.0: 单位列默认 86px，避免 m³ 下拉框被裁切
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,8 +373,16 @@ pub struct AppSettings {
     pub row_height: f64,
     #[serde(default = "def_cols")]
     pub col_widths: [f64; 6], // 编号/名称/公式/单位/工程量/引用代码 (备注列自适应)
+    /// beta.33 常用常量默认折叠（旧设置已存 true 的保留用户选择）
+    #[serde(default = "def_false")]
+    pub show_constants: bool,
+    /// beta.33 计算书列显隐（引用代码/来源/备注），默认显示
     #[serde(default = "def_true")]
-    pub show_constants: bool, // v1.2.0: 左下角常用常量区可折叠
+    pub show_ref_col: bool,
+    #[serde(default = "def_true")]
+    pub show_source_col: bool,
+    #[serde(default = "def_true")]
+    pub show_note_col: bool,
     /// beta.9 拖拽预览线：true=拖分隔条时内容区冻结、只显示预览线
     /// 目标值，松手才应用布局；false=beta.8 实时跟随。旧设置文件
     /// 无此字段时默认 true。
@@ -392,7 +403,10 @@ impl Default for AppSettings {
             show_detail_pane: true,
             row_height: def_row_h(),
             col_widths: def_cols(),
-            show_constants: true,
+            show_constants: false,
+            show_ref_col: true,
+            show_source_col: true,
+            show_note_col: true,
             drag_preview_line: true,
         }
     }
@@ -462,7 +476,10 @@ pub fn sync_native_theme(is_dark: bool, freeze: bool) {
         if freeze {
             let _ = LockWindowUpdate(hwnd);
         }
-        let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
+        // beta.33 深色白闪：erase=0 不擦除背景（旧 erase=1 先擦成
+        // 白/类背景再重绘，子窗口逐个擦除即整屏白闪）；类背景刷
+        // 已先设为目标主题色，冻结帧期间保留旧帧，解锁后整树新帧。
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
     }
 }
 

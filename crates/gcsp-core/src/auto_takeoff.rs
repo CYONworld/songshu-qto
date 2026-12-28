@@ -302,6 +302,10 @@ pub struct AutoDoorWindowInput {
     /// 旧数据无此字段默认 None。
     #[serde(default)]
     pub spec_code: Option<String>,
+    /// beta.33 A4 高度是否已确认（编号/门窗表/用户分组填写/工程
+    /// 参数）；false=占位默认高，生成行标「待补门窗高度」。
+    #[serde(default = "default_true")]
+    pub height_confirmed: bool,
 }
 
 impl AutoDoorWindowInput {
@@ -316,6 +320,7 @@ impl AutoDoorWindowInput {
             layer: String::new(),
             source_label: String::new(),
             spec_code: None,
+            height_confirmed: true,
         }
     }
 
@@ -499,6 +504,12 @@ pub struct AutoTakeoffParams {
     /// 抹灰面数（双面 = 2）
     #[serde(default = "default_plaster_sides")]
     pub plaster_sides: f64,
+    /// beta.33 A3 梁高（m）：砌体按砌筑净高=层高-梁高计，
+    /// 混凝土/未知墙仍按层高。None=未扣梁高（旧口径）。
+    #[serde(default)]
+    pub beam_height_m: Option<f64>,
+    #[serde(default)]
+    pub beam_height_expr: Option<String>,
 }
 
 /// 井道判定默认阈值（m²）：房间净面积 < 2m² 默认井道/待核对。
@@ -532,6 +543,8 @@ impl Default for AutoTakeoffParams {
             skirting_height_expr: None,
             include_wall_plaster: true,
             plaster_sides: 2.0,
+            beam_height_m: None,
+            beam_height_expr: None,
         }
     }
 }
@@ -760,6 +773,7 @@ pub fn build_auto_takeoff(
         /// 本组未挂载樘数/洞口面积（不扣墙体积/抹灰，行备注明示）
         unmounted_count: u32,
         unmounted_area_m2: f64,
+        height_unconfirmed: bool,
         layers: Vec<String>,
         sources: Vec<String>,
     }
@@ -821,6 +835,7 @@ pub fn build_auto_takeoff(
             original_widths_mm: Vec::new(),
             unmounted_count: 0,
             unmounted_area_m2: 0.0,
+            height_unconfirmed: false,
             layers: Vec::new(),
             sources: Vec::new(),
         });
@@ -833,6 +848,7 @@ pub fn build_auto_takeoff(
             g.spec_code = spec_code;
         }
         g.code_mismatch |= code_mismatch;
+        g.height_unconfirmed |= !dw.height_confirmed;
         if !g.original_widths_mm.contains(&raw_width_mm) {
             g.original_widths_mm.push(raw_width_mm);
             g.original_widths_mm.sort_unstable();
@@ -1153,6 +1169,18 @@ pub fn build_auto_takeoff(
                 None
             };
             let gross_area = g.centerline_m * p.storey_height_m;
+            // beta.33 A3 砌筑净高 = 层高 - 梁高（仅砌体；梁高未给
+            // 时净高=层高旧口径）。体积毛面积按净高，抹灰/洞口封顶
+            // 仍按层高墙面口径。
+            let beam_h = if material == WallMaterial::Masonry {
+                p.beam_height_m
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v < p.storey_height_m)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let net_height_m = p.storey_height_m - beam_h;
+            let vol_gross_area = g.centerline_m * net_height_m;
             // 封顶分摊后洞口至多等于毛墙面；恰达毛墙面且非封顶所致时提示
             if opening_area >= gross_area - 1e-9
                 && opening_area > 0.0
@@ -1183,9 +1211,9 @@ pub fn build_auto_takeoff(
             // 体积：给了已算好的洞口扣减体积就直接扣它，不再扣洞口
             // 面积×墙厚（防双扣）；柱重叠扣减在此之后明示扣减
             let raw_volume = if opening_deduction > 1e-9 {
-                gross_area * thickness_m - opening_deduction - column_deduction
+                vol_gross_area * thickness_m - opening_deduction - column_deduction
             } else {
-                (gross_area - opening_area) * thickness_m - column_deduction
+                (vol_gross_area - opening_area) * thickness_m - column_deduction
             };
             // 预览与公式同口径下限 0（MAX(0,...)），超额扣减不产生负量
             let volume = raw_volume.max(0.0);
@@ -1203,14 +1231,31 @@ pub fn build_auto_takeoff(
                     ));
                 }
             }
+            // A3 公式明示净高：砌体 (层高-梁高)，其余层高
+            let vol_height_expr = if beam_h > 0.0 {
+                let beam_expr = expr_or_literal(&p.beam_height_expr, beam_h);
+                format!("({storey_expr}[层高]-{beam_expr}[梁高])")
+            } else {
+                format!("{storey_expr}[层高]")
+            };
+            let vol_net_expr = match &opening_meas {
+                Some(om) => format!(
+                    "({}[墙中心线长:{mat_qual}{t_mm}厚]*{vol_height_expr}-{}[扣门窗洞口])",
+                    len_meas.id, om.id
+                ),
+                None => format!(
+                    "{}[墙中心线长:{mat_qual}{t_mm}厚]*{vol_height_expr}",
+                    len_meas.id
+                ),
+            };
             let mut volume_formula = if opening_deduction > 1e-9 {
                 format!(
-                    "{}[墙中心线长:{mat_qual}{t_mm}厚]*{storey_expr}[层高]*{thickness_expr}[墙厚{t_mm}]-{}[扣门窗洞口体积]",
+                    "{}[墙中心线长:{mat_qual}{t_mm}厚]*{vol_height_expr}*{thickness_expr}[墙厚{t_mm}]-{}[扣门窗洞口体积]",
                     len_meas.id,
                     fmt_deduction(opening_deduction)
                 )
             } else {
-                format!("{net_expr}*{thickness_expr}[墙厚{t_mm}]")
+                format!("{vol_net_expr}*{thickness_expr}[墙厚{t_mm}]")
             };
             if column_deduction > 1e-9 {
                 volume_formula.push_str(&format!(
@@ -1260,15 +1305,13 @@ pub fn build_auto_takeoff(
                 format!("；{}", review_parts.join("；"))
             };
             let (volume_row_name, material_txt) = match material {
-                WallMaterial::Masonry => {
-                    (format!("砌体墙体积（墙体砌筑，{t_mm}厚）"), String::new())
-                }
+                WallMaterial::Masonry => (format!("{t_mm}厚 砌体墙"), String::new()),
                 WallMaterial::Concrete => (
-                    format!("混凝土墙体积（{t_mm}厚）"),
+                    format!("{t_mm}厚 混凝土墙"),
                     "；混凝土墙按体积 m³ 结算，不计入砌体工程量".to_string(),
                 ),
                 WallMaterial::Unknown => (
-                    format!("墙体积（材质待核对，{t_mm}厚）"),
+                    format!("{t_mm}厚 墙（材质待核对）"),
                     "；材质待核对：未计入砌体/混凝土工程量，请核对墙材质后重算".to_string(),
                 ),
             };
@@ -1279,8 +1322,19 @@ pub fn build_auto_takeoff(
                 volume_formula,
                 "m³",
                 format!(
-                    "{mark_prefix}；{wall_desc} {} 段，中心线长合计 {:.3}m{src}；公式 MAX(0,（中心线长×层高-洞口）×墙厚) 按 m³ 结算{material_txt}；{deduct_txt}{column_txt}{pending_txt}{review_txt}",
-                    g.segments, g.centerline_m
+                    "{mark_prefix}；{wall_desc} {} 段，中心线长合计 {:.3}m{src}；公式 MAX(0,（中心线长×{}-洞口）×墙厚) 按 m³ 结算{material_txt}；{deduct_txt}{column_txt}{pending_txt}{review_txt}",
+                    g.segments,
+                    g.centerline_m,
+                    if beam_h > 0.0 {
+                        format!(
+                            "砌筑净高（层高{}-梁高{}={}m）",
+                            fmt_num(p.storey_height_m),
+                            fmt_num(beam_h),
+                            fmt_num(net_height_m)
+                        )
+                    } else {
+                        "层高".to_string()
+                    }
                 ),
                 &len_meas,
             );
@@ -1309,7 +1363,18 @@ pub fn build_auto_takeoff(
             out.item_count += 1;
 
             if p.include_wall_plaster {
-                let sides = p.plaster_sides;
+                // beta.33 A1 有房间装修时室内面已由房间墙面计，
+                // 墙体抹灰只计一面（外墙外侧等房间以外面），防重复；
+                // 无房间时按设定面数（默认双面）。
+                let has_room_faces = input
+                    .rooms
+                    .iter()
+                    .any(|r| r.area_m2 >= p.shaft_area_threshold_m2 || r.force_decoration);
+                let sides = if has_room_faces {
+                    p.plaster_sides.min(1.0)
+                } else {
+                    p.plaster_sides
+                };
                 let sides_txt = if (sides - 2.0).abs() < 1e-9 {
                     "双面".to_string()
                 } else if (sides - 1.0).abs() < 1e-9 {
@@ -1319,13 +1384,13 @@ pub fn build_auto_takeoff(
                 };
                 let plaster_name = match material {
                     WallMaterial::Masonry => {
-                        format!("墙体抹灰面积（{t_mm}厚，{sides_txt}）")
+                        format!("{t_mm}厚 墙面抹灰（{sides_txt}）")
                     }
                     WallMaterial::Concrete => {
-                        format!("混凝土墙抹灰面积（{t_mm}厚，{sides_txt}）")
+                        format!("{t_mm}厚 混凝土墙抹灰（{sides_txt}）")
                     }
                     WallMaterial::Unknown => {
-                        format!("墙体抹灰面积（材质待核对，{t_mm}厚，{sides_txt}）")
+                        format!("{t_mm}厚 墙面抹灰（材质待核对，{sides_txt}）")
                     }
                 };
                 let volume_kind_txt = match material {
@@ -1341,7 +1406,7 @@ pub fn build_auto_takeoff(
                     format!("MAX(0,{net_expr}*{}[抹灰{sides_txt}])", fmt_num(sides)),
                     "m²",
                     format!(
-                        "{mark_prefix}；{wall_desc}{sides_txt}抹灰按 m² 结算，单独进「墙体抹灰工程」分部（与{volume_kind_txt} m³ 分开计量、不得相加，不计入砌体工程小计）；公式 MAX(0,（中心线长×层高-洞口面积）×面数)；{}",
+                        "{mark_prefix}；{wall_desc}{sides_txt}抹灰按 m² 结算，单独进「墙体抹灰工程」分部（与{volume_kind_txt} m³ 分开计量、不得相加，不计入砌体工程小计；有房间时室内面由房间墙面计、本行只计一面防重复）；公式 MAX(0,（中心线长×层高-洞口面积）×面数)；{}",
                         if opening_meas.is_some() {
                             format!(
                                 "已扣门窗洞口面积 {opening_area:.3}m²（抹灰按面积扣，不扣洞口/柱重叠体积）{pending_txt}{review_txt}"
@@ -1611,6 +1676,10 @@ pub fn build_auto_takeoff(
             }
             if g.code_mismatch {
                 row.item_feature.push_str("；编号与规格不一致待核对");
+            }
+            if g.height_unconfirmed {
+                row.note.push_str("；待补门窗高度：本行高度为占位默认值（门2.1/窗1.5m），请在生成预览按类型+宽度分组填写或导入门窗表后重算");
+                row.item_feature.push_str("；待补门窗高度");
             }
             if !width_merge_txt.is_empty() {
                 row.item_feature.push_str(&format!(
@@ -1884,7 +1953,14 @@ pub fn build_auto_takeoff(
     // 全无时保持旧名「自动算量（自动生成）」
     let mut root_parts: Vec<String> = Vec::new();
     if !scope_tag.is_empty() {
-        root_parts.push(scope_tag.clone());
+        // beta.33 显示名去掉内部哈希（平面图幅1#697b92d9→平面图幅1）
+        root_parts.push(
+            scope_tag
+                .split('#')
+                .next()
+                .unwrap_or(&scope_tag)
+                .to_string(),
+        );
     }
     if !floor.is_empty() && floor != scope_tag {
         root_parts.push(floor.clone());
@@ -1900,7 +1976,10 @@ pub fn build_auto_takeoff(
     let scope_txt = if scope_tag.is_empty() {
         String::new()
     } else {
-        format!("；本分部为分幅「{scope_tag}」，重复生成只替换本幅旧行、同图其他分幅保留")
+        format!(
+            "；本分部为分幅「{}」，重复生成只替换本幅旧行、同图其他分幅保留",
+            scope_tag.split('#').next().unwrap_or(&scope_tag)
+        )
     };
     let floor_count_txt = if floor_count > 1 {
         format!("；同型{floor_count}层，明细行件数列×{floor_count}（公式为单层量）")
@@ -2324,7 +2403,7 @@ mod tests {
         );
         let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
             .into_iter()
-            .filter(|r| r.name.contains("砌体墙体积"))
+            .filter(|r| r.name.contains("砌体墙"))
             .collect();
         assert_eq!(wall_rows.len(), 1, "240厚墙只应一行，不得双入口重复");
         let v = eval_of(&doc, wall_rows[0]);
@@ -2417,7 +2496,7 @@ mod tests {
         assert_eq!(
             item_rows(&doc.rows, "m³")
                 .iter()
-                .filter(|r| r.name.contains("砌体墙体积"))
+                .filter(|r| r.name.contains("砌体墙"))
                 .count(),
             1,
             "无重复墙体积行"
@@ -2444,7 +2523,7 @@ mod tests {
         apply_auto_takeoff(&mut doc, &input).unwrap();
         let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
             .into_iter()
-            .filter(|r| r.name.contains("砌体墙体积"))
+            .filter(|r| r.name.contains("砌体墙"))
             .collect();
         assert_eq!(wall_rows.len(), 2, "240 与 120 应分两行");
         let r240 = wall_rows.iter().find(|r| r.name.contains("240")).unwrap();
@@ -2516,7 +2595,7 @@ mod tests {
         assert_eq!(
             item_rows(&doc.rows, "m³")
                 .iter()
-                .filter(|r| r.name.contains("砌体墙体积"))
+                .filter(|r| r.name.contains("砌体墙"))
                 .count(),
             1
         );
@@ -2583,11 +2662,7 @@ mod tests {
         input.params.storey_height_expr = Some("层高".into());
         input.params.default_wall_thickness_expr = Some("墙厚".into());
         let out = build_auto_takeoff(&input, &[]).unwrap();
-        let wall = out
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = out.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!(wall.formula.contains("层高[层高]"), "{}", wall.formula);
         assert!(wall.formula.contains("墙厚[墙厚240]"), "{}", wall.formula);
 
@@ -2619,11 +2694,7 @@ mod tests {
             "{}",
             out.wall_volume_m3
         );
-        let wall = doc
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!(
             wall.formula.contains("-0.9936[扣门窗洞口体积]"),
             "{}",
@@ -2657,11 +2728,7 @@ mod tests {
         input.walls[0].column_overlap_deduction_m3 = 0.1;
         let out = build_auto_takeoff(&input, &[]).unwrap();
         assert!((out.wall_volume_m3 - 23.2136).abs() < 0.01);
-        let wall = out
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = out.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!(wall.formula.contains("[扣门窗洞口]"), "{}", wall.formula);
         assert!(wall.formula.contains("-0.1[扣柱重叠体积]"));
 
@@ -2720,11 +2787,7 @@ mod tests {
             w.thickness_m = None;
         }
         let out = build_auto_takeoff(&input, &[]).unwrap();
-        let wall = out
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = out.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!(wall.note.contains("待补参数：层高"), "{}", wall.note);
         assert!(wall.note.contains("待补参数：墙厚"), "{}", wall.note);
         assert!(wall.item_feature.contains("待补参数"));
@@ -2763,11 +2826,7 @@ mod tests {
 
         // 实测墙厚组不因墙厚参数缺失被标（只标层高）
         let out = build_auto_takeoff(&gold_input(), &[]).unwrap();
-        let wall = out
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = out.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!(wall.note.contains("待补参数：层高"));
         assert!(!wall.note.contains("待补参数：墙厚"), "{}", wall.note);
     }
@@ -2797,12 +2856,12 @@ mod tests {
         let wall240 = doc
             .rows
             .iter()
-            .find(|r| r.name.contains("砌体墙体积") && r.name.contains("240"))
+            .find(|r| r.name.contains("砌体墙") && r.name.contains("240"))
             .unwrap();
         let wall120 = doc
             .rows
             .iter()
-            .find(|r| r.name.contains("砌体墙体积") && r.name.contains("120"))
+            .find(|r| r.name.contains("砌体墙") && r.name.contains("120"))
             .unwrap();
         assert!(wall240.formula.starts_with("MAX(0,"), "{}", wall240.formula);
         assert_eq!(eval_of(&doc, wall240), 0.0);
@@ -2887,11 +2946,7 @@ mod tests {
         doc.rows.clear();
         let out = apply_auto_takeoff(&mut doc, &input).unwrap();
         assert_eq!(out.wall_volume_m3, 0.0);
-        let wall = doc
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert_eq!(eval_of(&doc, wall), 0.0);
         let plaster = doc
             .rows
@@ -2925,11 +2980,7 @@ mod tests {
         doc.rows.clear();
         let out = apply_auto_takeoff(&mut doc, &input).unwrap();
         assert_eq!(out.wall_volume_m3, 0.0);
-        let wall = doc
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!(wall.formula.starts_with("MAX(0,"), "{}", wall.formula);
         assert_eq!(eval_of(&doc, wall), 0.0);
         assert!(
@@ -2974,7 +3025,7 @@ mod tests {
         let out = apply_auto_takeoff(&mut doc, &input).unwrap();
         let wall_rows: Vec<&CalcRow> = item_rows(&doc.rows, "m³")
             .into_iter()
-            .filter(|r| r.name.contains("砌体墙体积"))
+            .filter(|r| r.name.contains("砌体墙"))
             .collect();
         assert_eq!(
             wall_rows.len(),
@@ -3362,11 +3413,7 @@ mod tests {
             assert_eq!(row.count_expr, "", "分组行不设件数：{}", row.name);
         }
         // 求值 = 单层量 ×3：墙体积 23.3136×3、门 1 樘×3
-        let wall = doc
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert!((eval_of(&doc, wall) - 23.3136 * 3.0).abs() < 0.01);
         let door = doc.rows.iter().find(|r| r.name == "门 900×2100").unwrap();
         assert_eq!(eval_of(&doc, door), 3.0);
@@ -3423,41 +3470,41 @@ mod tests {
         );
         let pos = |name: &str| doc.rows.iter().position(|r| r.name == name).unwrap();
         // 混凝土墙体积行在混凝土分部内、不在砌体分部内
-        assert!(pos("混凝土墙体积（200厚）") > pos("混凝土墙工程"));
-        assert!(pos("混凝土墙体积（200厚）") > pos("砌体墙体积（墙体砌筑，240厚）"));
-        assert!(pos("墙体积（材质待核对，240厚）") > pos("墙工程（材质待核对）"));
+        assert!(pos("200厚 混凝土墙") > pos("混凝土墙工程"));
+        assert!(pos("200厚 混凝土墙") > pos("240厚 砌体墙"));
+        assert!(pos("240厚 墙（材质待核对）") > pos("墙工程（材质待核对）"));
         // 体积：砌体 (30-1.26)×0.24=6.8976；混凝土 30×0.2=6；
         // 未知 (15-0.63)×0.24=3.4488（洞口 1.89 按 10:5 分摊）
         let eval_named = |name: &str| {
             let row = doc.rows.iter().find(|r| r.name == name).unwrap();
             eval_of(&doc, row)
         };
-        assert!((eval_named("砌体墙体积（墙体砌筑，240厚）") - 6.8976).abs() < 1e-3);
-        assert!((eval_named("混凝土墙体积（200厚）") - 6.0).abs() < 1e-3);
-        assert!((eval_named("墙体积（材质待核对，240厚）") - 3.4488).abs() < 1e-3);
+        assert!((eval_named("240厚 砌体墙") - 6.8976).abs() < 1e-3);
+        assert!((eval_named("200厚 混凝土墙") - 6.0).abs() < 1e-3);
+        assert!((eval_named("240厚 墙（材质待核对）") - 3.4488).abs() < 1e-3);
         // 混凝土抹灰单独行名，未知抹灰标待核对
         assert!(
             doc.rows
                 .iter()
-                .any(|r| r.name == "混凝土墙抹灰面积（200厚，双面）")
+                .any(|r| r.name == "200厚 混凝土墙抹灰（双面）")
         );
         assert!(
             doc.rows
                 .iter()
-                .any(|r| r.name == "墙体抹灰面积（材质待核对，240厚，双面）")
+                .any(|r| r.name == "240厚 墙面抹灰（材质待核对，双面）")
         );
         // 未知：行备注/特征/warnings 标待核对；混凝土备注明示非砌体
         let unknown = doc
             .rows
             .iter()
-            .find(|r| r.name == "墙体积（材质待核对，240厚）")
+            .find(|r| r.name == "240厚 墙（材质待核对）")
             .unwrap();
         assert!(unknown.note.contains("材质待核对"), "{}", unknown.note);
         assert!(unknown.item_feature.contains("材质待核对"));
         let concrete = doc
             .rows
             .iter()
-            .find(|r| r.name == "混凝土墙体积（200厚）")
+            .find(|r| r.name == "200厚 混凝土墙")
             .unwrap();
         assert!(concrete.note.contains("不计入砌体"), "{}", concrete.note);
         assert!(
@@ -3582,11 +3629,7 @@ mod tests {
                 );
             }
         }
-        let wall = doc
-            .rows
-            .iter()
-            .find(|r| r.name.contains("砌体墙体积"))
-            .unwrap();
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
         assert_eq!(section_of(&doc.rows, wall), "砌体工程");
         assert!((eval_of(&doc, wall) - 23.31).abs() <= 0.01, "金样 23.31m³");
 
@@ -3753,5 +3796,34 @@ mod tests {
         assert!((eval_of(&doc, find("墙面汇总")) - 104.61 * 3.0).abs() < 1e-9);
         // 分幅变量前缀防多幅重名
         assert_eq!(find("客厅地面").var_name, "D01标准层房1地面");
+    }
+
+    #[test]
+    fn beta33_plaster_dedup_net_height_and_dw_height_pending() {
+        // A3 砌筑净高 5.5-0.6=4.9；A1 有房间抹灰只计一面；A4 未确认高度标待补
+        let mut input = two_room_input();
+        input.params.storey_height_m = 5.5;
+        input.params.beam_height_m = Some(0.6);
+        for dw in input.door_windows.iter_mut() {
+            dw.height_confirmed = false;
+        }
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        let out = apply_auto_takeoff(&mut doc, &input).unwrap();
+        let wall = doc.rows.iter().find(|r| r.name.contains("砌体墙")).unwrap();
+        assert!(wall.formula.contains("梁高"), "{}", wall.formula);
+        assert!(wall.note.contains("砌筑净高"), "{}", wall.note);
+        let plaster = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("墙面抹灰"))
+            .unwrap();
+        assert!(plaster.name.contains("单面"), "{}", plaster.name);
+        assert!(
+            doc.rows
+                .iter()
+                .any(|r| r.item_feature.contains("待补门窗高度"))
+        );
+        assert!(out.wall_volume_m3 > 0.0);
     }
 }
