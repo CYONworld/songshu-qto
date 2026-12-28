@@ -45,9 +45,44 @@ use std::time::{Duration, Instant};
 use tray::{AppSettings, DragTickResult};
 use windows_reactor::*;
 
-const UNIT_OPTIONS: [&str; 13] = [
-    // 墙/柱/梁按 m³、抹灰/模板按 m²、门窗按规格以樘计量
-    "m³", "m²", "樘", "m", "t", "kg", "个", "套", "组", "根", "项", "台", "延米",
+/// 单位下拉常用工程量单位（beta.36 补全去重）：墙/柱/梁按 m³、
+/// 抹灰/模板按 m²、门窗按规格以樘计量排最前，其余按长度/重量/
+/// 计数/人工机械常用序。平方米/立方米为文字写法与 m²/m³ 并存
+/// （清单习惯不同），汇总按单位文本分组不混加。
+const UNIT_OPTIONS: [&str; 33] = [
+    "m³",
+    "m²",
+    "樘",
+    "m",
+    "t",
+    "kg",
+    "个",
+    "套",
+    "组",
+    "根",
+    "项",
+    "台",
+    "延米",
+    "mm",
+    "cm",
+    "L",
+    "㎡·天",
+    "工日",
+    "班",
+    "处",
+    "座",
+    "孔",
+    "榀",
+    "块",
+    "片",
+    "张",
+    "条",
+    "道",
+    "平方米",
+    "立方米",
+    "次",
+    "间",
+    "卷",
 ];
 fn fmt_qty(v: f64, d: u8) -> String {
     format!("{v:.*}", d as usize)
@@ -107,9 +142,6 @@ static CAD_RENDER_RESULT: Mutex<Option<(u64, Result<PathBuf, String>)>> = Mutex:
 /// 工具栏文案缩短、画布宽按可用空间收缩）。只派生 effective 值，
 /// 绝不改写用户 settings；窗口拉宽后自动恢复用户设置。
 const NARROW_W_DIP: f64 = 1180.0;
-/// 计算书 6 列宽下限（与 SetColWidth/dynamic_table_cols 钳制一致），
-/// 窄屏压缩时只压下限以上的可压缩部分。
-const COL_MIN_W: [f64; 6] = [56.0, 110.0, 180.0, 86.0, 78.0, 64.0];
 
 /// 常用工程参数预设 (参数名, 默认值, 单位, 说明)。
 /// 参数存入 core 的 `ProjectDoc.parameters`（层高/墙厚/保温系数等），
@@ -1113,19 +1145,67 @@ const COL_DRAG_MAX_W: [f64; 6] = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];
 const COL_POS_TO_SETTINGS: [Option<usize>; 7] =
     [Some(0), Some(1), Some(2), None, Some(3), Some(4), Some(5)];
 
-/// 计算书前 7 列实际显示宽（与 dynamic_table_cols 前 7 项一致，
-/// 来源/状态/备注列不参与拖宽）。表头列界命中、高亮竖线位置、
-/// 拖拽起始宽共用此口径，避免三处各算一份错位。
-fn table_actual_col_widths(cw: &[f64; 6]) -> [f64; 7] {
-    [
+/// beta.36 表格右侧滚动条预留：行区在 ScrollViewer 内（margin 1
+/// + 滚动条约 12px），表头不在。十列总宽统一按「中央区宽-预留」
+/// 计算，表头与行区共用同一组像素宽，件数往后的列界在表头/行/
+/// 高亮竖线/拖拽命中四处严格对齐（beta.34 公式列改 Star 剩余宽
+/// 后命中仍按 cw[2] 固定宽算，件数后全部错位；行区 Star 又被
+/// 滚动条压窄，与表头再差一截）。
+const TABLE_SCROLL_RESERVE: f64 = 14.0;
+/// 备注列宽范围（拖公式列右界时与备注列互换宽度，见
+/// apply_col_drag_to）；0=自动（宽屏 160/窄屏 110）。
+const NOTE_COL_MIN_W: f64 = 80.0;
+const NOTE_COL_MAX_W: f64 = 420.0;
+
+/// 计算书十列实际显示宽（单一口径）：编号/名称/公式/件数/单位/
+/// 工程量/引用代码/来源/状态/备注。公式列 = 剩余宽（下限 220，
+/// 放不下时溢出裁剪、列界仍按此宽对齐）；隐藏列（引用/来源/
+/// 备注）宽 0，其列界与相邻列重合，命中时跳过（见
+/// col_boundary_at）。渲染（dynamic_table_cols）、表头列界命中、
+/// 高亮竖线、拖拽起始宽全部共用此结果，不再各算一份。
+fn table_col_widths(
+    cw: &[f64; 6],
+    table_w: f64,
+    narrow: bool,
+    show_source: bool,
+    show_ref: bool,
+    show_note: bool,
+    note_w_setting: f64,
+) -> [f64; 10] {
+    let note_w = if !show_note {
+        0.0
+    } else if note_w_setting > 0.0 {
+        note_w_setting.clamp(NOTE_COL_MIN_W, NOTE_COL_MAX_W)
+    } else if narrow {
+        110.0
+    } else {
+        160.0
+    };
+    let mut w = [
         cw[0].clamp(COL_DRAG_MIN_W[0], COL_DRAG_MAX_W[0]),
         cw[1].clamp(COL_DRAG_MIN_W[1], COL_DRAG_MAX_W[1]),
-        cw[2].clamp(COL_DRAG_MIN_W[2], COL_DRAG_MAX_W[2]),
+        0.0, // 公式列剩余宽，下方填
         64.0,
         cw[3].clamp(COL_DRAG_MIN_W[3], COL_DRAG_MAX_W[3]),
         cw[4].clamp(COL_DRAG_MIN_W[4], COL_DRAG_MAX_W[4]),
-        cw[5].clamp(COL_DRAG_MIN_W[5], COL_DRAG_MAX_W[5]),
-    ]
+        if show_ref {
+            cw[5].clamp(COL_DRAG_MIN_W[5], COL_DRAG_MAX_W[5])
+        } else {
+            0.0
+        },
+        if !show_source {
+            0.0
+        } else if narrow {
+            104.0
+        } else {
+            150.0
+        },
+        if narrow { 72.0 } else { 92.0 },
+        note_w,
+    ];
+    let fixed: f64 = w.iter().sum();
+    w[2] = (table_w - TABLE_SCROLL_RESERVE - fixed).max(COL_DRAG_MIN_W[2]);
+    w
 }
 
 /// beta.31 C4 空白工程：无示例行/图纸/量测，保留 core 默认工程
@@ -1257,42 +1337,11 @@ fn msg_col_moved(info: PointerEventInfo) -> AppMsg {
     AppMsg::ColDragMoved(info.x, info.is_left_button_pressed)
 }
 
-fn dynamic_table_cols(
-    cw: &[f64; 6],
-    narrow: bool,
-    show_source: bool,
-    show_ref: bool,
-    show_note: bool,
-) -> [GridLength; 10] {
-    [
-        GridLength::Pixel(cw[0].clamp(56.0, 140.0)),
-        GridLength::Pixel(cw[1].clamp(110.0, 360.0)),
-        // beta.34 公式列取剩余宽度（Star），不再固定 220px 被截断；
-        // cw[2] 仅作拖宽记录/下限参考，实际宽由剩余空间决定
-        GridLength::Star(1.0),
-        GridLength::Pixel(64.0), // 件数
-        GridLength::Pixel(cw[3].clamp(86.0, 140.0)),
-        GridLength::Pixel(cw[4].clamp(78.0, 180.0)),
-        GridLength::Pixel(if show_ref {
-            cw[5].clamp(64.0, 140.0)
-        } else {
-            0.0
-        }),
-        GridLength::Pixel(if !show_source {
-            0.0
-        } else if narrow {
-            104.0
-        } else {
-            150.0
-        }),
-        GridLength::Pixel(if narrow { 72.0 } else { 92.0 }),
-        // beta.34 备注默认 160px 只留差异信息，来源说明放选中行详情
-        if show_note {
-            GridLength::Pixel(if narrow { 110.0 } else { 160.0 })
-        } else {
-            GridLength::Pixel(0.0)
-        },
-    ]
+fn dynamic_table_cols(w: &[f64; 10]) -> [GridLength; 10] {
+    // beta.36 十列全 Pixel（公式列剩余宽已在 table_col_widths 算成
+    // 像素），表头/行区同宽，列界与拖拽命中严格对齐；不再用 Star
+    // 让表头与 ScrollViewer 内行区各自分剩余宽。
+    std::array::from_fn(|i| GridLength::Pixel(w[i]))
 }
 
 /// 扫描 PDF 手动量测占位图纸：空白网格画布（10000x6250 画布单位，
@@ -1811,6 +1860,47 @@ fn lined_cell(
     } else {
         Grid::new().grid_column(col).children((tb,))
     }
+}
+
+/// beta.36 状态列红绿灯：已核对绿灯、待核对红灯（均带文字），
+/// 一眼区分；手动覆盖黄灯、错误玫红灯、仅公式灰灯，不与红/绿
+/// 混淆。灯色固定高饱和，深/浅主题下都醒目。
+fn status_lamp_color(status: ReviewStatus) -> Color {
+    match status {
+        ReviewStatus::Verified => Color::argb(255, 22, 163, 74),
+        ReviewStatus::Pending => Color::argb(255, 220, 38, 38),
+        ReviewStatus::ManualOverride => Color::argb(255, 217, 119, 6),
+        ReviewStatus::Error => Color::argb(255, 190, 24, 93),
+        ReviewStatus::FormulaOnly => Color::argb(255, 100, 116, 139),
+    }
+}
+
+/// 状态灯+文字横排（居中），供状态列单元格/切换按钮共用。
+fn status_lamp_view(status: ReviewStatus, locked: bool) -> StackPanel {
+    let c = status_lamp_color(status);
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(5.0)
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((
+            Border::new()
+                .background(Brush::Solid(c))
+                .width(11.0)
+                .height(11.0)
+                .corner_radius(CornerRadius::uniform(5.5))
+                .vertical_alignment(VerticalAlignment::Center),
+            TextBlock::new()
+                .text(format!(
+                    "{}{}",
+                    if locked { "🔒" } else { "" },
+                    status.label()
+                ))
+                .foreground(Brush::Solid(c))
+                .font_size(12.5)
+                .text_wrapping(TextWrapping::NoWrap)
+                .vertical_alignment(VerticalAlignment::Center),
+        ))
 }
 
 fn instant_select_row(
@@ -3511,57 +3601,139 @@ impl GcspApp {
         (self.avail_width_dip() - 16.0 - left - right).max(320.0)
     }
 
-    /// 列宽压缩：中央区放不下用户列宽+来源/状态列时，只把下限以上
-    /// 部分按同一比例缩至下限；放得下时原样返回用户列宽。
+    /// 来源列实际显隐（设置开且有量测来源行才显示）；view 渲染与
+    /// 列界命中共用，来源列宽影响公式列剩余宽，两处口径必须一致。
+    fn eff_show_source_col(&self) -> bool {
+        self.settings.show_source_col
+            && self
+                .doc
+                .rows
+                .iter()
+                .any(|r| r.source_measurement_id.is_some())
+    }
+
+    /// 列宽压缩：中央区放不下「固定列+公式列下限 220」时，只把
+    /// 固定 settings 列（编号/名称/单位/工程量/引用）下限以上部分
+    /// 按同一比例缩至下限；公式列是剩余宽不参与压缩（beta.36，
+    /// 旧版预算漏件数/备注/隐藏列且把公式 cw[2] 也算进压缩，
+    /// 窄屏列界与显示对不上）。放得下时原样返回用户列宽。
     fn eff_col_widths(&self) -> [f64; 6] {
         let user = self.settings.col_widths;
-        if !self.is_narrow() {
+        // 以未压缩宽试算：公式列是否被压到下限以下
+        let trial = table_col_widths(
+            &user,
+            self.eff_center_w(),
+            self.is_narrow(),
+            self.eff_show_source_col(),
+            self.settings.show_ref_col,
+            self.settings.show_note_col,
+            self.settings.note_col_width,
+        );
+        let raw_formula =
+            self.eff_center_w() - TABLE_SCROLL_RESERVE - (trial.iter().sum::<f64>() - trial[2]);
+        if raw_formula >= COL_DRAG_MIN_W[2] {
             return user;
         }
-        // 来源/状态列窄屏固定 104/72（dynamic_table_cols），卡片内边距约 24
-        let budget = self.eff_center_w() - 24.0 - 104.0 - 72.0;
-        let user_sum: f64 = user.iter().sum();
-        if user_sum <= budget {
+        // 需从固定列挤出 deficit：可压缩量 = 各固定列下限以上部分
+        let deficit = COL_DRAG_MIN_W[2] - raw_formula;
+        const FIXED_IDX: [usize; 5] = [0, 1, 3, 4, 5];
+        let shrinkable: f64 = FIXED_IDX
+            .iter()
+            .map(|&i| {
+                (user[i].clamp(COL_DRAG_MIN_W[i], COL_DRAG_MAX_W[i]) - COL_DRAG_MIN_W[i]).max(0.0)
+            })
+            .sum();
+        if shrinkable <= 0.0 {
             return user;
         }
-        let floor_sum: f64 = COL_MIN_W.iter().sum();
-        let shrinkable = (user_sum - floor_sum).max(1.0);
-        let factor = ((budget - floor_sum) / shrinkable).clamp(0.0, 1.0);
+        let factor = (1.0 - deficit / shrinkable).clamp(0.0, 1.0);
         let mut out = user;
-        for i in 0..6 {
-            out[i] = COL_MIN_W[i] + (user[i] - COL_MIN_W[i]).max(0.0) * factor;
+        for &i in &FIXED_IDX {
+            let w = user[i].clamp(COL_DRAG_MIN_W[i], COL_DRAG_MAX_W[i]);
+            out[i] = COL_DRAG_MIN_W[i] + (w - COL_DRAG_MIN_W[i]).max(0.0) * factor;
         }
         out
     }
 
-    /// beta.31 表头列界命中：x 为表头覆盖层内坐标，返回
-    /// (settings 列索引, 该列当前显示宽)。容差 ±7px；件数列右界
-    /// 不可拖返回 None。窄屏压缩时按压缩后显示宽命中，拖动增量
-    /// 直接加到 settings 宽（显示按压缩比例跟随，不再整段禁用）。
+    /// 十列实际显示宽（渲染/命中/高亮共用单一口径，见
+    /// table_col_widths）。
+    fn eff_table_widths(&self) -> [f64; 10] {
+        table_col_widths(
+            &self.eff_col_widths(),
+            self.eff_center_w(),
+            self.is_narrow(),
+            self.eff_show_source_col(),
+            self.settings.show_ref_col,
+            self.settings.show_note_col,
+            self.settings.note_col_width,
+        )
+    }
+
+    /// 表头列界命中：x 为表头覆盖层内坐标，返回 (settings 列索引,
+    /// 该列当前显示宽)。容差 ±7px。件数列固定宽不可拖；隐藏列
+    /// （宽 0，如引用列关时）列界与相邻列重合必须跳过，否则点
+    /// 工程量右界会误拖不可见的引用列；公式列右界靠与备注列
+    /// 互换宽度实现拖动，备注列隐藏时不可拖（无可互换对象）。
     fn col_boundary_at(&self, x: f64) -> Option<(usize, f64)> {
-        let actual = table_actual_col_widths(&self.eff_col_widths());
+        let widths = self.eff_table_widths();
         let mut acc = 0.0;
-        for (pos, w) in actual.iter().enumerate() {
+        for (pos, w) in widths.iter().take(7).enumerate() {
             acc += w;
-            if (x - acc).abs() <= 7.0 {
-                return COL_POS_TO_SETTINGS[pos].map(|idx| (idx, actual[pos]));
+            if *w <= 0.0 || (x - acc).abs() > 7.0 {
+                continue;
             }
+            let idx = COL_POS_TO_SETTINGS[pos]?;
+            if idx == 2 && !self.settings.show_note_col {
+                return None;
+            }
+            return Some((idx, *w));
         }
         None
     }
 
-    /// beta.31 拖宽实时应用：精确跟随光标（1px 取整），不再 4px
-    /// 量化+≥4px 阈值——旧版默认宽 78/86/82 不是 4 的倍数，
-    /// 量化后与现宽差恒为 2px 不达阈值，小幅拖动完全不动、
-    /// 拖过头才跳 6px，是「不跟手/无显示」的直接原因。
+    /// 拖宽实时应用：精确跟随光标（1px 取整）。固定列改 settings
+    /// 宽、公式列剩余宽自动吸收，列界与光标 1:1；窄屏压缩时按
+    /// 当前压缩比反算 settings 宽，使显示宽仍跟随光标（旧版增量
+    /// 直接加 settings，显示只动压缩比倍、明显不跟手）。公式列
+    /// 本身是剩余宽无 settings 宽可改，拖其右界改为与备注列互换
+    /// 宽度（右拖公式变宽、备注变窄，备注 80~420 钳制），列界
+    /// 同样跟随光标。
     fn apply_col_drag_to(&mut self, x: f64) {
-        if let Some((idx, start_x, start_w)) = self.col_drag {
-            let w = (start_w + (x - start_x))
-                .clamp(COL_DRAG_MIN_W[idx], COL_DRAG_MAX_W[idx])
+        let Some((idx, start_x, start_w)) = self.col_drag else {
+            return;
+        };
+        let desired = start_w + (x - start_x);
+        if idx == 2 {
+            // 公式列：备注宽 = 总宽-预留-其余固定列-期望公式宽
+            let widths = self.eff_table_widths();
+            let fixed_excl: f64 = widths.iter().sum::<f64>() - widths[2] - widths[9];
+            let note_w = (self.eff_center_w() - TABLE_SCROLL_RESERVE - fixed_excl - desired)
+                .clamp(NOTE_COL_MIN_W, NOTE_COL_MAX_W)
                 .round();
-            if (w - self.settings.col_widths[idx]).abs() >= 0.5 {
-                self.settings.col_widths[idx] = w;
+            if (note_w - self.settings.note_col_width).abs() >= 0.5 {
+                self.settings.note_col_width = note_w;
             }
+            return;
+        }
+        let desired = desired.clamp(COL_DRAG_MIN_W[idx], COL_DRAG_MAX_W[idx]);
+        let eff = self.eff_col_widths()[idx];
+        let cur = self.settings.col_widths[idx];
+        // 压缩比反算：eff = min + (cur-min)*factor 时，
+        // cur_new = min + (desired-min)/factor
+        let w = if eff < cur - 0.5 && cur > COL_DRAG_MIN_W[idx] + 0.5 {
+            let factor = (eff - COL_DRAG_MIN_W[idx]) / (cur - COL_DRAG_MIN_W[idx]);
+            if factor > 0.05 {
+                COL_DRAG_MIN_W[idx] + (desired - COL_DRAG_MIN_W[idx]) / factor
+            } else {
+                desired
+            }
+        } else {
+            desired
+        }
+        .clamp(COL_DRAG_MIN_W[idx], COL_DRAG_MAX_W[idx])
+        .round();
+        if (w - self.settings.col_widths[idx]).abs() >= 0.5 {
+            self.settings.col_widths[idx] = w;
         }
     }
 
@@ -3850,22 +4022,29 @@ impl GcspApp {
         self.status_text = status;
     }
 
-    /// 画布显示宽 effective：评审顺序4 工具栏合并后画布放大——默认
-    /// 960（档位 800/960/1120），窄屏按中央区画布列份额收缩（下限
-    /// 460），且按窗口客户区高钳制（扣顶栏/工具栏/状态栏约 330 DIP）
-    /// 防画布底边溢出。指针反算/拖拽/滚轮/渲染必须共用此值。
+    /// 画布显示宽 effective（beta.36 填满视窗）：默认按画布列
+    /// 份额填满（宽屏列比例 1.9:1、窄屏 2.3:1，扣列间距 6 与
+    /// 画布卡内衬 12），不再固定 960 档位——大窗口下列宽/行高
+    /// 远大于 960x600，固定尺寸四周一大圈黑边。高度按客户区高
+    /// 扣顶栏/步骤工具栏/状态栏等约 250 DIP 钳制防底边溢出
+    /// （旧扣 330 过保守，纵向也留黑边）。cad_canvas_w 非 0 时
+    /// 为用户选的上限档位（800/960/1120），0=填满。指针反算/
+    /// 拖拽/滚轮/渲染共用此值，逻辑渲染仍 960x600 等比缩放。
     fn eff_canvas_w(&self) -> f64 {
-        let mut w = self.cad_canvas_w;
-        if self.is_narrow() {
-            // 窄屏画布列与右栏比例 2.3:1（view 中同步），扣卡片内衬 12
-            let share = self.eff_center_w() * (2.3 / 3.3) - 12.0;
-            w = share.clamp(460.0, self.cad_canvas_w);
+        let ratio = if self.is_narrow() {
+            2.3 / 3.3
+        } else {
+            1.9 / 2.9
+        };
+        let mut w = (self.eff_center_w() - 6.0) * ratio - 12.0;
+        if self.cad_canvas_w > 0.0 {
+            w = w.min(self.cad_canvas_w);
         }
         if self.client_size_dip.1 > 0.0 {
-            let by_h = (self.client_size_dip.1 - 330.0).max(287.5) / 0.625;
-            w = w.min(by_h).max(460.0);
+            let by_h = (self.client_size_dip.1 - 250.0).max(287.5) / 0.625;
+            w = w.min(by_h);
         }
-        w
+        w.max(460.0)
     }
 
     fn cad_render_options(&self) -> CadRenderOptions {
@@ -6412,7 +6591,7 @@ impl Component for GcspApp {
             cad_highlight_layer: None,
             cad_focus_bounds: None,
             cad_selected_region: None,
-            cad_canvas_w: 960.0,
+            cad_canvas_w: 0.0, // beta.36 0=填满画布列
             cad_zoom: 1.0,
             cad_pan_x: 0.0,
             cad_pan_y: 0.0,
@@ -8389,19 +8568,21 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::CadCycleCanvasSize => {
+                // beta.36 档位循环：填满(0) → 800 → 960 → 1120 → 填满
                 self.cad_canvas_w = match self.cad_canvas_w as i32 {
+                    0 => 800.0,
                     800 => 960.0,
                     960 => 1120.0,
-                    _ => 800.0,
+                    _ => 0.0,
                 };
                 self.status_text = format!(
-                    "画布显示宽度 {}px{}（点击图纸编号可选中闭合环）",
-                    self.eff_canvas_w() as i32,
-                    if self.is_narrow() {
-                        "（窄屏按可用空间收缩，拉宽恢复所选宽度）"
+                    "画布{}，实际显示宽度 {}px（点击图纸编号可选中闭合环）",
+                    if self.cad_canvas_w > 0.0 {
+                        format!("上限 {}px", self.cad_canvas_w as i32)
                     } else {
-                        ""
-                    }
+                        "填满视窗".into()
+                    },
+                    self.eff_canvas_w() as i32,
                 );
             }
             AppMsg::CadCanvasClicked(sx, sy) => {
@@ -10303,19 +10484,10 @@ impl Component for GcspApp {
         let d = self.doc.total_decimals;
         // 旧设置文件里可能存了低于下限的行高，渲染时再钳制一次防压缩重叠
         let row_h = self.settings.row_height.clamp(MIN_ROW_H, MAX_ROW_H);
-        let show_source_col = self.settings.show_source_col
-            && self
-                .doc
-                .rows
-                .iter()
-                .any(|r| r.source_measurement_id.is_some());
-        let cols = dynamic_table_cols(
-            &self.eff_col_widths(),
-            narrow,
-            show_source_col,
-            self.settings.show_ref_col,
-            self.settings.show_note_col,
-        );
+        let show_source_col = self.eff_show_source_col();
+        // beta.36 十列像素宽单一口径（公式剩余宽/隐藏列 0/滚动条
+        // 预留），与列界命中、高亮竖线共用 eff_table_widths
+        let cols = dynamic_table_cols(&self.eff_table_widths());
         let handle_col = |id: u8| {
             if self.active_drag_edge == id {
                 pal.sel_bar
@@ -11410,19 +11582,14 @@ impl Component for GcspApp {
                 let col_active_idx = self.col_drag.map(|(i, _, _)| i).or(self.col_hover);
                 let col_highlight: View = match col_active_idx {
                     Some(idx) => {
-                        let actual = table_actual_col_widths(&self.eff_col_widths());
-                        let boundary_x: f64 = actual
+                        // beta.36 高亮竖线与渲染/命中同口径十列宽
+                        // （含公式剩余宽、隐藏列 0），竖线压在真实列界上
+                        let widths = self.eff_table_widths();
+                        let pos = COL_POS_TO_SETTINGS
                             .iter()
-                            .enumerate()
-                            .take_while(|(pos, _)| {
-                                COL_POS_TO_SETTINGS[*pos] != Some(idx)
-                            })
-                            .map(|(_, w)| *w)
-                            .sum::<f64>()
-                            + actual[COL_POS_TO_SETTINGS
-                                .iter()
-                                .position(|m| *m == Some(idx))
-                                .unwrap_or(0)];
+                            .position(|m| *m == Some(idx))
+                            .unwrap_or(0);
+                        let boundary_x: f64 = widths[..=pos].iter().sum();
                         let line_w = if self.col_drag.is_some() { 3.0 } else { 2.0 };
                         Border::new()
                             .background(Brush::Solid(pal.sel_bar))
@@ -11635,12 +11802,6 @@ impl Component for GcspApp {
                             note_diff_display(&row.note)
                         };
                         let row_status = row.effective_review_status(ev.subtotal.is_err());
-                        let status_txt = format!("{}{}", if row.locked { "🔒" } else { "" }, row_status.label());
-                        let status_fg = match row_status {
-                            ReviewStatus::Error | ReviewStatus::ManualOverride => pal.warn,
-                            ReviewStatus::Verified => pal.text_acc,
-                            _ => pal.text_mut,
-                        };
                         let source_txt = row_source_short(row);
                         if is_sel {
                             let eg = Grid::new().columns(cols).children((
@@ -11658,7 +11819,10 @@ impl Component for GcspApp {
                                         .on_click(context.message(AppMsg::LocateRowSource(idx))),
                                     Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
                                 )),
-                                lined_cell(8, &status_txt, status_fg, HorizontalAlignment::Center, pal.grid_line, true),
+                                Grid::new().grid_column(8).children((
+                                    status_lamp_view(row_status, row.locked),
+                                    Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
+                                )),
                                 themed_text_box(&pal).placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(9),
                             ));
                             let sel_h = row_h.max(38.0);
@@ -11683,7 +11847,7 @@ impl Component for GcspApp {
                                 Grid::new().grid_column(8).children((
                                     Button::new().padding(Thickness::uniform(0.0)).horizontal_alignment(HorizontalAlignment::Stretch)
                                         .background(Brush::Solid(Color::transparent()))
-                                        .content(btn_txt_small(&status_txt, status_fg))
+                                        .content(status_lamp_view(row_status, row.locked))
                                         .on_click(context.message(AppMsg::SetRowReviewStatus(idx,
                                             if row.review_status == ReviewStatus::Verified { ReviewStatus::Pending } else { ReviewStatus::Verified }))),
                                     Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
@@ -12219,7 +12383,7 @@ impl Component for GcspApp {
                                 }
                                 push_btn(&mut btns, "适应".into(), false, AppMsg::CadFitAdapt);
                                 push_btn(&mut btns, "全图".into(), false, AppMsg::CadShowFullBounds);
-                                push_btn(&mut btns, format!("画布{}px", eff_canvas_w as i32), false, AppMsg::CadCycleCanvasSize);
+                                push_btn(&mut btns, if self.cad_canvas_w > 0.0 { format!("画布≤{}px", self.cad_canvas_w as i32) } else { "画布填满".into() }, false, AppMsg::CadCycleCanvasSize);
                                 push_btn(&mut btns, "批量导入".into(), false, AppMsg::PickImportCadBatch);
                                 push_btn(&mut btns, if narrow { "重新导入".into() } else { "重新导入(差异对比)".into() }, false, AppMsg::PickReimportCad);
                                 btns.push(TextBlock::new().text(format!("单位:{}{}", cad.unit_label,
@@ -12519,6 +12683,8 @@ impl Component for GcspApp {
                     let key_cb = context.callback(|a: CadKeyAction| AppMsg::CadKey(a));
                     let canvas_click = Border::new()
                         .width(cv_w).height(cv_h)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .background(Brush::Solid(Color::argb(255, 22, 26, 34)))
                         .content(preview_view)
                         .is_tab_stop(true)

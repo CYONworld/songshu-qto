@@ -383,6 +383,10 @@ pub struct AppSettings {
     pub show_source_col: bool,
     #[serde(default = "def_true")]
     pub show_note_col: bool,
+    /// beta.36 备注列宽（拖公式列右界时与备注列互换宽度写入）；
+    /// 0=自动（宽屏 160/窄屏 110），旧设置无此字段默认 0。
+    #[serde(default)]
+    pub note_col_width: f64,
     /// beta.9 拖拽预览线：true=拖分隔条时内容区冻结、只显示预览线
     /// 目标值，松手才应用布局；false=beta.8 实时跟随。旧设置文件
     /// 无此字段时默认 true。
@@ -407,6 +411,7 @@ impl Default for AppSettings {
             show_ref_col: true,
             show_source_col: true,
             show_note_col: true,
+            note_col_width: 0.0,
             drag_preview_line: true,
         }
     }
@@ -436,6 +441,10 @@ pub fn load_settings() -> AppSettings {
     let col_maxs = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];
     for i in 0..6 {
         cfg.col_widths[i] = cfg.col_widths[i].clamp(col_mins[i], col_maxs[i]);
+    }
+    // beta.36 备注列宽：0=自动，非 0 钳到拖宽范围
+    if cfg.note_col_width > 0.0 {
+        cfg.note_col_width = cfg.note_col_width.clamp(80.0, 420.0);
     }
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
     sync_layout_snapshot(&cfg, false);
