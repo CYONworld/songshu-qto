@@ -54,7 +54,9 @@ impl AssignKind {
     }
     pub fn from_label(label: &str) -> Self {
         match label.trim() {
-            "墙体" | "墙" => Self::Wall,
+            // beta.32：砖砌体墙别名与 classify_layer_category 同步
+            "墙体" | "墙" | "砖墙" | "砖砌体" | "砌体墙" | "砌体" | "填充墙" | "隔墙" | "内墙"
+            | "外墙" => Self::Wall,
             "混凝土墙" | "剪力墙" => Self::ConcreteWall,
             "柱子" | "柱" => Self::Column,
             "门窗" | "门" | "窗" => Self::DoorWindow,
@@ -91,6 +93,9 @@ pub struct LayerAssignment {
 /// 按名称预选指认类别：图层名分类（墙/柱/梁/门窗）优先，
 /// 轴线/标注→Ignore，家具/楼梯等非结构→Furniture，其余 Other；
 /// 图块名另按命名惯例（M0921→门窗、KZ1→柱，见 geometry）。
+/// beta.32：砖/砌体/填充墙/隔墙/内墙/外墙经
+/// `classify_layer_category` 预选 Wall（纯填充仍 Ignore），
+/// 混凝土墙仍预选 ConcreteWall，与分类口径同步。
 fn preselect_kind(name: &str, is_block: bool) -> AssignKind {
     if is_block {
         match block_name_kind(name) {
@@ -288,6 +293,58 @@ mod tests {
         assert!(pre.iter().all(|a| !a.confirmed));
         assert_eq!(AssignKind::Wall.label(), "墙体");
         assert_eq!(AssignKind::Furniture.label(), "家具");
+    }
+
+    #[test]
+    fn preselect_brick_masonry_walls_beta32() {
+        // beta.32 预选同步：砖/砌体/填充墙/隔墙/内墙/外墙→Wall，
+        // 混凝土墙仍 ConcreteWall，纯填充仍 Ignore
+        let mut doc = make_doc();
+        for (i, name) in [
+            "砖墙",
+            "砖砌体",
+            "砌体",
+            "填充墙",
+            "隔墙",
+            "内墙",
+            "外墙",
+            "混凝土填充墙",
+            "剪力墙",
+            "填充",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 10000.0 + i as f64 * 1000.0;
+            doc.primitives.push(line(name, 0.0, y, 3600.0, y));
+            doc.primitives
+                .push(line(name, 0.0, y + 240.0, 3600.0, y + 240.0));
+        }
+        let pre = preselect_assignments(&doc);
+        let get = |name: &str| {
+            pre.iter()
+                .find(|a| a.name == name && !a.is_block)
+                .unwrap_or_else(|| panic!("缺 {name}: {pre:?}"))
+                .kind
+        };
+        for name in ["砖墙", "砖砌体", "砌体", "填充墙", "隔墙", "内墙", "外墙"] {
+            assert_eq!(get(name), AssignKind::Wall, "{name}");
+        }
+        assert_eq!(get("混凝土填充墙"), AssignKind::ConcreteWall);
+        assert_eq!(get("剪力墙"), AssignKind::ConcreteWall);
+        assert_eq!(get("填充"), AssignKind::Ignore);
+        // 标签别名同步
+        for label in ["砖墙", "砌体墙", "填充墙", "隔墙", "内墙", "外墙"] {
+            assert_eq!(AssignKind::from_label(label), AssignKind::Wall, "{label}");
+        }
+        // 填充墙双线几何可识别为墙候选且非混凝土墙（未被填充排除）
+        let cands = detect_geometry_candidates(&doc);
+        let fill_wall: Vec<_> = cands
+            .iter()
+            .filter(|c| c.kind == GeoKind::Wall && c.layer == "填充墙")
+            .collect();
+        assert_eq!(fill_wall.len(), 1, "{cands:?}");
+        assert!(!fill_wall[0].is_concrete_wall);
     }
 
     #[test]

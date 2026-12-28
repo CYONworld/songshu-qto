@@ -24,8 +24,14 @@
 //!   图层（AXIS/GRID/DOTE/图框/边框/BORDER 等）不判墙。
 //! - 柱：闭合四边形/矩形环（边长 0.2–1.5m）、四条直线围成的矩形、
 //!   直径 0.2–1.5m 的圆、以及同尺寸范围的闭合环（ClosedRegionItem）。
-//!   家具/楼梯等明确非结构图层上的矩形不判柱；图层未知（未吻合柱
-//!   图层）时柱置信度封顶 0.55，默认不勾选，柱图层上正常高置信。
+//!   家具/楼梯等明确非结构图层上的矩形不判柱；剪力墙/混凝土墙/
+//!   砖墙等墙图层（分类 `Wall`/`ConcreteWall` 且无柱图层）上的
+//!   矩形/长条不判柱，长条（长 ≥0.6m、短边 ≤0.6m、长宽比 ≥1.5）
+//!   改判墙（剪力墙层即混凝土墙），方矩形只抑制不另报；细长条
+//!   （短边 ≤0.401m、长宽比 ≥3）即使图层未知也判墙不判柱。
+//!   柱图层上的短矩形正常判柱。图层未知（未吻合柱图层）时柱
+//!   置信度封顶 0.55，默认不勾选，柱图层上正常高置信。墙/柱候选
+//!   同位置重叠时按图层类别取舍（见 `suppress_cross_kind`）。
 //! - 门：半径 0.6–1.5m 的弧（扫掠角 45°–135°）+ 一端连在弧心（门铰）
 //!   且长度 ≈ 半径的门扇直线；`center` 取门铰（弧心）。
 //! - 窗：≥3 条平行短线（长 0.5–3.2m、相邻间距 0.025–0.25m、总跨度
@@ -232,6 +238,102 @@ pub fn geo_group_key_title(c: &GeoCandidate) -> (String, String) {
         format!("{order}|{cat}|{}|{size}", c.layer),
         format!("{cat}·[{}]·{size}", c.layer),
     )
+}
+
+/// 画布拾取（beta.32）：在图纸原始坐标 `(wx, wy)` 附近
+/// `max_dist`（同为图纸原始坐标单位，如 mm 图即 mm）内就近
+/// 选一个候选，返回其在 `cands` 中的下标；无候选在范围内
+/// （含空切片、`max_dist < 0` 或坐标非有限）返回 `None`。
+/// `max_dist` 为含界（距离恰等于 `max_dist` 命中）。
+///
+/// 距离口径（与 `center`/`bounds`/`endpoints` 同坐标系）：
+/// - 有 `endpoints`：点到中心线段的距离（投影钳制到段内，
+///   退化为一点时即点距）——长墙点击其任意处都近，不被
+///   中心距误导；
+/// - 无 `endpoints`（柱/图块名候选/旧数据）：点到 `bounds`
+///   矩形的距离（框内为 0，`bounds` 反转时先归一）；
+///   `bounds` 退化为一点或非有限时改用点到 `center` 的距离。
+///
+/// 同距（容差 `1e-9` 相对量级内）时墙（`GeoKind::Wall`，
+/// 含混凝土墙）优先于柱/门/窗——洞口与墙段重叠处点击
+/// 先拾墙；仍同距则中心距近者优先，再同则下标小者优先，
+/// 结果确定。明显更近的非墙候选仍胜过较远的墙。
+pub fn nearest_geo_candidate(
+    cands: &[GeoCandidate],
+    wx: f64,
+    wy: f64,
+    max_dist: f64,
+) -> Option<usize> {
+    if !wx.is_finite() || !wy.is_finite() || !(max_dist >= 0.0) {
+        return None;
+    }
+    // 点到线段距离（投影参数钳制 [0,1]）
+    let seg_dist = |a: (f64, f64), b: (f64, f64)| -> f64 {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((wx - a.0) * dx + (wy - a.1) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (wx - (a.0 + t * dx)).hypot(wy - (a.1 + t * dy))
+    };
+    let cand_dist = |c: &GeoCandidate| -> f64 {
+        if let Some((a, b)) = c.endpoints
+            && a.0.is_finite()
+            && a.1.is_finite()
+            && b.0.is_finite()
+            && b.1.is_finite()
+        {
+            return seg_dist(a, b);
+        }
+        let (x0, y0, x1, y1) = c.bounds;
+        if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+            let (min_x, max_x) = (x0.min(x1), x0.max(x1));
+            let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+            if max_x > min_x || max_y > min_y {
+                let dx = (min_x - wx).max(wx - max_x).max(0.0);
+                let dy = (min_y - wy).max(wy - max_y).max(0.0);
+                return dx.hypot(dy);
+            }
+        }
+        (wx - c.center.0).hypot(wy - c.center.1)
+    };
+
+    // (下标, 距离, 中心距)
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (i, c) in cands.iter().enumerate() {
+        let d = cand_dist(c);
+        if !d.is_finite() || d > max_dist {
+            continue;
+        }
+        let center_d = (wx - c.center.0).hypot(wy - c.center.1);
+        let center_d = if center_d.is_finite() {
+            center_d
+        } else {
+            f64::INFINITY
+        };
+        let replace = match best {
+            None => true,
+            Some((bi, bd, bcd)) => {
+                let tol = 1e-9 * bd.max(d).max(1.0);
+                if d < bd - tol {
+                    true
+                } else if d > bd + tol {
+                    false
+                } else {
+                    // 同距：墙优先，其次中心距，再下标（迭代序天然小者先）
+                    let wall = c.kind == GeoKind::Wall;
+                    let best_wall = cands[bi].kind == GeoKind::Wall;
+                    (wall && !best_wall) || (wall == best_wall && center_d < bcd - tol)
+                }
+            }
+        };
+        if replace {
+            best = Some((i, d, center_d));
+        }
+    }
+    best.map(|(i, _, _)| i)
 }
 
 /// 解析门窗规格编号：字母前缀（末字母 M=门 / C=窗，如 M、FM、C、TC；
@@ -454,6 +556,32 @@ pub(crate) fn is_nonstructural_layer(layer_name: &str) -> bool {
     ]
     .iter()
     .any(|k| up.contains(k))
+}
+
+/// 墙图层否决判柱：来源图层中有墙类（普通墙/混凝土墙，含
+/// 剪力墙/砖墙）且无一柱图层时，矩形/长条/圆不判柱——剪力墙
+/// 肢、砖墙垛与柱截面几何同形，图层是唯一区分证据；任一来源
+/// 是柱图层时以柱图层为准（异形柱/构造柱可与墙线同图元组）。
+fn wall_layer_vetoes_column(layers: &[&str]) -> bool {
+    layers.iter().any(|l| classify_layer_category(l).is_wall())
+        && !layers
+            .iter()
+            .any(|l| classify_layer_category(l) == ComponentCategory::Column)
+}
+
+/// 细长墙肢条：短边在墙厚范围（≤0.401m）、长 ≥0.6m、长宽比
+/// ≥3。图层未知时也判墙不判柱（200mm 厚 800 长的矩形是墙肢，
+/// 不是 800×200 的柱）；柱图层上不适用（异形柱以图层为准）。
+fn is_elongated_wall_strip(long_m: f64, short_m: f64) -> bool {
+    short_m > 0.0 && short_m <= 0.401 && long_m >= 0.6 && long_m / short_m >= 3.0
+}
+
+/// 墙图层上的长条矩形是否改判墙：长 ≥0.6m、短边（墙厚）
+/// ≤0.6m（厚剪力墙可达 500–600mm）、长宽比 ≥1.5。方矩形
+/// （如砖墙层 500×500）不改判墙，只抑制判柱，避免把墙垛
+/// 冒充一段 500 厚墙进墙网络。
+fn is_wall_layer_strip(long_m: f64, short_m: f64) -> bool {
+    (0.08..=0.6).contains(&short_m) && long_m >= 0.6 && long_m / short_m >= 1.5
 }
 
 /// 置信度分组（界面分组展示/默认勾选策略用）：
@@ -1447,6 +1575,9 @@ impl<'a> EndpointIndex<'a> {
 }
 
 /// 柱：四条直线围成的矩形（对边平行等长对齐 + 两端有封口线段）。
+/// 墙图层（剪力墙/砖墙等、无柱图层）上的矩形不判柱：长条改判
+/// 墙（与平行双线墙候选同位置，由合并/去重收敛为一条），
+/// 方矩形直接抑制；细长墙肢条图层未知时也不判柱，交双线判墙。
 fn detect_columns_from_lines(
     segs: &[Seg],
     pairs: &[PairInfo],
@@ -1466,19 +1597,22 @@ fn detect_columns_from_lines(
         }
         let avg_len = (si.len + sj.len) / 2.0;
         let (long, short) = (avg_len.max(p.spacing), avg_len.min(p.spacing));
-        let on_column_layer = [si.layer.as_str(), sj.layer.as_str()]
+        let layers = [si.layer.as_str(), sj.layer.as_str()];
+        let on_column_layer = layers
             .iter()
             .any(|l| classify_layer_category(l) == ComponentCategory::Column);
         // 家具/楼梯等非结构图层上的矩形（如 1.2×0.6 桌子）不判柱
-        if !on_column_layer
-            && [si.layer.as_str(), sj.layer.as_str()]
-                .iter()
-                .any(|l| is_nonstructural_layer(l))
-        {
+        if !on_column_layer && layers.iter().any(|l| is_nonstructural_layer(l)) {
             continue;
         }
-        // 细长矩形（短边≤0.4、长边≥0.9、长宽比≥3）更像墙肢/窗框，交给墙/窗判读
-        if !on_column_layer && short <= 0.4 && long >= 0.9 && long / short >= 3.0 {
+        // 墙图层矩形不判柱（剪力墙肢/砖墙垛与柱同形，以图层为准）
+        let wall_veto = wall_layer_vetoes_column(&layers);
+        if wall_veto && !is_wall_layer_strip(long, short) {
+            continue; // 方矩形：只抑制，不另报墙
+        }
+        // 细长墙肢条（短边≤0.401、长≥0.6、长宽比≥3）交给双线判墙；
+        // 墙图层长条已在上面放行到改判墙分支，不在此拦截
+        if !on_column_layer && !wall_veto && is_elongated_wall_strip(long, short) {
             continue;
         }
         // 两端封口：对应端点之间须有连接线段
@@ -1501,6 +1635,35 @@ fn detect_columns_from_lines(
             corners.iter().map(|c| c.0).sum::<f64>() / 4.0,
             corners.iter().map(|c| c.1).sum::<f64>() / 4.0,
         );
+        if wall_veto {
+            // 墙图层长条改判墙：长边方向为中心线方向（线长为长边时
+            // 沿线对方向，间距为长边时沿法向），短边即墙厚
+            let long_dir = if avg_len >= p.spacing {
+                p.dir
+            } else {
+                p.normal
+            };
+            let (ep_a, ep_b) = axis_endpoints(center, long_dir, long);
+            out.push(
+                make_candidate(
+                    GeoKind::Wall,
+                    0.72 + wall_thickness_adj_on(short, true),
+                    center,
+                    bounds_of(&corners),
+                    long,
+                    short,
+                    avg_len * p.spacing,
+                    format!("墙体·矩形环 长{long:.2}m 厚{:.0}mm", short * 1000.0),
+                    &layers,
+                    scale,
+                )
+                .with_endpoints_m(ep_a, ep_b, scale)
+                .with_block_instance(same_block_instance(
+                    [si.block_instance, sj.block_instance].into_iter(),
+                )),
+            );
+            continue;
+        }
         out.push(
             make_candidate(
                 GeoKind::Column,
@@ -1511,7 +1674,7 @@ fn detect_columns_from_lines(
                 short,
                 avg_len * p.spacing,
                 format!("柱·矩形环 {:.2}×{:.2}m", long, short),
-                &[si.layer.as_str(), sj.layer.as_str()],
+                &layers,
                 scale,
             )
             .with_block_instance(same_block_instance(
@@ -1579,13 +1742,15 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                     continue;
                 }
                 let d = 2.0 * r * scale;
-                // 圆柱：直径 0.2–1.5m；明确是梁/门窗图层的圆不判柱；
-                // 家具/楼梯等非结构图层上的圆（圆桌等）也不判柱
+                // 圆柱：直径 0.2–1.5m；明确是梁/门窗/墙图层的圆不判柱
+                // （墙层圆多为洞口/筒体轮廓）；家具/楼梯等非结构图层
+                // 上的圆（圆桌等）也不判柱
                 if !(0.2..=1.5).contains(&d)
                     || matches!(
                         classify_layer_category(layer),
                         ComponentCategory::Beam | ComponentCategory::DoorWindow
                     )
+                    || classify_layer_category(layer).is_wall()
                     || (is_nonstructural_layer(layer)
                         && classify_layer_category(layer) != ComponentCategory::Column)
                 {
@@ -1635,6 +1800,9 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                     ring.iter().map(|p| p.1).sum::<f64>() / ring.len() as f64,
                 );
                 let on_column_layer = classify_layer_category(layer) == ComponentCategory::Column;
+                // 墙图层（剪力墙/砖墙等）矩形不判柱：长条改判墙，
+                // 方矩形抑制（见 is_wall_layer_strip）
+                let on_wall_layer = classify_layer_category(layer).is_wall();
                 // 家具/楼梯等非结构图层上的矩形不判柱（细长环判墙时
                 // 经非结构扣分默认不勾选，见 apply_layer_boost）
                 let nonstructural = is_nonstructural_layer(layer) && !on_column_layer;
@@ -1656,11 +1824,15 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                         let cos = dot(v1, v2) / (dot(v1, v1).sqrt() * dot(v2, v2).sqrt()).max(1e-9);
                         cos.abs() < 0.26 // 内角 75°–105°
                     });
-                    // 短边即墙厚，与双线配对同口径含 1mm 容差（名义
-                    // 100/400mm 环的浮点短边可略越界，同步放宽防漏判）
-                    let thin_wall = (0.099..=0.401).contains(&short)
-                        && long >= 0.6
-                        && (long > 1.5 || (long >= 0.9 && long / short >= 3.0));
+                    // 判墙长条：细长墙肢条（短边即墙厚，与双线配对同
+                    // 口径含 1mm 容差，名义 100/400mm 环的浮点短边可
+                    // 略越界）图层未知也判墙；墙图层上放宽到长宽比
+                    // ≥1.5、墙厚 ≤0.6m（1000×400 剪力墙肢、600×370
+                    // 砖墙段不再误判柱）
+                    let wall_strip = rightish
+                        && ((0.099..=0.401).contains(&short)
+                            && is_elongated_wall_strip(long, short)
+                            || (on_wall_layer && is_wall_layer_strip(long, short)));
                     if on_column_layer && (0.15..=2.0).contains(&a) && (0.15..=2.0).contains(&b) {
                         out.push(
                             make_candidate(
@@ -1677,7 +1849,7 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                             )
                             .with_block_instance(*block_instance),
                         );
-                    } else if thin_wall && rightish {
+                    } else if wall_strip {
                         // 中心线方向取长边方向（a 边为 ring[0]->ring[1]，
                         // b 边为 ring[1]->ring[2]）
                         let long_vec = if a >= b {
@@ -1709,7 +1881,10 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                             .with_endpoints_m(ep_a, ep_b, scale)
                             .with_block_instance(*block_instance),
                         );
-                    } else if !nonstructural && (0.2..=1.5).contains(&a) && (0.2..=1.5).contains(&b)
+                    } else if !nonstructural
+                        && !on_wall_layer
+                        && (0.2..=1.5).contains(&a)
+                        && (0.2..=1.5).contains(&b)
                     {
                         out.push(
                             make_candidate(
@@ -1753,6 +1928,7 @@ fn detect_columns_and_rings(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> 
                             .with_block_instance(*block_instance),
                         );
                     } else if !nonstructural
+                        && !on_wall_layer
                         && (0.2..=1.5).contains(&w)
                         && (0.2..=1.5).contains(&h)
                         && fill >= 0.85
@@ -1928,9 +2104,12 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                     )
                     .with_block_instance(region.block_instance),
                 );
-            } else if (0.08..=0.45).contains(&short)
+            } else if ((0.08..=0.45).contains(&short)
                 && long >= 0.6
-                && (fill >= 0.8 || (cat.is_wall() && fill >= 0.55))
+                && (fill >= 0.8 || (cat.is_wall() && fill >= 0.55)))
+                // 墙图层厚长条（墙厚 0.45–0.6m、长宽比 ≥1.5、近矩形
+                // 填充）同样判墙，不落入下面的通用判柱
+                || (cat.is_wall() && is_wall_layer_strip(long, short) && fill >= 0.8)
             {
                 // 细长闭合环：墙肢（门窗图层的细长环交给门窗判读，不判墙）
                 if cat != ComponentCategory::DoorWindow {
@@ -1959,10 +2138,12 @@ fn detect_from_closed_regions(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate
                     );
                 }
             } else if !nonstructural
+                && !cat.is_wall()
                 && (0.2..=1.5).contains(&w)
                 && (0.2..=1.5).contains(&h)
                 && fill >= 0.75
             {
+                // 墙图层闭合环（剪力墙/砖墙方环等）不判柱，见上墙分支
                 out.push(
                     make_candidate(
                         GeoKind::Column,
@@ -2195,42 +2376,123 @@ fn detect_from_blocks(doc: &CadDocument, scale: f64) -> Vec<GeoCandidate> {
 
 // ---------- 合并：跨类抑制 + 同类去重 ----------
 
-/// 跨类抑制：落在柱/窗 bounds 内且长度不超出其范围的墙候选多半是
-/// 柱边/窗框线，删除；与窗高度重合的柱候选多半是窗框矩形，删除。
+/// 跨类抑制：同位置重叠的墙/柱候选按图层类别取舍，只留一类，
+/// 防同一矩形既计混凝土墙又计柱（剪力墙肢误判柱的根源之一：
+/// 旧逻辑无条件删墙留柱）。
+/// - 墙在墙图层（剪力墙/砖墙等）、柱不在柱图层：留墙删柱；
+/// - 柱在柱图层、墙不在墙图层：留柱删墙（柱边双线不报墙）；
+/// - 两者图层都吻合或都不吻合：先看反证（柱候选源自墙图层
+///   则留墙，反之留柱），再以长宽比裁决——细长条（比 ≥3、
+///   短边 ≤0.401m）留墙；都吻合时长宽比 ≥2.5 也留墙，其余
+///   紧凑矩形留柱。
+/// 重叠口径：墙中心落在柱 bounds 内且墙长不超出柱长 15%+50mm，
+/// 或两者 bounds IoU >0.5。长墙端部/中部嵌柱时墙长远超柱长、
+/// IoU 低，不触发取舍，两者都保留（墙柱重叠体积由墙网络扣减）。
+/// 窗口径不变：落在窗 bounds 内的墙候选多半是窗框线，删除；
+/// 与窗高度重合的柱候选多半是窗框矩形，删除。
 fn suppress_cross_kind(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> {
-    let bounds_m = |c: &GeoCandidate| {
+    // (类别, 图层分类, bounds 米制, 中心米制, 长, 宽)
+    type Snap = (
+        GeoKind,
+        ComponentCategory,
+        (f64, f64, f64, f64),
+        Pt,
+        f64,
+        f64,
+    );
+    let snap = |c: &GeoCandidate| -> Snap {
         (
-            c.bounds.0 * scale,
-            c.bounds.1 * scale,
-            c.bounds.2 * scale,
-            c.bounds.3 * scale,
+            c.kind,
+            classify_layer_category(&c.layer),
+            (
+                c.bounds.0 * scale,
+                c.bounds.1 * scale,
+                c.bounds.2 * scale,
+                c.bounds.3 * scale,
+            ),
+            (c.center.0 * scale, c.center.1 * scale),
+            c.length_m,
+            c.width_m,
         )
     };
-    let others: Vec<(GeoKind, (f64, f64, f64, f64), f64)> = cands
+    let walls: Vec<Snap> = cands
         .iter()
-        .filter(|c| matches!(c.kind, GeoKind::Column | GeoKind::Window))
-        .map(|c| (c.kind, bounds_m(c), c.length_m))
+        .filter(|c| c.kind == GeoKind::Wall)
+        .map(snap)
         .collect();
+    let columns: Vec<Snap> = cands
+        .iter()
+        .filter(|c| c.kind == GeoKind::Column)
+        .map(snap)
+        .collect();
+    let windows: Vec<Snap> = cands
+        .iter()
+        .filter(|c| c.kind == GeoKind::Window)
+        .map(snap)
+        .collect();
+    // 墙/柱同位置重叠（见函数头口径）
+    let wall_col_overlap = |wall: &Snap, col: &Snap| {
+        let (wb, wc, wlen) = (wall.2, wall.3, wall.4);
+        let (cb, clen) = (col.2, col.4);
+        (wc.0 >= cb.0.min(cb.2) - 0.03
+            && wc.0 <= cb.0.max(cb.2) + 0.03
+            && wc.1 >= cb.1.min(cb.3) - 0.03
+            && wc.1 <= cb.1.max(cb.3) + 0.03
+            && wlen <= clen * 1.15 + 0.05)
+            || bounds_iou(wb, cb) > 0.5
+    };
+    // 重叠时墙是否胜出（true 删柱留墙，false 删墙留柱）
+    let wall_wins = |wall: &Snap, col: &Snap| {
+        let wall_match = wall.1.is_wall();
+        let col_match = col.1 == ComponentCategory::Column;
+        match (wall_match, col_match) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => {
+                // 反证：候选源自对方图层者落败
+                let col_on_wall_layer = col.1.is_wall();
+                let wall_on_col_layer = wall.1 == ComponentCategory::Column;
+                if col_on_wall_layer && !wall_on_col_layer {
+                    return true;
+                }
+                if wall_on_col_layer && !col_on_wall_layer {
+                    return false;
+                }
+                // 长宽比裁决：细长条是墙肢，紧凑矩形是柱
+                let (long, short) = (col.4.max(col.5), col.4.min(col.5));
+                is_elongated_wall_strip(long, short)
+                    || (wall_match && col_match && short > 0.0 && long / short >= 2.5)
+            }
+        }
+    };
     cands
         .into_iter()
-        .filter(|c| match c.kind {
-            GeoKind::Wall => {
-                let center_m = (c.center.0 * scale, c.center.1 * scale);
-                !others.iter().any(|(_, b, len)| {
-                    center_m.0 >= b.0 - 0.03
-                        && center_m.0 <= b.2 + 0.03
-                        && center_m.1 >= b.1 - 0.03
-                        && center_m.1 <= b.3 + 0.03
-                        && c.length_m <= len * 1.15 + 0.05
-                })
+        .filter(|c| {
+            let s = snap(c);
+            match c.kind {
+                GeoKind::Wall => {
+                    // 窗框线不报墙
+                    let in_window = windows.iter().any(|w| {
+                        s.3.0 >= w.2.0 - 0.03
+                            && s.3.0 <= w.2.2 + 0.03
+                            && s.3.1 >= w.2.1 - 0.03
+                            && s.3.1 <= w.2.3 + 0.03
+                            && s.4 <= w.4 * 1.15 + 0.05
+                    });
+                    !in_window
+                        && !columns
+                            .iter()
+                            .any(|col| wall_col_overlap(&s, col) && !wall_wins(&s, col))
+                }
+                GeoKind::Column => {
+                    let window_frame = windows.iter().any(|w| bounds_iou(s.2, w.2) > 0.5);
+                    !window_frame
+                        && !walls
+                            .iter()
+                            .any(|wall| wall_col_overlap(wall, &s) && wall_wins(wall, &s))
+                }
+                _ => true,
             }
-            GeoKind::Column => {
-                let b = bounds_m(c);
-                !others
-                    .iter()
-                    .any(|(kind, ob, _)| *kind == GeoKind::Window && bounds_iou(b, *ob) > 0.5)
-            }
-            _ => true,
         })
         .collect()
 }
@@ -3073,6 +3335,120 @@ mod tests {
     }
 
     #[test]
+    fn nearest_geo_candidate_picking_beta32() {
+        // endpoints 线段距离：长墙点击远离中心处仍就近命中，
+        // 不被中心距误导（墙中心 x=5000，点击 x=100）
+        let mut wall = cand(
+            GeoKind::Wall,
+            0.9,
+            (5000.0, 0.0),
+            (0.0, -120.0, 10000.0, 120.0),
+        );
+        wall.endpoints = Some(((0.0, 0.0), (10000.0, 0.0)));
+        let door = cand(
+            GeoKind::Door,
+            0.9,
+            (100.0, 500.0),
+            (0.0, 400.0, 200.0, 600.0),
+        );
+        let cands = vec![door.clone(), wall.clone()];
+        assert_eq!(nearest_geo_candidate(&cands, 100.0, 50.0, 1000.0), Some(1));
+        // 投影钳制段内：段外延长线方向距离按端点算（300），含界命中
+        let mut short_wall = wall.clone();
+        short_wall.endpoints = Some(((0.0, 0.0), (1000.0, 0.0)));
+        assert_eq!(
+            nearest_geo_candidate(&[short_wall.clone()], 1300.0, 0.0, 299.0),
+            None
+        );
+        assert_eq!(
+            nearest_geo_candidate(&[short_wall], 1300.0, 0.0, 300.0),
+            Some(0)
+        );
+        // 退化 endpoints（两端同点）按点距
+        let mut point_wall = wall.clone();
+        point_wall.endpoints = Some(((100.0, 100.0), (100.0, 100.0)));
+        assert_eq!(
+            nearest_geo_candidate(&[point_wall], 100.0, 180.0, 80.0),
+            Some(0)
+        );
+
+        // 无 endpoints：bounds 距离（框内 0、反转 bounds 归一），
+        // 明显更近的柱胜过较远的墙
+        let col = cand(
+            GeoKind::Column,
+            0.9,
+            (200.0, 200.0),
+            (400.0, 400.0, 0.0, 0.0),
+        );
+        let mut far_wall = wall.clone();
+        far_wall.endpoints = Some(((0.0, 1000.0), (10000.0, 1000.0)));
+        assert_eq!(
+            nearest_geo_candidate(&[far_wall, col.clone()], 10.0, 10.0, 500.0),
+            Some(1)
+        );
+        // bounds 退化为一点（旧数据）改用 center 距离，不按原点算
+        let old = cand(GeoKind::Door, 0.9, (1000.0, 0.0), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(nearest_geo_candidate(&[old], 1100.0, 0.0, 100.0), Some(0));
+
+        // 同距墙优先：门在前、墙在后，线段同距仍拾墙；反序亦拾墙
+        let mut door_seg = door.clone();
+        door_seg.endpoints = Some(((0.0, 100.0), (1000.0, 100.0)));
+        door_seg.center = (500.0, 100.0);
+        let mut wall_seg = wall.clone();
+        wall_seg.endpoints = Some(((0.0, 100.0), (1000.0, 100.0)));
+        wall_seg.center = (500.0, 100.0);
+        assert_eq!(
+            nearest_geo_candidate(&[door_seg.clone(), wall_seg.clone()], 500.0, 150.0, 100.0),
+            Some(1)
+        );
+        assert_eq!(
+            nearest_geo_candidate(&[wall_seg, door_seg], 500.0, 150.0, 100.0),
+            Some(0)
+        );
+        // 同距 bounds 皆含点击点（距离同为 0）：墙优先于柱
+        let wall_box = cand(GeoKind::Wall, 0.9, (200.0, 200.0), (0.0, 0.0, 400.0, 400.0));
+        assert_eq!(
+            nearest_geo_candidate(&[col.clone(), wall_box], 200.0, 200.0, 10.0),
+            Some(1)
+        );
+        // 同类同距：中心近者优先，再同则下标小者
+        let col_far_center = cand(
+            GeoKind::Column,
+            0.9,
+            (390.0, 390.0),
+            (0.0, 0.0, 400.0, 400.0),
+        );
+        assert_eq!(
+            nearest_geo_candidate(&[col_far_center, col.clone()], 200.0, 200.0, 10.0),
+            Some(1)
+        );
+        assert_eq!(
+            nearest_geo_candidate(&[col.clone(), col], 200.0, 200.0, 10.0),
+            Some(0)
+        );
+
+        // 空/超距/负容差/非有限坐标与候选
+        assert_eq!(nearest_geo_candidate(&[], 0.0, 0.0, 100.0), None);
+        assert_eq!(
+            nearest_geo_candidate(&[wall.clone()], 100.0, 5000.0, 100.0),
+            None
+        );
+        assert_eq!(nearest_geo_candidate(&[wall.clone()], 0.0, 0.0, -1.0), None);
+        assert_eq!(
+            nearest_geo_candidate(&[wall.clone()], f64::NAN, 0.0, 100.0),
+            None
+        );
+        let mut nan_cand = wall.clone();
+        nan_cand.endpoints = Some(((f64::NAN, 0.0), (f64::NAN, 0.0)));
+        nan_cand.bounds = (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        nan_cand.center = (f64::NAN, f64::NAN);
+        assert_eq!(
+            nearest_geo_candidate(&[nan_cand, wall], 100.0, 10.0, 100.0),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn dedupe_by_center_distance_and_iou() {
         // 中心距 200mm < 0.3m：保留置信度高者
         let out = dedupe_candidates(
@@ -3598,6 +3974,147 @@ mod tests {
             "{}",
             cols[0].confidence
         );
+    }
+
+    #[test]
+    fn shear_wall_layer_strip_is_concrete_wall_not_column() {
+        // 剪力墙层闭合长条 1000×400（长宽比 2.5）：旧逻辑判柱，
+        // 且跨类抑制把同位置墙候选删掉，只剩柱。应只出混凝土墙。
+        let strip = |layer: &str, w: f64, h: f64| CadPrimitive::Polyline {
+            layer: layer.into(),
+            pts: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        };
+        for (layer, w, h) in [
+            ("剪力墙", 1000.0, 400.0),
+            ("S-SHEAR-WALL", 800.0, 200.0),
+            ("混凝土墙", 1200.0, 500.0),
+        ] {
+            let cands = detect_geometry_candidates(&make_doc(
+                0.001,
+                vec![strip(layer, w, h)],
+                vec![],
+                vec![],
+            ));
+            assert!(
+                of_kind(&cands, GeoKind::Column).is_empty(),
+                "{layer} {w}×{h} 不应判柱: {cands:?}"
+            );
+            let walls = of_kind(&cands, GeoKind::Wall);
+            assert_eq!(walls.len(), 1, "{layer} {w}×{h}: {cands:?}");
+            assert!(walls[0].is_concrete_wall, "{layer}: {:?}", walls[0]);
+            assert!(
+                (walls[0].length_m - w / 1000.0).abs() < 1e-6,
+                "{:?}",
+                walls[0]
+            );
+            assert!(
+                (walls[0].width_m - h / 1000.0).abs() < 1e-6,
+                "{:?}",
+                walls[0]
+            );
+        }
+        // 四条直线围成的剪力墙长条同理（非闭合多段线画法）
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("剪力墙", 0.0, 0.0, 1000.0, 0.0),
+                line("剪力墙", 1000.0, 0.0, 1000.0, 400.0),
+                line("剪力墙", 1000.0, 400.0, 0.0, 400.0),
+                line("剪力墙", 0.0, 400.0, 0.0, 0.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        assert!(of_kind(&cands, GeoKind::Column).is_empty(), "{cands:?}");
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(walls[0].is_concrete_wall, "{:?}", walls[0]);
+    }
+
+    #[test]
+    fn column_layer_short_rectangle_is_column() {
+        // 柱图层短矩形 600×500（四条直线）：判柱且默认勾选，
+        // 柱边双线不另报墙
+        let doc = make_doc(
+            0.001,
+            vec![
+                line("S-COLUMN", 0.0, 0.0, 600.0, 0.0),
+                line("S-COLUMN", 600.0, 0.0, 600.0, 500.0),
+                line("S-COLUMN", 600.0, 500.0, 0.0, 500.0),
+                line("S-COLUMN", 0.0, 500.0, 0.0, 0.0),
+            ],
+            vec![],
+            vec![],
+        );
+        let cands = detect_geometry_candidates(&doc);
+        let cols = of_kind(&cands, GeoKind::Column);
+        assert_eq!(cols.len(), 1, "{cands:?}");
+        assert!((cols[0].length_m - 0.6).abs() < 1e-6, "{:?}", cols[0]);
+        assert!((cols[0].width_m - 0.5).abs() < 1e-6, "{:?}", cols[0]);
+        assert!(
+            cols[0].confidence >= DEFAULT_CHECK_CONFIDENCE,
+            "{}",
+            cols[0].confidence
+        );
+        assert!(of_kind(&cands, GeoKind::Wall).is_empty(), "{cands:?}");
+    }
+
+    #[test]
+    fn brick_wall_layer_rectangle_not_column() {
+        let rect = |w: f64, h: f64| CadPrimitive::Polyline {
+            layer: "砖墙".into(),
+            pts: vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        };
+        // 砖墙层方矩形 500×500：不判柱（旧逻辑判柱候选）
+        let cands =
+            detect_geometry_candidates(&make_doc(0.001, vec![rect(500.0, 500.0)], vec![], vec![]));
+        assert!(of_kind(&cands, GeoKind::Column).is_empty(), "{cands:?}");
+        // 砖墙层长条 600×370：出普通墙（非混凝土墙），不出柱
+        let cands =
+            detect_geometry_candidates(&make_doc(0.001, vec![rect(600.0, 370.0)], vec![], vec![]));
+        assert!(of_kind(&cands, GeoKind::Column).is_empty(), "{cands:?}");
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert!(!walls[0].is_concrete_wall, "{:?}", walls[0]);
+    }
+
+    #[test]
+    fn wall_column_overlap_resolved_by_layer_category() {
+        // 同位置同尺寸的墙/柱候选重叠：按图层类别取舍，只留吻合者
+        let cand = |kind: GeoKind, layer: &str| GeoCandidate {
+            kind,
+            confidence: 0.85,
+            center: (500.0, 200.0),
+            bounds: (0.0, 0.0, 1000.0, 400.0),
+            length_m: 1.0,
+            area_m2: 0.4,
+            width_m: 0.4,
+            label: String::new(),
+            layer: layer.into(),
+            is_concrete_wall: layer == "剪力墙",
+            ..Default::default()
+        };
+        // 墙在剪力墙层、柱在未知层：留墙删柱
+        let out = suppress_cross_kind(
+            vec![cand(GeoKind::Wall, "剪力墙"), cand(GeoKind::Column, "0")],
+            0.001,
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].kind, GeoKind::Wall);
+        // 墙在未知层、柱在柱层：留柱删墙（柱边线不报墙）
+        let out = suppress_cross_kind(
+            vec![cand(GeoKind::Wall, "0"), cand(GeoKind::Column, "S-COLUMN")],
+            0.001,
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].kind, GeoKind::Column);
     }
 
     #[test]

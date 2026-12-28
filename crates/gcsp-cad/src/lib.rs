@@ -24,7 +24,7 @@ pub use underlay::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, 
 
 pub use geometry::{
     GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, confidence_band, detect_geometry_candidates,
-    geo_group_key_title, parse_door_window_spec,
+    geo_group_key_title, nearest_geo_candidate, parse_door_window_spec,
 };
 pub use layer_assign::{
     AssignKind, LayerAssignment, detect_geometry_candidates_assigned, preselect_assignments,
@@ -331,10 +331,16 @@ impl ComponentCategory {
     }
 }
 
-/// 按图层名识别构件类别。顺序：轴线/标注优先（避免「墙标注」误判为墙），
-/// 再门窗、柱、梁、混凝土墙、墙（混凝土柱/梁先被柱/梁截获，
-/// 剪力墙/核心筒不落入普通墙）。中文用包含匹配；英文长词包含匹配；
-/// 短代码（KZ/GZ/MC/KL 等）按分词前缀匹配，避免误伤（如 "SKETCH" 含 K...）。
+/// 按图层名识别构件类别。顺序：轴线/强标注优先（避免「墙标注」
+/// 误判为墙），再门窗、柱、梁、混凝土墙、砖砌体/普通墙
+/// （混凝土柱/梁先被柱/梁截获，剪力墙/核心筒不落入普通墙；
+/// 混凝土墙优先于砖砌体，如「混凝土填充墙」仍判混凝土墙，
+/// 但「混凝土砌块/加气混凝土砌块」是砌块砌体判普通墙）。
+/// beta.32：砖/砌体/砌块/填充墙/隔墙/内墙/外墙等判 `Wall`；
+/// 「填充」是弱标注词——「填充墙」不得被标注填充抢先，
+/// 纯「填充/填充图案/图案填充」仍判标注（墙后弱标注兜底）。
+/// 中文用包含匹配；英文长词包含匹配；短代码（KZ/GZ/MC/KL 等）
+/// 按分词前缀匹配，避免误伤（如 "SKETCH" 含 K...）。
 ///
 /// beta.29 A8：外部参照/天正复合图层名形如「参照名$0$WALL」
 /// 「建筑$0$[WALL]」，只取 `$0$` 后末段判读——参照名前缀里的
@@ -368,8 +374,23 @@ pub fn classify_layer_category(layer_name: &str) -> ComponentCategory {
     {
         return ComponentCategory::Axis;
     }
+    // 强标注优先于一切构件词（「填充墙标注/砖墙标注」仍是标注）；
+    // 「填充」不在此列：它与「墙」连用是填充墙（砌体墙），
+    // 单独出现才是填充图案，见函数末尾弱标注兜底。
     if has_cn(&[
-        "标注", "文字", "尺寸", "说明", "图框", "填充", "引注", "标高",
+        "标注",
+        "文字",
+        "尺寸",
+        "说明",
+        "图框",
+        "引注",
+        "标高",
+        "图案",
+        // 「墙体/墙面填充」是墙面填充图案（旧口径标注），
+        // 与「填充墙」（砌体墙，词序相反）区分
+        "墙体填充",
+        "墙面填充",
+        "墙填充",
     ]) || has_word(&[
         "DIM",
         "TEXT",
@@ -400,24 +421,66 @@ pub fn classify_layer_category(layer_name: &str) -> ComponentCategory {
     {
         return ComponentCategory::Beam;
     }
-    // 混凝土墙（beta.29）：剪力墙/核心筒/混凝土/砼/SHEAR 等；
+    // 砌体材料词（beta.32）：砖/砌体/砌块是砌筑材料而非现浇
+    // 混凝土——「混凝土砌块/加气混凝土砌块/混凝土砖」不得被
+    // 下面的混凝土词抢判混凝土墙；但剪力墙/核心筒等强混凝土
+    // 墙词仍优先（见 strong_concrete_wall）。
+    let masonry_material = has_cn(&["砖", "砌体", "砌块", "加气块"])
+        || has_word(&["BRICK", "MASONRY", "BLOCKWALL", "CONCRETEBLOCK"])
+        || (has_word(&["BLOCK"]) && (has_word(&["CONCRETE"]) || has_code(&["CONC"])))
+        || has_code(&["CMU"]);
+    // 混凝土墙（beta.29）：剪力墙/核心筒/混凝土/砼/SHEAR 等，
+    // 优先于砖砌体（「混凝土填充墙」判混凝土墙）；
     // 「混凝土板/基础/垫层」是水平构件不是墙，排除后落 Other。
     // CORE/CONC 用分词匹配，避免 SCORE 等含 CORE 子串误伤。
-    if (has_cn(&["剪力墙", "核心筒", "筒体", "混凝土", "砼"]) && !has_cn(&["板", "基础", "垫层"]))
-        || has_word(&[
-            "SHEAR",
-            "CONCRETE",
-            "COREWALL",
-            "RCWALL",
-            "HUNNINGTU",
-            "JIANLIQIANG",
-        ])
-        || has_code(&["CORE", "CONC"])
+    let strong_concrete_wall = (has_cn(&["剪力墙", "核心筒", "筒体"])
+        && !has_cn(&["板", "基础", "垫层"]))
+        || has_word(&["SHEAR", "COREWALL", "RCWALL", "JIANLIQIANG"])
+        || has_code(&["CORE"]);
+    if strong_concrete_wall
+        || (!masonry_material
+            && ((has_cn(&["混凝土", "砼"]) && !has_cn(&["板", "基础", "垫层"]))
+                || has_word(&["CONCRETE", "HUNNINGTU"])
+                || has_code(&["CONC"])))
     {
         return ComponentCategory::ConcreteWall;
     }
-    if has_cn(&["墙"]) || has_word(&["WALL", "QIANG"]) || has_code(&["QT", "JQ", "NQ", "WQ"]) {
+    // 砖砌体/普通墙（beta.32）：砖/砌体/砌块/填充墙/隔墙/内墙/
+    // 外墙等无「墙」字或含「填充」也判墙；「砖基础/砌体垫层」
+    // 无墙字时是基础/垫层不判墙（有墙字的「基础墙」仍判墙，
+    // 与既有口径一致）。砖柱/砌体柱已先被柱截获。
+    let masonry_cn = has_cn(&[
+        "砖",
+        "砌体",
+        "砌块",
+        "加气块",
+        "砌筑",
+        "填充墙",
+        "隔墙",
+        "内墙",
+        "外墙",
+    ]);
+    let wall_cn = has_cn(&["墙"]) || (masonry_cn && !has_cn(&["基础", "垫层", "地沟", "烟囱"]));
+    let wall_en = has_word(&[
+        "WALL",
+        "QIANG",
+        "BRICK",
+        "MASONRY",
+        "INFILL",
+        "PARTITION",
+        "BLOCKWALL",
+        "CONCRETEBLOCK",
+        "QITI",
+        "ZHUAN",
+    ]) || (has_word(&["BLOCK"]) && (has_word(&["CONCRETE"]) || has_code(&["CONC"])))
+        || has_code(&["QT", "JQ", "NQ", "WQ", "GQ", "TCQ", "ZQ", "CMU"]);
+    if wall_cn || wall_en {
         return ComponentCategory::Wall;
+    }
+    // 弱标注兜底：「填充」未与墙连用（纯填充/填充线/填充物）
+    // 是填充图案，仍判标注，不参与算量。
+    if has_cn(&["填充"]) {
+        return ComponentCategory::Annotation;
     }
     ComponentCategory::Other
 }
@@ -1169,11 +1232,13 @@ fn classify_layer_semantic(
     ]
     .iter()
     .any(|k| up.contains(k))
-        || [
-            "文字", "标注", "尺寸", "说明", "图框", "轴号", "填充", "辅助",
-        ]
-        .iter()
-        .any(|k| layer_name.contains(k));
+        || ["文字", "标注", "尺寸", "说明", "图框", "轴号", "辅助"]
+            .iter()
+            .any(|k| layer_name.contains(k))
+        // beta.32：「填充墙」是砌体墙可计量，不得因「填充」被
+        // 标不可计量而排除几何识别；纯填充（类别非墙）仍噪声。
+        || (layer_name.contains("填充")
+            && !classify_layer_category(layer_name).is_wall());
     if is_noise_name || (text_count > 0 && geom_len < 1e-4 && block_cnt == 0) {
         LayerSemantic::NonQuantifiable
     } else {
@@ -5308,6 +5373,50 @@ mod tests {
         assert_eq!(classify_layer_category("混凝土梁"), Beam);
         assert_eq!(classify_layer_category("混凝土板"), Other);
         assert_eq!(classify_layer_category("剪力墙标注"), Annotation);
+        // beta.32 砖砌体墙：砖/砌体/填充墙/隔墙/内墙/外墙判 Wall，
+        // 填充墙不被标注填充抢先；混凝土墙仍优先，砌块砌体不误判
+        for name in [
+            "砖墙",
+            "砖砌体",
+            "砌体",
+            "砌体墙",
+            "A-砌块",
+            "加气混凝土砌块墙",
+            "混凝土砌块",
+            "填充墙",
+            "A-填充墙-200",
+            "隔墙",
+            "轻质隔墙",
+            "内墙",
+            "外墙",
+            "BRICK",
+            "A-MASONRY",
+            "INFILL-WALL",
+            "PARTITION",
+            "QITI",
+            "建筑$0$填充墙",
+            "建筑$0$砖砌体",
+        ] {
+            assert_eq!(classify_layer_category(name), Wall, "{name}");
+        }
+        assert_eq!(classify_layer_category("混凝土填充墙"), ConcreteWall);
+        assert_eq!(classify_layer_category("混凝土墙"), ConcreteWall);
+        assert_eq!(classify_layer_category("砖柱"), Column); // 柱优先于砖
+        assert_eq!(classify_layer_category("砖基础"), Other); // 无墙字的基础不判墙
+        assert_eq!(classify_layer_category("填充"), Annotation); // 纯填充仍标注
+        assert_eq!(classify_layer_category("填充图案"), Annotation);
+        assert_eq!(classify_layer_category("墙体填充"), Annotation);
+        assert_eq!(classify_layer_category("填充墙标注"), Annotation);
+        assert_eq!(classify_layer_category("砖墙标注"), Annotation);
+        // 填充墙语义可计量（不被「填充」标不可计量排除识别）
+        assert_eq!(
+            classify_layer_semantic("填充墙", 0, 100.0, 0),
+            LayerSemantic::Quantifiable
+        );
+        assert_eq!(
+            classify_layer_semantic("填充", 0, 100.0, 0),
+            LayerSemantic::NonQuantifiable
+        );
         assert!(ConcreteWall.is_wall() && Wall.is_wall() && !Column.is_wall());
         assert_eq!(ConcreteWall.label(), "混凝土墙");
         assert_eq!(ComponentCategory::all().len(), 8);

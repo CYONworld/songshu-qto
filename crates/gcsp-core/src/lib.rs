@@ -924,6 +924,11 @@ pub struct CalcRow {
     /// 清单项目特征（如 "240厚页岩砖，M5砂浆"），清单导出用；空时回退备注。旧文件默认空
     #[serde(default)]
     pub item_feature: String,
+    /// 用户自定义编号（beta.32 编号可编辑）：非空（trim 后）时
+    /// [`evaluate_tree`] 的 `tree_code` 优先用它，清空恢复自动编号；
+    /// 不影响自动编号计数。旧文件无此字段默认空
+    #[serde(default)]
+    pub custom_code: String,
 }
 
 /// 汇总子行标记（beta.31 C1）：逐间明细子行备注带此标记。
@@ -965,6 +970,7 @@ impl Default for CalcRow {
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
+            custom_code: String::new(),
         }
     }
 }
@@ -998,6 +1004,7 @@ impl CalcRow {
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
+            custom_code: String::new(),
         }
     }
 
@@ -1031,6 +1038,7 @@ impl CalcRow {
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
+            custom_code: String::new(),
         }
     }
 
@@ -1063,6 +1071,7 @@ impl CalcRow {
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
+            custom_code: String::new(),
         }
     }
 }
@@ -1431,11 +1440,20 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
         for c in &mut level_counters[(lvl + 1)..] {
             *c = 0;
         }
-        let code = level_counters[..=lvl]
+        let auto_code = level_counters[..=lvl]
             .iter()
             .map(|c| c.max(&1).to_string())
             .collect::<Vec<_>>()
             .join(".");
+        // 编号可编辑（beta.32）：自定义编号非空（trim 后）优先，
+        // 清空（或只剩空白）恢复自动编号；计数器照常推进，
+        // 故自定义行不改变其它行的自动编号，清空后原号恢复
+        let custom_code = row.custom_code.trim();
+        let code = if custom_code.is_empty() {
+            auto_code
+        } else {
+            custom_code.to_string()
+        };
 
         if row.kind == RowKind::Group {
             outputs.push(EvalRowOutput {
@@ -1594,6 +1612,70 @@ mod tests {
         // 旧文件无分幅字段：分幅清单为空、未选定分幅（整图），不报错
         assert!(doc.drawings[0].sheet_scopes.is_empty(), "旧文件分幅默认空");
         assert_eq!(doc.drawings[0].active_sheet_scope, None);
+    }
+
+    #[test]
+    fn custom_code_overrides_tree_code_and_clearing_restores_auto() {
+        // beta.32 编号可编辑：构造器默认空 → 自动编号；
+        // 自定义编号（trim 后非空）优先且不扰动其它行自动编号；
+        // 清空（空串/纯空白）恢复原自动编号
+        let mut doc = ProjectDoc {
+            rows: vec![
+                CalcRow::group(0, Specialty::Civil, "土建工程"),
+                CalcRow::item(1, Specialty::Civil, "", "甲", "1", "1", "m³", ""),
+                CalcRow::item(1, Specialty::Civil, "", "乙", "2", "1", "m³", ""),
+            ],
+            ..Default::default()
+        };
+        assert!(CalcRow::default().custom_code.is_empty());
+        assert!(doc.rows.iter().all(|r| r.custom_code.is_empty()));
+        let codes = |doc: &ProjectDoc| {
+            evaluate_tree(doc)
+                .into_iter()
+                .map(|o| o.tree_code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&doc), ["1", "1.1", "1.2"], "默认自动编号");
+
+        doc.rows[0].custom_code = "TJ".into();
+        doc.rows[1].custom_code = "  A-01  ".into();
+        assert_eq!(
+            codes(&doc),
+            ["TJ", "A-01", "1.2"],
+            "自定义编号优先（trim 后），未改行自动编号不变"
+        );
+        // 自定义编号随工程文件持久化往返
+        let back = ProjectDoc::from_json_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.rows[1].custom_code, "  A-01  ");
+        assert_eq!(codes(&back), ["TJ", "A-01", "1.2"]);
+
+        doc.rows[1].custom_code = "   ".into();
+        assert_eq!(codes(&doc), ["TJ", "1.1", "1.2"], "纯空白视为清空");
+        doc.rows[0].custom_code.clear();
+        doc.rows[1].custom_code.clear();
+        assert_eq!(codes(&doc), ["1", "1.1", "1.2"], "清空恢复原自动编号");
+    }
+
+    #[test]
+    fn old_json_without_custom_code_loads_empty_and_uses_auto_code() {
+        // beta.32 前旧工程文件：行无 custom_code 字段，应可读且默认空、走自动编号
+        let old = r#"{
+            "schema_version": 2,
+            "project_name": "旧工程",
+            "expr_decimals": 4,
+            "total_decimals": 3,
+            "rows": [
+                {"kind":"Group","level":0,"collapsed":false,"specialty":"Civil","var_name":"","name":"土建","formula":"","unit":"","note":""},
+                {"kind":"Item","level":1,"collapsed":false,"specialty":"Civil","var_name":"","name":"墙","formula":"10*0.24","unit":"m³","note":""}
+            ]
+        }"#;
+        let doc = ProjectDoc::from_json_str(old).expect("无 custom_code 的旧文件应可加载");
+        assert!(doc.rows.iter().all(|r| r.custom_code.is_empty()));
+        let codes: Vec<String> = evaluate_tree(&doc)
+            .into_iter()
+            .map(|o| o.tree_code)
+            .collect();
+        assert_eq!(codes, ["1", "1.1"], "旧文件行走自动编号");
     }
 
     #[test]

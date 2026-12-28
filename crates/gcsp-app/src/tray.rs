@@ -228,8 +228,22 @@ fn push_wheel(wparam: WPARAM, lparam: LPARAM, source: u8) -> bool {
 
 /// WH_GETMESSAGE 线程钩子：截子窗口的滚轮/键盘消息（评审 beta.17）
 unsafe extern "system" fn input_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && wp as u32 == PM_REMOVE && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+    if code >= 0 && wp as u32 == PM_REMOVE {
         let msg = unsafe { &mut *(lp as *mut MSG) };
+        // beta.32 全局快捷键 Ctrl+S 保存 / Ctrl+Z 逐步撤销 /
+        // Ctrl+Y 重做：不依赖画布激活/光标位置，编码 vk+0x10000
+        // 走既有键盘队列。输入框内 Ctrl+Z 也走工程撤销（一步）。
+        if msg.message == WM_KEYDOWN
+            && matches!(msg.wParam as i32, 0x53 | 0x5A | 0x59)
+            && (unsafe { GetAsyncKeyState(0x11) } as u16 & 0x8000) != 0
+        {
+            KEY_PENDING.store(msg.wParam as i32 + 0x10000, Ordering::SeqCst);
+            msg.message = WM_NULL;
+            return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) };
+        }
+        if !WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+            return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) };
+        }
         if (msg.message == WM_POINTERWHEEL || msg.message == WM_MOUSEWHEEL)
             && push_wheel(msg.wParam, msg.lParam, 1)
         {
