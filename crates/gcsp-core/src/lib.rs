@@ -17,8 +17,9 @@ pub use auto_takeoff::{
     AUTO_TAKEOFF_MARK, AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput,
     AutoTakeoffInput, AutoTakeoffOutput, AutoTakeoffParams, AutoTieColumnInput, AutoWallInput,
     ClearAutoRowsResult, DEFAULT_SHAFT_AREA_THRESHOLD_M2, LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK,
-    WallMaterial, apply_auto_takeoff, auto_takeoff_mark_prefix, build_auto_takeoff,
-    clear_all_auto_takeoff_rows, clear_auto_takeoff_rows, clear_auto_takeoff_rows_scoped,
+    WallMaterial, apply_auto_takeoff, apportion_deduction_by_length, auto_takeoff_mark_prefix,
+    build_auto_takeoff, clear_all_auto_takeoff_rows, clear_auto_takeoff_rows,
+    clear_auto_takeoff_rows_scoped, distribute_column_overlap_deduction_by_length,
     is_auto_takeoff_row,
 };
 pub use check::{Issue, IssueKind, IssueSeverity, check_project};
@@ -893,6 +894,201 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     true
 }
 
+/// 逐笔墙段记录（v1.3.0-beta.1）：随逐笔计算行落盘（`CalcRow.seg`），
+/// 保存重开后仍可按段端点精确定位到图纸对应墙段，并承载逐段人工
+/// 状态（人工扣减/逐段高度/已确认/人工拆分来源），重新生成时 app
+/// 按 (drawing_id, scope_tag, id) 回填 `AutoWallInput`，不靠解析
+/// 行名/备注猜。全部字段 serde default，旧工程文件无此记录时
+/// `CalcRow.seg` 为 None（未关联段几何，定位退回旧启发式）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct WallSegmentRecord {
+    /// 段 ID（如 `W001`；人工拆分后为 `W001a`/`W001b`）
+    #[serde(default)]
+    pub id: String,
+    /// 段端点 a（图纸原始坐标）；None=未关联段几何
+    #[serde(default)]
+    pub a: Option<(f64, f64)>,
+    /// 段端点 b（图纸原始坐标）
+    #[serde(default)]
+    pub b: Option<(f64, f64)>,
+    /// 来源图纸 id（与量测 drawing_id 同口径）
+    #[serde(default)]
+    pub drawing_id: String,
+    /// 来源图幅标识（scope_tag；整图为空串，与自动算量标记同口径）
+    #[serde(default)]
+    pub scope_tag: String,
+    /// 来源图幅名（展示用，可空）
+    #[serde(default)]
+    pub scope_name: String,
+    /// 来源图层
+    #[serde(default)]
+    pub layer: String,
+    /// 段中心线长 L（m，净长口径同墙网 length_m）
+    #[serde(default)]
+    pub length_m: f64,
+    /// 墙厚 T（m）
+    #[serde(default)]
+    pub thickness_m: f64,
+    /// 逐段计算高度 H（m）：Some=人工逐段高度（公式[逐段墙高]，
+    /// 不再扣梁高）；None=组净高口径（层高-梁高/层高）
+    #[serde(default)]
+    pub height_m: Option<f64>,
+    /// 生成时组净高公式片段（如 `(5.5[层高]-0.6[梁高])`）：清除
+    /// 逐段高度时 app 据此还原公式高度因子；旧数据为空
+    #[serde(default)]
+    pub default_height_expr: String,
+    /// 段标记（桥接/延伸/修剪/T交点分段/碎段/洞口宽超段长/自由端等）
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// 本段是否已人工确认（true=绿灯已核对，false=红灯待核对）
+    #[serde(default)]
+    pub confirmed: bool,
+    /// 人工扣减体积（m³，与自动扣减分开记账，公式明示[人工扣减]）
+    #[serde(default)]
+    pub manual_deduction_m3: f64,
+    /// 人工扣减说明（扣减 >0 时应填写理由）
+    #[serde(default)]
+    pub manual_deduction_note: String,
+    /// 人工拆分来源段 ID（如 `W001a` 的 split_parent=`W001`）；
+    /// 空=墙网原段。重新生成时 app 按此把原段展开为拆分叶段
+    #[serde(default)]
+    pub split_parent: String,
+}
+
+impl WallSegmentRecord {
+    /// 是否带可定位的段几何（端点齐全且有限）
+    pub fn has_geometry(&self) -> bool {
+        matches!((self.a, self.b), (Some(a), Some(b))
+            if a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite())
+    }
+}
+
+/// 逐笔行公式数值格式化（人工扣减/逐段高度字面量）：最多 6 位小数去尾零。
+fn fmt_seg_num(v: f64) -> String {
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// 逐笔墙段行公式：设置/清除人工扣减项（v1.3.0-beta.1）。
+/// 先移除既有 `-X[人工扣减]`（防重复扣），`m3 > 0` 时在
+/// `MAX(0,...)` 闭括号前（或公式末尾）明示 `-X[人工扣减]`，
+/// 与自动扣减（洞口/柱重叠/构造柱）分开记账。`m3 <= 0` 只清除。
+pub fn seg_formula_set_manual_deduction(formula: &str, m3: f64) -> String {
+    let mut out = String::with_capacity(formula.len());
+    let bytes = formula.as_bytes();
+    let mut i = 0usize;
+    while i < formula.len() {
+        // 匹配 -<数字>[人工扣减]
+        if bytes[i] == b'-' {
+            let rest = &formula[i + 1..];
+            let num_len = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            if num_len > 0 && rest[num_len..].starts_with("[人工扣减]") {
+                i += 1 + num_len + "[人工扣减]".len();
+                continue;
+            }
+        }
+        let ch_len = formula[i..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
+        out.push_str(&formula[i..i + ch_len]);
+        i += ch_len;
+    }
+    if m3.is_finite() && m3 > 1e-9 {
+        let term = format!("-{}[人工扣减]", fmt_seg_num(m3));
+        if out.starts_with("MAX(0,") && out.ends_with(')') {
+            out.insert_str(out.len() - 1, &term);
+        } else {
+            out.push_str(&term);
+        }
+    }
+    out
+}
+
+/// 逐笔墙段行公式的高度因子区间（字节下标）：公式形如
+/// `量测[墙段W001中心线长]*<高度因子>*<墙厚因子>[墙厚240]-扣减…`，
+/// 高度因子可为 `2.5[逐段墙高]`、`(5.5[层高]-0.6[梁高])`、`层高[层高]`。
+fn seg_formula_height_span(formula: &str) -> Option<(usize, usize)> {
+    let thick_comment = formula.find("[墙厚")?;
+    let sep2 = formula[..thick_comment].rfind('*')?;
+    let first_close = formula.find("]*")?;
+    let start = first_close + 2;
+    if start >= sep2 {
+        return None;
+    }
+    Some((start, sep2))
+}
+
+/// 取逐笔行公式当前高度因子文本（生成时捕获组净高口径存
+/// `WallSegmentRecord.default_height_expr`，清除逐段高度时还原）。
+pub fn seg_formula_height_expr(formula: &str) -> Option<String> {
+    let (a, b) = seg_formula_height_span(formula)?;
+    Some(formula[a..b].to_string())
+}
+
+/// 逐笔墙段行公式：把高度因子换成 `new_expr`（逐段高度
+/// `2.5[逐段墙高]` 或还原的组净高因子）；公式不是逐笔墙段
+/// 形态时原样返回。
+pub fn seg_formula_set_height_expr(formula: &str, new_expr: &str) -> String {
+    match seg_formula_height_span(formula) {
+        Some((a, b)) => format!("{}{}{}", &formula[..a], new_expr, &formula[b..]),
+        None => formula.to_string(),
+    }
+}
+
+/// 人工中点拆分时把公式中自动/人工扣减字面量减半（两半段各
+/// 承担一半，总量不变）：只处理 `-X[扣…]` 与 `-X[人工扣减]`，
+/// 高度因子内的 `-梁高[梁高]` 等不触碰。
+pub fn seg_formula_halve_deductions(formula: &str) -> String {
+    let mut out = String::with_capacity(formula.len());
+    let mut rest = formula;
+    loop {
+        // 找下一个 -<数字>[扣 或 -<数字>[人工扣减]
+        let mut found: Option<(usize, usize, f64)> = None;
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < rest.len() {
+            if bytes[i] == b'-' {
+                let after = &rest[i + 1..];
+                let num_len = after
+                    .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                    .unwrap_or(after.len());
+                if num_len > 0
+                    && (after[num_len..].starts_with("[扣")
+                        || after[num_len..].starts_with("[人工扣减]"))
+                {
+                    if let Ok(v) = after[..num_len].parse::<f64>() {
+                        found = Some((i, i + 1 + num_len, v));
+                        break;
+                    }
+                }
+            }
+            i += rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        }
+        match found {
+            Some((a, b, v)) => {
+                out.push_str(&rest[..a]);
+                out.push('-');
+                out.push_str(&fmt_seg_num(v / 2.0));
+                rest = &rest[b..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CalcRow {
     pub kind: RowKind,
@@ -936,6 +1132,11 @@ pub struct CalcRow {
     /// 不影响自动编号计数。旧文件无此字段默认空
     #[serde(default)]
     pub custom_code: String,
+    /// 逐笔墙段记录（v1.3.0-beta.1，见 [`WallSegmentRecord`]）：
+    /// 逐笔墙段行生成时由 app 回填段几何/人工状态并随工程落盘；
+    /// 非逐笔行与旧文件为 None。
+    #[serde(default)]
+    pub seg: Option<WallSegmentRecord>,
 }
 
 /// 汇总子行标记（beta.31 C1）：逐间明细子行备注带此标记。
@@ -978,6 +1179,7 @@ impl Default for CalcRow {
             item_code: String::new(),
             item_feature: String::new(),
             custom_code: String::new(),
+            seg: None,
         }
     }
 }
@@ -1012,6 +1214,7 @@ impl CalcRow {
             item_code: String::new(),
             item_feature: String::new(),
             custom_code: String::new(),
+            seg: None,
         }
     }
 
@@ -1046,6 +1249,7 @@ impl CalcRow {
             item_code: String::new(),
             item_feature: String::new(),
             custom_code: String::new(),
+            seg: None,
         }
     }
 
@@ -1079,6 +1283,7 @@ impl CalcRow {
             item_code: String::new(),
             item_feature: String::new(),
             custom_code: String::new(),
+            seg: None,
         }
     }
 }
@@ -2148,5 +2353,77 @@ mod tests {
         let txt = serde_json::to_string(&doc).unwrap();
         assert!(txt.contains("\"block_pattern\"") && txt.contains("\"category\""));
         assert!(txt.contains("\"params\"") && !txt.contains("\"fields\""));
+    }
+
+    #[test]
+    fn calc_row_seg_record_serde_compat() {
+        // 旧行 JSON 无 seg 字段 -> None，不臆造段几何
+        let mut row = CalcRow::item(
+            3,
+            Specialty::Civil,
+            "",
+            "W001 240厚 砌体墙 长8.00m",
+            "MAX(0,1)",
+            "1",
+            "m³",
+            "",
+        );
+        let mut v = serde_json::to_value(&row).unwrap();
+        v.as_object_mut().unwrap().remove("seg");
+        let back: CalcRow = serde_json::from_value(v).unwrap();
+        assert!(back.seg.is_none());
+        // 新记录往返：几何/人工状态/拆分来源完整保留
+        row.seg = Some(WallSegmentRecord {
+            id: "W001a".into(),
+            a: Some((0.0, 0.0)),
+            b: Some((4000.0, 0.0)),
+            drawing_id: "D01".into(),
+            scope_tag: "一层#abc".into(),
+            length_m: 4.0,
+            thickness_m: 0.24,
+            height_m: Some(2.5),
+            confirmed: true,
+            manual_deduction_m3: 0.1,
+            manual_deduction_note: "洞口".into(),
+            split_parent: "W001".into(),
+            ..Default::default()
+        });
+        let back: CalcRow = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        let seg = back.seg.unwrap();
+        assert!(seg.has_geometry());
+        assert_eq!(seg.split_parent, "W001");
+        assert_eq!(seg.manual_deduction_m3, 0.1);
+        // 段记录旧 JSON 缺字段默认填充
+        let seg: WallSegmentRecord = serde_json::from_str(r#"{"id":"W002"}"#).unwrap();
+        assert!(!seg.has_geometry() && !seg.confirmed && seg.flags.is_empty());
+    }
+
+    #[test]
+    fn seg_formula_manual_height_halve() {
+        let f = "MAX(0,D01_M001[墙段W001中心线长]*(5.5[层高]-0.6[梁高])*0.24[墙厚240]-0.4536[扣本段门窗洞口体积]-0.1[扣本段柱重叠体积])";
+        // 高度因子提取/替换/还原
+        assert_eq!(
+            seg_formula_height_expr(f).as_deref(),
+            Some("(5.5[层高]-0.6[梁高])")
+        );
+        let f2 = seg_formula_set_height_expr(f, "2.5[逐段墙高]");
+        assert!(f2.contains("*2.5[逐段墙高]*0.24[墙厚240]"), "{f2}");
+        assert_eq!(seg_formula_set_height_expr(&f2, "(5.5[层高]-0.6[梁高])"), f);
+        // 人工扣减：新增、改值不重复、清除
+        let f3 = seg_formula_set_manual_deduction(f, 0.2);
+        assert!(f3.ends_with("-0.2[人工扣减])"), "{f3}");
+        let f4 = seg_formula_set_manual_deduction(&f3, 0.05);
+        assert_eq!(f4.matches("[人工扣减]").count(), 1);
+        assert!(f4.ends_with("-0.05[人工扣减])"), "{f4}");
+        assert_eq!(seg_formula_set_manual_deduction(&f4, 0.0), f);
+        // 拆分减半：扣减减半，梁高不减半
+        let fh = seg_formula_halve_deductions(&f3);
+        assert!(fh.contains("-0.2268[扣本段门窗洞口体积]"), "{fh}");
+        assert!(fh.contains("-0.05[扣本段柱重叠体积]"), "{fh}");
+        assert!(fh.contains("-0.1[人工扣减]"), "{fh}");
+        assert!(fh.contains("(5.5[层高]-0.6[梁高])"), "{fh}");
+        // 非逐笔公式不误改高度
+        assert_eq!(seg_formula_height_expr("1+2"), None);
+        assert_eq!(seg_formula_set_height_expr("1+2", "3"), "1+2");
     }
 }

@@ -15,6 +15,15 @@
 //! 坐标约定（与 `GeoCandidate` 一致）：`WallSegment.a/b` 与
 //! `WallOpening.center` 为图纸原始坐标（画布定位用）；
 //! `length_m/thickness_m/width_m/height_m` 与扣减量为米制。
+//!
+//! v1.3.0 逐段追溯：每段带稳定段 ID（`W001…`，按端点规范化后
+//! 的确定性排序赋值，同图同序稳定）、来源候选下标/标签、
+//! 桥接/延伸/修剪/T 交点分段/碎段/异常标记（见 [`WallSegment`]
+//! 新字段，旧序列化数据 serde 默认兼容）。主墙在 T 交点处分段
+//! （支墙端部落在主墙内部时主墙在交点投影处切开，洞口按中心
+//! 投影归到所在子段）；分段在总长/`by_thickness`/洞口与柱重叠
+//! 扣减算完后做、只把一段长分区为子段之和，故总量与扣减与
+//! 分段前严格等价（单测对账）。
 
 use crate::CadDocument;
 use crate::geometry::{GeoCandidate, GeoKind, doc_scale, snap_wall_thickness_m};
@@ -486,7 +495,15 @@ pub struct WallOpening {
     pub source_index: Option<usize>,
 }
 
+/// 碎段阈值（米，v1.3.0）：中心线长 < 此值的墙段标碎段待核对
+/// （多为残墙/误识别短段，逐笔行生成时应明示、不得悄悄并入）。
+pub const WALL_SEGMENT_FRAGMENT_MAX_M: f64 = 0.6;
+
 /// 墙网络中的一段墙（中心线 a→b，图纸原始坐标）。
+///
+/// v1.3.0 新字段全部 `#[serde(default)]`，旧序列化数据可直接
+/// 反序列化（`id` 为空串、标记全 false、来源为空，app 遇到空
+/// `id` 应按无段 ID 的旧数据走分组口径，不得臆造段 ID）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WallSegment {
     pub a: (f64, f64),
@@ -498,6 +515,66 @@ pub struct WallSegment {
     pub layer: String,
     /// 挂载到本段的门窗洞口
     pub openings: Vec<WallOpening>,
+    /// 稳定段 ID（v1.3.0，如 `W001`）：`build_wall_network` 内
+    /// 先把每段端点规范化（字典序小端为 `a`）再按
+    /// `(a, b, 墙厚, 图层)` 确定性排序后顺序赋值，同图同序
+    /// 稳定（与候选输入顺序无关到几何集合层面）。旧数据为空串。
+    #[serde(default)]
+    pub id: String,
+    /// 来源候选下标（v1.3.0）：本段几何与之共线重叠的墙候选在
+    /// `build_wall_network` 的 `walls` 入参中的下标（升序）。
+    /// 一段可由多候选合并/桥接而来，也可是一候选被 T/十字
+    /// 分段后的子段（多段共享同一来源下标）。无匹配时为空
+    /// （`flags` 带「来源不明」）。旧数据默认空。
+    #[serde(default)]
+    pub source_indices: Vec<usize>,
+    /// 来源候选标签（v1.3.0）：与 `source_indices` 一一对应的
+    /// 候选 `label`（可为空串/重复，不去重以保持平行对应）。
+    #[serde(default)]
+    pub source_labels: Vec<String>,
+    /// 桥接标记（v1.3.0）：本段含共线合并跨越的间隙（跨门窗
+    /// 洞口连通/小间隙连通的虚拟子段），即段内有无来源墙线
+    /// 覆盖的桥接跨度，逐笔复核时应明示。
+    #[serde(default)]
+    pub bridged: bool,
+    /// 延伸标记（v1.3.0）：本段端部超出全部来源候选跨度
+    /// >1cm（交点延伸补齐转角/T 接头、或空隙挂载窗把墙墩
+    /// 延伸覆盖窗宽计毛长）。
+    #[serde(default)]
+    pub extended: bool,
+    /// 修剪标记（v1.3.0）：本段端部被修剪到来源候选跨度以内
+    /// >1cm（T 形支墙按净长止于主墙内边线、十字交点被分段
+    /// 止于贯通墙边线）。T 交点分段的切口端不算修剪（见
+    /// `split_at_t_junction`）。
+    #[serde(default)]
+    pub trimmed: bool,
+    /// T 交点分段标记（v1.3.0）：本段是主墙在 T 交点（或十字
+    /// 交点）处切开的子段之一，切口在交点投影处、总长不变。
+    #[serde(default)]
+    pub split_at_t_junction: bool,
+    /// 碎段标记（v1.3.0）：`length_m < 0.6`（见
+    /// [`WALL_SEGMENT_FRAGMENT_MAX_M`]）。
+    #[serde(default)]
+    pub is_fragment: bool,
+    /// 异常标记（v1.3.0）：挂载洞口宽合计 > 本段长（洞口可能
+    /// 误挂/重复或段长被修剪过短），逐笔扣减前必须核对。
+    #[serde(default)]
+    pub opening_width_exceeds_length: bool,
+    /// 异常标记（v1.3.0）：本段至少一端为自由端——端点距
+    /// 其他任一墙段 > 半墙厚+2cm，未与任何墙相连（墙识别
+    /// 断裂/孤立残墙的信号；端点落在柱内不算相连，本标记
+    /// 只看墙-墙连接）。`free_end_count` 给出自由端个数。
+    #[serde(default)]
+    pub has_free_end: bool,
+    /// 自由端个数（v1.3.0，0/1/2），判定见 `has_free_end`。
+    #[serde(default)]
+    pub free_end_count: u8,
+    /// 标记标签汇总（v1.3.0）：上述标记的中文标签（固定顺序
+    /// 桥接/延伸/修剪/T交点分段/碎段/洞口宽超段长/自由端/
+    /// 来源不明），app 可直接传给 core 逐笔输入的
+    /// `segment_flags` 进计算行备注，不必逐个 bool 翻译。
+    #[serde(default)]
+    pub flags: Vec<String>,
 }
 
 /// 墙中心线网络汇总。
@@ -749,6 +826,272 @@ fn opening_height_m(c: &GeoCandidate) -> f64 {
     }
 }
 
+/// T 交点分段的逐段元信息（v1.3.0，内部）：切口端与来源
+/// 跨度比较时要区分「被切开」与「被修剪」，故单独跟踪。
+#[derive(Debug, Clone, Copy, Default)]
+struct SegMeta {
+    split_at_t_junction: bool,
+    /// `a` 端是 T 交点切口（非原始墙端）
+    cut_a: bool,
+    /// `b` 端是 T 交点切口
+    cut_b: bool,
+}
+
+/// 主墙在 T 交点处分段（v1.3.0）：支墙端部落在主墙内部
+/// （端点投影在主墙内部、距主墙中心线 ≤ 半墙厚+2cm——含
+/// 支墙已按净长修剪到主墙内边线、及十字交点被分段止于
+/// 贯通墙边线两种形态）时，主墙在交点投影处切开。
+///
+/// 等价性：本函数只把每段中心线长分区为子段长之和、洞口按
+/// 中心投影归到所在子段（跨切口洞口按中心归属，扣减总量
+/// 不变），不改墙厚/图层；故在总长/`by_thickness`/洞口与
+/// 柱重叠扣减算完后调用，分段前后总量严格等价。切出子段
+/// <0.05m 的切点跳过（不产生会被 retain 丢弃的碎片丢长）。
+/// 转角（支墙端投影近主墙端点）不切，两墙都到交点口径不变。
+fn split_center_segs_at_t_junctions(
+    segs: Vec<CenterSeg>,
+    seg_openings: Vec<Vec<WallOpening>>,
+    scale: f64,
+) -> (Vec<CenterSeg>, Vec<Vec<WallOpening>>, Vec<SegMeta>) {
+    // 每段的切点（沿段方向距 a 的米制距离）
+    let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); segs.len()];
+    for (j, branch) in segs.iter().enumerate() {
+        for end in 0..2 {
+            let (endpoint, other_end) = if end == 0 {
+                (branch.a, branch.b)
+            } else {
+                (branch.b, branch.a)
+            };
+            let branch_dir = unit(sub(endpoint, other_end));
+            if branch_dir == (0.0, 0.0) {
+                continue;
+            }
+            for (i, main) in segs.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let di = main.dir();
+                if cross(branch_dir, di).abs() < 0.5 {
+                    continue; // 夹角 <30° 不算 T 形交点
+                }
+                let proj_t = dot(sub(endpoint, main.a), di);
+                if proj_t <= 0.05 || proj_t >= main.len() - 0.05 {
+                    continue; // 近主墙端点为转角，不切
+                }
+                let normal = (-di.1, di.0);
+                let lateral = dot(sub(endpoint, main.a), normal).abs();
+                if lateral > main.thickness_m / 2.0 + 0.02 {
+                    continue; // 支墙端未抵达主墙（自由端/隔空）
+                }
+                // 支墙主体须在主墙范围之外（贯穿主墙的整段已由
+                // split_crossings 处理，此处端部形态不重复切）
+                if dot(sub(other_end, main.a), normal).abs() <= main.thickness_m / 2.0 {
+                    continue;
+                }
+                cuts[i].push(proj_t);
+            }
+        }
+    }
+
+    let mut out_segs: Vec<CenterSeg> = Vec::new();
+    let mut out_openings: Vec<Vec<WallOpening>> = Vec::new();
+    let mut out_meta: Vec<SegMeta> = Vec::new();
+    for ((seg, openings), seg_cuts) in segs.into_iter().zip(seg_openings).zip(cuts) {
+        let len = seg.len();
+        let dir = seg.dir();
+        // 切点排序去重（同一交点多支墙/十字两侧重复报告），
+        // 且每子段 ≥0.05m（与 retain 阈值一致，防丢长）
+        let mut ts: Vec<f64> = seg_cuts
+            .into_iter()
+            .filter(|t| *t >= 0.05 && *t <= len - 0.05)
+            .collect();
+        ts.sort_by(|x, y| x.total_cmp(y));
+        let mut kept: Vec<f64> = Vec::new();
+        for t in ts {
+            let last = kept.last().copied().unwrap_or(0.0);
+            if t - last >= 0.05 && len - t >= 0.05 {
+                kept.push(t);
+            }
+        }
+        if kept.is_empty() {
+            out_segs.push(seg);
+            out_openings.push(openings);
+            out_meta.push(SegMeta::default());
+            continue;
+        }
+        let mut bounds: Vec<f64> = vec![0.0];
+        bounds.extend(kept.iter().copied());
+        bounds.push(len);
+        let piece_count = bounds.len() - 1;
+        // 洞口按中心投影归子段（中心在段外时归最近子段）
+        let mut piece_openings: Vec<Vec<WallOpening>> = vec![Vec::new(); piece_count];
+        for opening in openings {
+            let center_m = (opening.center.0 * scale, opening.center.1 * scale);
+            let t = dot(sub(center_m, seg.a), dir);
+            let idx = (0..piece_count)
+                .min_by(|&x, &y| {
+                    let dx = (bounds[x] - t).max(t - bounds[x + 1]).max(0.0);
+                    let dy = (bounds[y] - t).max(t - bounds[y + 1]).max(0.0);
+                    dx.total_cmp(&dy)
+                })
+                .unwrap_or(0);
+            piece_openings[idx].push(opening);
+        }
+        for k in 0..piece_count {
+            let (t0, t1) = (bounds[k], bounds[k + 1]);
+            // 桥接虚拟子段按子段区间裁剪，桥接标记只归含间隙的子段
+            let bridged_spans: Vec<(Pt, Pt)> = seg
+                .bridged_spans
+                .iter()
+                .filter_map(|&(p, q)| {
+                    let (tp, tq) = (dot(sub(p, seg.a), dir), dot(sub(q, seg.a), dir));
+                    let lo = tp.min(tq).max(t0);
+                    let hi = tp.max(tq).min(t1);
+                    (hi - lo > 0.001).then(|| (add(seg.a, mul(dir, lo)), add(seg.a, mul(dir, hi))))
+                })
+                .collect();
+            out_segs.push(CenterSeg {
+                a: add(seg.a, mul(dir, t0)),
+                b: add(seg.a, mul(dir, t1)),
+                thickness_m: seg.thickness_m,
+                layer: seg.layer.clone(),
+                bridged_spans,
+            });
+            out_meta.push(SegMeta {
+                split_at_t_junction: true,
+                cut_a: k > 0,
+                cut_b: k + 1 < piece_count,
+            });
+        }
+        out_openings.extend(piece_openings);
+    }
+    (out_segs, out_openings, out_meta)
+}
+
+/// 一段的来源归属与几何变更标记（v1.3.0，内部）。
+struct SegProvenance {
+    source_indices: Vec<usize>,
+    source_labels: Vec<String>,
+    bridged: bool,
+    extended: bool,
+    trimmed: bool,
+}
+
+/// 来源归属后置判定（v1.3.0）：`CenterSeg` 被 `room_face`
+/// 以字面量构造、不能加来源字段，故在网络建成后按几何把
+/// 每段归属到与之共线重叠的来源墙候选（方向平行、横向
+/// 偏移 ≤ 半墙厚量级、墙厚接近、投影重叠 >2cm），并以
+/// 来源跨度并集与本段跨度之差判定延伸/修剪：段超出并集
+/// >1cm 为延伸，并集超出段（且该端非 T 切口）>1cm 为
+/// 修剪；段内并集间隙 >2cm 或含桥接虚拟子段为桥接。
+fn segment_provenance(
+    seg: &CenterSeg,
+    meta: &SegMeta,
+    walls: &[GeoCandidate],
+    scale: f64,
+) -> SegProvenance {
+    let dir = seg.dir();
+    let normal = (-dir.1, dir.0);
+    let len = seg.len();
+    let mut source_indices: Vec<usize> = Vec::new();
+    let mut source_labels: Vec<String> = Vec::new();
+    // 来源跨度在本段坐标系的投影区间（未裁剪，延伸/修剪判定用）
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for (idx, c) in walls.iter().enumerate() {
+        if c.kind != GeoKind::Wall {
+            continue;
+        }
+        let Some((ca, cb)) = c.endpoints else {
+            continue;
+        };
+        let (ca, cb) = ((ca.0 * scale, ca.1 * scale), (cb.0 * scale, cb.1 * scale));
+        if dist(ca, cb) < 0.05 || !ca.0.is_finite() || !cb.0.is_finite() {
+            continue;
+        }
+        let cand_dir = unit(sub(cb, ca));
+        if cross(dir, cand_dir).abs() > 0.05 {
+            continue; // 不平行
+        }
+        let cand_t = snap_wall_thickness_m(c.width_m);
+        if (seg.thickness_m - cand_t).abs() > 0.10 {
+            continue; // 墙厚不接近（平行异厚墙不串来源）
+        }
+        let mid = mul(add(ca, cb), 0.5);
+        let lateral = dot(sub(mid, seg.a), normal).abs();
+        let min_t = seg.thickness_m.min(cand_t);
+        if lateral > (0.5 * min_t).max(0.06) + 0.03 {
+            continue; // 平行邻墙，不归属
+        }
+        let (ta, tb) = (dot(sub(ca, seg.a), dir), dot(sub(cb, seg.a), dir));
+        let interval = (ta.min(tb), ta.max(tb));
+        let overlap = interval.1.min(len) - interval.0.max(0.0);
+        if overlap <= 0.02 {
+            continue;
+        }
+        source_indices.push(idx);
+        source_labels.push(c.label.clone());
+        intervals.push(interval);
+    }
+
+    let bridged_span_len: f64 = seg
+        .bridged_spans
+        .iter()
+        .map(|&(p, q)| {
+            let (tp, tq) = (dot(sub(p, seg.a), dir), dot(sub(q, seg.a), dir));
+            (tp.max(tq).min(len) - tp.min(tq).max(0.0)).max(0.0)
+        })
+        .sum();
+    let (mut bridged, mut extended, mut trimmed) = (bridged_span_len > 0.001, false, false);
+    if !intervals.is_empty() {
+        let union_lo = intervals.iter().map(|i| i.0).fold(f64::INFINITY, f64::min);
+        let union_hi = intervals
+            .iter()
+            .map(|i| i.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        extended = union_lo > 0.01 || union_hi < len - 0.01;
+        trimmed = (union_lo < -0.01 && !meta.cut_a) || (union_hi > len + 0.01 && !meta.cut_b);
+        // 段内来源间隙（合并跨越的洞口/缺口）即桥接跨度
+        let mut clipped: Vec<(f64, f64)> = intervals
+            .iter()
+            .map(|i| (i.0.max(0.0), i.1.min(len)))
+            .filter(|i| i.1 > i.0)
+            .collect();
+        clipped.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut covered_to = clipped.first().map(|i| i.1).unwrap_or(0.0);
+        for interval in clipped.iter().skip(1) {
+            if interval.0 - covered_to > 0.02 {
+                bridged = true;
+            }
+            covered_to = covered_to.max(interval.1);
+        }
+    }
+    SegProvenance {
+        source_indices,
+        source_labels,
+        bridged,
+        extended,
+        trimmed,
+    }
+}
+
+/// 自由端个数（v1.3.0）：端点距其他任一墙段（点到段距离）
+/// > max(本段厚, 对方厚)/2 + 2cm 即自由端。支墙修剪端距
+/// 主墙中心线恰半墙厚、T 切口端距支墙段恰半主墙厚，均判
+/// 相连；孤立墙两端皆自由。
+fn free_end_count(segs: &[CenterSeg], idx: usize) -> u8 {
+    let seg = &segs[idx];
+    [seg.a, seg.b]
+        .iter()
+        .filter(|&&endpoint| {
+            !segs.iter().enumerate().any(|(j, other)| {
+                j != idx
+                    && point_segment_closest(endpoint, other.a, other.b).0
+                        <= seg.thickness_m.max(other.thickness_m) / 2.0 + 0.02
+            })
+        })
+        .count() as u8
+}
+
 /// 构建墙中心线网络。
 ///
 /// - `walls/openings/columns` 为已按类别拆分的候选（函数内仍按
@@ -946,38 +1289,113 @@ pub fn build_wall_network(
         column_overlap_deduction_m3 = column_overlap_deduction_m3.min(gross_volume_m3);
     }
 
+    // v1.3.0 T 交点分段：总长/by_thickness/洞口与柱重叠扣减
+    // 已在分段前算完，分段只分区段长、按中心投影归洞口，
+    // 总量严格等价（debug 断言 + 单测对账）
+    let pre_split_len: f64 = segs.iter().map(|s| s.len()).sum();
+    let pre_split_openings: usize = seg_openings.iter().map(|o| o.len()).sum();
+    let (segs, seg_openings, metas) = split_center_segs_at_t_junctions(segs, seg_openings, scale);
+    debug_assert!(
+        (segs.iter().map(|s| s.len()).sum::<f64>() - pre_split_len).abs() < 1e-9,
+        "T 交点分段后总长必须不变"
+    );
+    debug_assert_eq!(
+        seg_openings.iter().map(|o| o.len()).sum::<usize>(),
+        pre_split_openings,
+        "T 交点分段后挂载洞口数必须不变"
+    );
+
+    // 逐段来源/标记判定（自由端需全段集合，先于排序算）
+    let provenances: Vec<SegProvenance> = segs
+        .iter()
+        .zip(&metas)
+        .map(|(s, m)| segment_provenance(s, m, walls, scale))
+        .collect();
+    let free_ends: Vec<u8> = (0..segs.len()).map(|i| free_end_count(&segs, i)).collect();
+
     let mut segments: Vec<WallSegment> = segs
         .into_iter()
         .zip(seg_openings)
-        .map(|(s, openings)| WallSegment {
-            a: (s.a.0 / scale, s.a.1 / scale),
-            b: (s.b.0 / scale, s.b.1 / scale),
-            length_m: s.len(),
-            thickness_m: s.thickness_m,
-            layer: s.layer,
-            openings,
+        .zip(metas)
+        .zip(provenances)
+        .zip(free_ends)
+        .map(|((((s, openings), meta), prov), free_end_count)| {
+            let length_m = s.len();
+            let opening_width_sum: f64 = openings.iter().map(|o| o.width_m).sum();
+            let is_fragment = length_m < WALL_SEGMENT_FRAGMENT_MAX_M;
+            let opening_width_exceeds_length = opening_width_sum > length_m + 1e-9;
+            let mut flags: Vec<String> = Vec::new();
+            if prov.bridged {
+                flags.push("桥接".into());
+            }
+            if prov.extended {
+                flags.push("延伸".into());
+            }
+            if prov.trimmed {
+                flags.push("修剪".into());
+            }
+            if meta.split_at_t_junction {
+                flags.push("T交点分段".into());
+            }
+            if is_fragment {
+                flags.push("碎段".into());
+            }
+            if opening_width_exceeds_length {
+                flags.push("洞口宽超段长".into());
+            }
+            if free_end_count > 0 {
+                flags.push("自由端".into());
+            }
+            if prov.source_indices.is_empty() {
+                flags.push("来源不明".into());
+            }
+            // 端点规范化：字典序小端为 a，段 ID 排序与候选
+            // 输入方向无关（同图同序稳定）
+            let (a, b) = (
+                (s.a.0 / scale, s.a.1 / scale),
+                (s.b.0 / scale, s.b.1 / scale),
+            );
+            let (a, b) =
+                if b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)) == std::cmp::Ordering::Less {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+            WallSegment {
+                a,
+                b,
+                length_m,
+                thickness_m: s.thickness_m,
+                layer: s.layer,
+                openings,
+                id: String::new(), // 排序后统一赋值
+                source_indices: prov.source_indices,
+                source_labels: prov.source_labels,
+                bridged: prov.bridged,
+                extended: prov.extended,
+                trimmed: prov.trimmed,
+                split_at_t_junction: meta.split_at_t_junction,
+                is_fragment,
+                opening_width_exceeds_length,
+                has_free_end: free_end_count > 0,
+                free_end_count,
+                flags,
+            }
         })
         .collect();
     segments.sort_by(|x, y| {
         x.a.0
-            .partial_cmp(&y.a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(
-                x.a.1
-                    .partial_cmp(&y.a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-            .then(
-                x.b.0
-                    .partial_cmp(&y.b.0)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
-            .then(
-                x.b.1
-                    .partial_cmp(&y.b.1)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            .total_cmp(&y.a.0)
+            .then(x.a.1.total_cmp(&y.a.1))
+            .then(x.b.0.total_cmp(&y.b.0))
+            .then(x.b.1.total_cmp(&y.b.1))
+            .then(x.thickness_m.total_cmp(&y.thickness_m))
+            .then(x.layer.cmp(&y.layer))
     });
+    // 稳定段 ID：确定性排序后顺序赋值 W001…
+    for (i, seg) in segments.iter_mut().enumerate() {
+        seg.id = format!("W{:03}", i + 1);
+    }
 
     WallNetwork {
         segments,
@@ -1098,7 +1516,8 @@ mod tests {
             wall((4000.0, 120.0), (4000.0, 5880.0)),
         ];
         let net = build_wall_network(&doc, &walls, &[], &[], 3.0);
-        assert_eq!(net.segments.len(), 5, "{net:?}");
+        // v1.3.0：上下主墙各在内墙 T 交点处分段，5 段→7 段，总长不变
+        assert_eq!(net.segments.len(), 7, "{net:?}");
         assert!(
             (net.total_centerline_m - 33.76).abs() < 1e-6,
             "{}",
@@ -1138,7 +1557,8 @@ mod tests {
             ),
         ];
         let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
-        assert_eq!(net.segments.len(), 5, "{net:?}");
+        // v1.3.0 T 分段后 7 段（上下主墙各切两段），总量/扣减不变
+        assert_eq!(net.segments.len(), 7, "{net:?}");
         assert!(
             (net.total_centerline_m - 33.76).abs() < 1e-6,
             "{}",
@@ -1167,9 +1587,10 @@ mod tests {
                 .iter()
                 .any(|o| o.spec_code.as_deref() == Some("C1515"))
         );
-        // 无洞口的共线大间隙不连通（间隙 1.5m 无窗时保持两段）
+        // 无洞口的共线大间隙不连通（间隙 1.5m 无窗时南墙保持两段；
+        // v1.3.0 T 分段再切南墙长段与北墙，共 8 段）
         let net2 = build_wall_network(&doc, &walls, &openings[..1], &[], 3.0);
-        assert_eq!(net2.segments.len(), 6, "{net2:?}");
+        assert_eq!(net2.segments.len(), 8, "{net2:?}");
         // 小间隙 <0.3m 无洞口也连通
         let walls_small_gap = vec![
             wall((0.0, 0.0), (3000.0, 0.0)),
@@ -1234,14 +1655,15 @@ mod tests {
 
     #[test]
     fn cross_junction_no_double_count() {
-        // 十字：横墙 8m 贯通，竖墙 6m 在横墙两侧净长 2.88+2.88
+        // 十字：横墙 8m 贯通（v1.3.0 在交点处分段为两段），
+        // 竖墙 6m 在横墙两侧净长 2.88+2.88，共 4 段总长不变
         let doc = make_doc(0.001);
         let walls = vec![
             wall((0.0, 3000.0), (8000.0, 3000.0)),
             wall((4000.0, 0.0), (4000.0, 6000.0)),
         ];
         let net = build_wall_network(&doc, &walls, &[], &[], 3.0);
-        assert_eq!(net.segments.len(), 3, "{net:?}");
+        assert_eq!(net.segments.len(), 4, "{net:?}");
         assert!(
             (net.total_centerline_m - (8.0 + 6.0 - 0.24)).abs() < 1e-6,
             "{}",
@@ -1437,5 +1859,209 @@ mod tests {
         assert!(net.unmounted_openings.is_empty(), "{net:?}");
         assert!((net.total_centerline_m - 2.1).abs() < 1e-6);
         assert!((net.opening_deduction_m3 - 0.98 * 2.1 * 0.24).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v130_segment_ids_provenance_and_flags() {
+        // 外墙 8×6 + 内墙 T 接上下主墙：主墙分段、段 ID 稳定、
+        // 来源下标可追溯、内墙修剪标记、闭合环无自由端
+        let doc = make_doc(0.001);
+        let walls = vec![
+            wall((0.0, 0.0), (8000.0, 0.0)),
+            wall((0.0, 6000.0), (8000.0, 6000.0)),
+            wall((0.0, 0.0), (0.0, 6000.0)),
+            wall((8000.0, 0.0), (8000.0, 6000.0)),
+            wall((4000.0, 120.0), (4000.0, 5880.0)),
+        ];
+        let net = build_wall_network(&doc, &walls, &[], &[], 3.0);
+        // ID 顺序赋值且唯一
+        let ids: Vec<&str> = net.segments.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["W001", "W002", "W003", "W004", "W005", "W006", "W007"]
+        );
+        // 同图重建 ID/几何逐段一致（稳定）；候选逆序输入 ID 仍同序
+        let net_again = build_wall_network(&doc, &walls, &[], &[], 3.0);
+        assert_eq!(net.segments, net_again.segments);
+        let mut reversed = walls.clone();
+        reversed.reverse();
+        // 逆序后来源下标随入参下标变化，但段几何与 ID 顺序不变
+        let net_rev = build_wall_network(&doc, &reversed, &[], &[], 3.0);
+        let geom = |n: &WallNetwork| {
+            n.segments
+                .iter()
+                .map(|s| (s.id.clone(), s.a, s.b, s.length_m))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(geom(&net), geom(&net_rev));
+        // T 分段子段：上下主墙各两段 4m，带分段标记、来源为主墙候选
+        let split: Vec<&WallSegment> = net
+            .segments
+            .iter()
+            .filter(|s| s.split_at_t_junction)
+            .collect();
+        assert_eq!(split.len(), 4, "{net:?}");
+        for seg in &split {
+            assert!((seg.length_m - 4.0).abs() < 1e-6, "{seg:?}");
+            assert!(seg.flags.iter().any(|f| f == "T交点分段"));
+            assert!(!seg.trimmed, "切口端不算修剪: {seg:?}");
+            assert_eq!(seg.source_indices.len(), 1, "{seg:?}");
+            assert!(seg.source_indices[0] <= 1, "来源应为上下主墙: {seg:?}");
+            assert_eq!(seg.source_labels, vec!["墙".to_string()]);
+        }
+        // 内墙：来源下标 4、净长 5.76；端点原止于内边线，
+        // 延伸+修剪净零，几何未超出/短于来源跨度
+        let inner = net
+            .segments
+            .iter()
+            .find(|s| s.source_indices == vec![4])
+            .unwrap();
+        assert!((inner.length_m - 5.76).abs() < 1e-6, "{inner:?}");
+        assert!(!inner.split_at_t_junction);
+        // 闭合环 + T 接：无自由端、无碎段
+        assert!(net.segments.iter().all(|s| !s.has_free_end), "{net:?}");
+        assert!(net.segments.iter().all(|s| !s.is_fragment));
+        // 分段等价：段长和 = total = by_thickness 和
+        let seg_sum: f64 = net.segments.iter().map(|s| s.length_m).sum();
+        assert!((seg_sum - net.total_centerline_m).abs() < 1e-9);
+        assert!((seg_sum - 33.76).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v130_t_split_equivalence_with_openings_and_column() {
+        // 主墙带窗、支墙 T 接、柱压主墙：分段后总长/by_thickness/
+        // 洞口扣减/柱重叠与分段前口径等价，窗归到所在子段
+        let doc = make_doc(0.001);
+        let walls = vec![
+            wall((0.0, 0.0), (8000.0, 0.0)),
+            wall((4000.0, 120.0), (4000.0, 4000.0)),
+        ];
+        let openings = vec![opening(
+            GeoKind::Window,
+            (2000.0, 0.0),
+            1.5,
+            Some(("C1515", 1500.0, 1500.0)),
+        )];
+        let col = GeoCandidate {
+            kind: GeoKind::Column,
+            confidence: 0.9,
+            center: (6000.0, 0.0),
+            bounds: (5800.0, -200.0, 6200.0, 200.0),
+            length_m: 0.4,
+            width_m: 0.4,
+            area_m2: 0.16,
+            label: "柱".into(),
+            layer: "柱子".into(),
+            ..Default::default()
+        };
+        let net = build_wall_network(&doc, &walls, &openings, &[col], 3.0);
+        // 主墙切两段 4+4，支墙净长 3.88（4.0-0.12），共 3 段
+        assert_eq!(net.segments.len(), 3, "{net:?}");
+        assert!((net.total_centerline_m - (8.0 + 3.88)).abs() < 1e-6);
+        assert_eq!(net.by_thickness.len(), 1);
+        assert!((net.by_thickness[0].1 - net.total_centerline_m).abs() < 1e-9);
+        let seg_sum: f64 = net.segments.iter().map(|s| s.length_m).sum();
+        assert!((seg_sum - net.total_centerline_m).abs() < 1e-9);
+        // 洞口扣减不变，窗挂在左子段（x<4000）
+        assert!((net.opening_deduction_m3 - 1.5 * 1.5 * 0.24).abs() < 1e-9);
+        let with_window: Vec<&WallSegment> = net
+            .segments
+            .iter()
+            .filter(|s| !s.openings.is_empty())
+            .collect();
+        assert_eq!(with_window.len(), 1);
+        assert!(with_window[0].b.0 <= 4000.0 + 1e-6, "{:?}", with_window[0]);
+        assert!(with_window[0].split_at_t_junction);
+        // 柱重叠扣减不变：0.4×0.24×3.0
+        assert!((net.column_overlap_deduction_m3 - 0.4 * 0.24 * 3.0).abs() < 1e-9);
+        // 支墙上端自由、下端接主墙：恰 1 个自由端
+        let branch = net
+            .segments
+            .iter()
+            .find(|s| s.source_indices == vec![1])
+            .unwrap();
+        assert_eq!(branch.free_end_count, 1, "{branch:?}");
+        assert!(branch.has_free_end);
+        assert!(branch.flags.iter().any(|f| f == "自由端"));
+    }
+
+    #[test]
+    fn v130_bridged_extended_trimmed_fragment_anomaly_flags() {
+        let doc = make_doc(0.001);
+        // 桥接：两墙墩跨 1.5m 窗洞连通为一段，来源两候选
+        let walls = vec![
+            wall((0.0, 0.0), (1000.0, 0.0)),
+            wall((2500.0, 0.0), (8000.0, 0.0)),
+        ];
+        let openings = vec![opening(
+            GeoKind::Window,
+            (1750.0, 0.0),
+            1.5,
+            Some(("C1515", 1500.0, 1500.0)),
+        )];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        let seg = &net.segments[0];
+        assert_eq!(seg.id, "W001");
+        assert!(seg.bridged, "{seg:?}");
+        assert_eq!(seg.source_indices, vec![0, 1]);
+        assert!(seg.flags.iter().any(|f| f == "桥接"));
+        assert_eq!(seg.free_end_count, 2, "孤立墙两端自由: {seg:?}");
+
+        // 延伸：空隙挂载窗把墙墩延伸覆盖窗宽（既有 beta.28 形态）
+        let walls = vec![wall((0.0, 0.0), (1900.0, 0.0))];
+        let openings = vec![window_ep((1900.0, 0.0), (4200.0, 0.0))];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        assert!(net.segments[0].extended, "{:?}", net.segments[0]);
+        assert!(net.segments[0].flags.iter().any(|f| f == "延伸"));
+
+        // 修剪：支墙原伸到主墙中心线，净长修剪到内边线
+        let walls = vec![
+            wall((0.0, 0.0), (8000.0, 0.0)),
+            wall((4000.0, 0.0), (4000.0, 4000.0)),
+        ];
+        let net = build_wall_network(&doc, &walls, &[], &[], 3.0);
+        let branch = net
+            .segments
+            .iter()
+            .find(|s| s.source_indices == vec![1])
+            .unwrap();
+        assert!((branch.length_m - 3.88).abs() < 1e-6, "{branch:?}");
+        assert!(branch.trimmed, "{branch:?}");
+        assert!(branch.flags.iter().any(|f| f == "修剪"));
+
+        // 碎段 + 洞口宽超段长：0.5m 短墙挂 0.9m 门
+        let walls = vec![wall((0.0, 0.0), (500.0, 0.0))];
+        let openings = vec![opening(
+            GeoKind::Door,
+            (250.0, 0.0),
+            0.9,
+            Some(("M0921", 900.0, 2100.0)),
+        )];
+        let net = build_wall_network(&doc, &walls, &openings, &[], 3.0);
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        let seg = &net.segments[0];
+        assert!(seg.is_fragment, "{seg:?}");
+        assert!(seg.opening_width_exceeds_length, "{seg:?}");
+        assert!(seg.flags.iter().any(|f| f == "碎段"));
+        assert!(seg.flags.iter().any(|f| f == "洞口宽超段长"));
+    }
+
+    #[test]
+    fn v130_old_segment_json_serde_default_compat() {
+        // 旧数据无 v1.3.0 字段：反序列化默认空 ID/无标记
+        let old: WallSegment = serde_json::from_str(
+            r#"{"a":[0.0,0.0],"b":[8000.0,0.0],"length_m":8.0,"thickness_m":0.24,"layer":"墙体","openings":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.id, "");
+        assert!(old.source_indices.is_empty());
+        assert!(old.source_labels.is_empty());
+        assert!(!old.bridged && !old.extended && !old.trimmed);
+        assert!(!old.split_at_t_junction && !old.is_fragment);
+        assert!(!old.opening_width_exceeds_length && !old.has_free_end);
+        assert_eq!(old.free_end_count, 0);
+        assert!(old.flags.is_empty());
     }
 }

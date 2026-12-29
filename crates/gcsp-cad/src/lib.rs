@@ -51,7 +51,9 @@ pub use sheet_scope::{
 };
 pub use storey_height::{storey_height_texts, storey_height_texts_in_scope};
 pub use tie_column::{TieColumnLabel, count_tie_column_labels, parse_tie_column_code};
-pub use wall_network::{WallNetwork, WallOpening, WallSegment, build_wall_network};
+pub use wall_network::{
+    WALL_SEGMENT_FRAGMENT_MAX_M, WallNetwork, WallOpening, WallSegment, build_wall_network,
+};
 
 /// 一条可计量/可绘制图元（图纸原始坐标）。
 ///
@@ -2933,6 +2935,23 @@ pub struct CadRenderOptions {
     pub unclaimed_prims: std::collections::HashSet<usize>,
     /// 当前分幅范围框（图纸坐标）：画布画青色虚线框示意算量范围。
     pub scope_bounds: Option<(f64, f64, f64, f64)>,
+    /// 逐笔墙段高亮（v1.3.0-beta.1）：定位逐笔行时圈出该段——
+    /// 粗红线+端点圆+中点标签（如 `W001 L8.94m T200`），画在
+    /// 最上层；平移/缩放/切图幅后由 app 持续传入同一段保持高亮。
+    /// 空=不画。坐标为图纸原始坐标。
+    pub highlight_segments: Vec<HighlightSegment>,
+}
+
+/// 一条待高亮的墙段（见 [`CadRenderOptions::highlight_segments`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HighlightSegment {
+    /// 段端点 a（图纸原始坐标）
+    pub a: (f64, f64),
+    /// 段端点 b（图纸原始坐标）
+    pub b: (f64, f64),
+    /// 中点标签（ASCII，如 `W001 L8.94m T200`；非 ASCII 字符
+    /// 画布小字库不支持时以 `?` 显示，完整信息在 app 右栏）
+    pub label: String,
 }
 
 impl Default for CadRenderOptions {
@@ -2958,6 +2977,7 @@ impl Default for CadRenderOptions {
             review_coloring: true,
             unclaimed_prims: std::collections::HashSet::new(),
             scope_bounds: None,
+            highlight_segments: Vec::new(),
         }
     }
 }
@@ -3047,6 +3067,7 @@ pub fn render_cad_preview_png(
         review_coloring: true,
         unclaimed_prims: HashSet::new(),
         scope_bounds: None,
+        highlight_segments: Vec::new(),
     };
     render_cad_preview_png_ex(doc, out_png, width, height, &opts)
 }
@@ -3398,6 +3419,8 @@ fn render_cad_pixmap(
             );
         }
     }
+    // v1.3.0-beta.1 逐笔墙段高亮（最上层）：粗线圈段+端点+中点标签
+    draw_highlight_segments(&mut pixmap, opts, &to_s, width, height);
     Ok(pixmap)
 }
 
@@ -3521,6 +3544,229 @@ fn draw_underlay(
             None,
         );
     });
+}
+
+/// v1.3.0-beta.1 逐笔墙段高亮：半透明粗光晕 + 红色粗线圈出整段，
+/// 两端点白环红心圆，中点上方红底白字标签（如 `W001 L8.94m T200`）。
+/// 标签用 3x5 小字库绘制（仅 ASCII 大写/数字/常用符号，小写转大写，
+/// 其余以 `?` 显示）；标签位置钳制在画布内，段在画布外时不画。
+fn draw_highlight_segments(
+    pixmap: &mut tiny_skia::Pixmap,
+    opts: &CadRenderOptions,
+    to_s: &dyn Fn(f64, f64) -> (f32, f32),
+    width: u32,
+    height: u32,
+) {
+    for seg in &opts.highlight_segments {
+        if !(seg.a.0.is_finite()
+            && seg.a.1.is_finite()
+            && seg.b.0.is_finite()
+            && seg.b.1.is_finite())
+        {
+            continue;
+        }
+        let p1 = to_s(seg.a.0, seg.a.1);
+        let p2 = to_s(seg.b.0, seg.b.1);
+        // 整段都在画布外（留标签余量）时跳过
+        let (min_x, max_x) = (p1.0.min(p2.0), p1.0.max(p2.0));
+        let (min_y, max_y) = (p1.1.min(p2.1), p1.1.max(p2.1));
+        if max_x < -80.0
+            || max_y < -40.0
+            || min_x > width as f32 + 80.0
+            || min_y > height as f32 + 40.0
+        {
+            continue;
+        }
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(p1.0, p1.1);
+        pb.line_to(p2.0, p2.1);
+        if let Some(path) = pb.finish() {
+            for (w, rgba) in [
+                (10.0f32, (239u8, 68u8, 68u8, 90u8)),
+                (4.6, (220, 38, 38, 255)),
+            ] {
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color(tiny_skia::Color::from_rgba8(rgba.0, rgba.1, rgba.2, rgba.3));
+                paint.anti_alias = true;
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &tiny_skia::Stroke {
+                        width: w,
+                        line_cap: tiny_skia::LineCap::Round,
+                        ..Default::default()
+                    },
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+        for (x, y) in [p1, p2] {
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(x, y, 6.0);
+            if let Some(path) = pb.finish() {
+                let mut fill = tiny_skia::Paint::default();
+                fill.set_color(tiny_skia::Color::from_rgba8(220, 38, 38, 255));
+                fill.anti_alias = true;
+                pixmap.fill_path(
+                    &path,
+                    &fill,
+                    tiny_skia::FillRule::Winding,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+                let mut ring = tiny_skia::Paint::default();
+                ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+                ring.anti_alias = true;
+                pixmap.stroke_path(
+                    &path,
+                    &ring,
+                    &tiny_skia::Stroke {
+                        width: 2.0,
+                        ..Default::default()
+                    },
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            }
+        }
+        if !seg.label.trim().is_empty() {
+            let mid = ((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5);
+            draw_segment_label(pixmap, mid.0, mid.1 - 16.0, &seg.label, width, height);
+        }
+    }
+}
+
+/// 3x5 小字库单字点阵（每行 3 位，`#`=画点）；不支持的字符返回 `?`。
+fn mini_glyph(c: char) -> [&'static str; 5] {
+    match c.to_ascii_uppercase() {
+        'A' => [".#.", "#.#", "###", "#.#", "#.#"],
+        'B' => ["##.", "#.#", "##.", "#.#", "##."],
+        'C' => [".##", "#..", "#..", "#..", ".##"],
+        'D' => ["##.", "#.#", "#.#", "#.#", "##."],
+        'E' => ["###", "#..", "##.", "#..", "###"],
+        'F' => ["###", "#..", "##.", "#..", "#.."],
+        'G' => [".##", "#..", "#.#", "#.#", ".#."],
+        'H' => ["#.#", "#.#", "###", "#.#", "#.#"],
+        'I' => ["###", ".#.", ".#.", ".#.", "###"],
+        'J' => ["..#", "..#", "..#", "#.#", ".#."],
+        'K' => ["#.#", "#.#", "##.", "#.#", "#.#"],
+        'L' => ["#..", "#..", "#..", "#..", "###"],
+        'M' => ["#.#", "###", "#.#", "#.#", "#.#"],
+        'N' => ["#.#", "###", "###", "#.#", "#.#"],
+        'O' => [".#.", "#.#", "#.#", "#.#", ".#."],
+        'P' => ["##.", "#.#", "##.", "#..", "#.."],
+        'Q' => [".#.", "#.#", "#.#", "##.", ".##"],
+        'R' => ["##.", "#.#", "##.", "#.#", "#.#"],
+        'S' => [".##", "#..", ".#.", "..#", "##."],
+        'T' => ["###", ".#.", ".#.", ".#.", ".#."],
+        'U' => ["#.#", "#.#", "#.#", "#.#", "###"],
+        'V' => ["#.#", "#.#", "#.#", "#.#", ".#."],
+        'W' => ["#.#", "#.#", "#.#", "###", "#.#"],
+        'X' => ["#.#", "#.#", ".#.", "#.#", "#.#"],
+        'Y' => ["#.#", "#.#", ".#.", ".#.", ".#."],
+        'Z' => ["###", "..#", ".#.", "#..", "###"],
+        '0' => ["###", "#.#", "#.#", "#.#", "###"],
+        '1' => [".#.", "##.", ".#.", ".#.", "###"],
+        '2' => ["##.", "..#", ".#.", "#..", "###"],
+        '3' => ["##.", "..#", ".#.", "..#", "##."],
+        '4' => ["#.#", "#.#", "###", "..#", "..#"],
+        '5' => ["###", "#..", "##.", "..#", "##."],
+        '6' => [".##", "#..", "##.", "#.#", ".#."],
+        '7' => ["###", "..#", ".#.", ".#.", ".#."],
+        '8' => [".#.", "#.#", ".#.", "#.#", ".#."],
+        '9' => [".#.", "#.#", ".##", "..#", "##."],
+        '.' => ["...", "...", "...", "...", ".#."],
+        '-' => ["...", "...", "###", "...", "..."],
+        '/' => ["..#", "..#", ".#.", "#..", "#.."],
+        ':' => ["...", ".#.", "...", ".#.", "..."],
+        '+' => ["...", ".#.", "###", ".#.", "..."],
+        '(' => ["..#", ".#.", ".#.", ".#.", "..#"],
+        ')' => ["#..", ".#.", ".#.", ".#.", "#.."],
+        ' ' => ["...", "...", "...", "...", "..."],
+        _ => ["##.", "..#", ".#.", "...", ".#."],
+    }
+}
+
+/// 段中点标签：红底白字胶囊（矩形近似），中心对齐 (cx, cy) 并钳制在画布内。
+fn draw_segment_label(
+    pixmap: &mut tiny_skia::Pixmap,
+    cx: f32,
+    cy: f32,
+    label: &str,
+    width: u32,
+    height: u32,
+) {
+    let chars: Vec<char> = label.chars().take(40).collect();
+    if chars.is_empty() {
+        return;
+    }
+    // 每字 3 点阵 *2px + 2px 间距，高 5*2=10px，内衬 5/4
+    let text_w = chars.len() as f32 * 8.0 - 2.0;
+    let (bw, bh) = (text_w + 10.0, 18.0f32);
+    let x0 = (cx - bw * 0.5).clamp(2.0, (width as f32 - bw - 2.0).max(2.0));
+    let y0 = (cy - bh * 0.5).clamp(2.0, (height as f32 - bh - 2.0).max(2.0));
+    let mut pb = tiny_skia::PathBuilder::new();
+    if let Some(rect) = tiny_skia::Rect::from_xywh(x0, y0, bw, bh) {
+        pb.push_rect(rect);
+    }
+    if let Some(path) = pb.finish() {
+        let mut fill = tiny_skia::Paint::default();
+        fill.set_color(tiny_skia::Color::from_rgba8(185, 28, 28, 242));
+        fill.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &fill,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        let mut ring = tiny_skia::Paint::default();
+        ring.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+        ring.anti_alias = true;
+        pixmap.stroke_path(
+            &path,
+            &ring,
+            &tiny_skia::Stroke {
+                width: 1.4,
+                ..Default::default()
+            },
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+    paint.anti_alias = false;
+    for (i, c) in chars.iter().enumerate() {
+        let gx = x0 + 5.0 + i as f32 * 8.0;
+        let gy = y0 + 4.0;
+        for (row, line) in mini_glyph(*c).iter().enumerate() {
+            for (col, ch) in line.chars().enumerate() {
+                if ch != '#' {
+                    continue;
+                }
+                let mut pb = tiny_skia::PathBuilder::new();
+                if let Some(rect) = tiny_skia::Rect::from_xywh(
+                    gx + col as f32 * 2.0,
+                    gy + row as f32 * 2.0,
+                    2.0,
+                    2.0,
+                ) {
+                    pb.push_rect(rect);
+                }
+                if let Some(path) = pb.finish() {
+                    pixmap.fill_path(
+                        &path,
+                        &paint,
+                        tiny_skia::FillRule::Winding,
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// 手动描量叠加标记：绿线连顶点、顶点圆点（首点琥珀色示闭合目标），
@@ -5162,6 +5408,52 @@ mod tests {
             "{wx},{wy}"
         );
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn highlight_segment_draws_red_line_and_label() {
+        // v1.3.0-beta.1 段高亮：段中点附近应出现高亮红像素，
+        // 无高亮时同位置不应有该红（与底图/图元色区分）
+        let doc = build_demo_drawing();
+        let base = CadRenderOptions {
+            zoom: 1.0,
+            focus_bounds: Some((0.0, 0.0, 5400.0, 4200.0)),
+            ..Default::default()
+        };
+        let plain = render_cad_pixmap_for_test(&doc, 960, 600, &base, false);
+        let mut opts = base.clone();
+        opts.highlight_segments = vec![HighlightSegment {
+            a: (1000.0, 2100.0),
+            b: (4400.0, 2100.0),
+            label: "W001 L3.40m T200".into(),
+        }];
+        let hi = render_cad_pixmap_for_test(&doc, 960, 600, &opts, false);
+        let red_count = |pm: &tiny_skia::Pixmap| {
+            pm.data()
+                .chunks_exact(4)
+                .filter(|px| px[0] > 180 && px[1] < 90 && px[2] < 90)
+                .count()
+        };
+        assert!(
+            red_count(&hi) > red_count(&plain) + 500,
+            "highlight red {} vs plain {}",
+            red_count(&hi),
+            red_count(&plain)
+        );
+        // 画布外段/非有限坐标不崩
+        opts.highlight_segments = vec![
+            HighlightSegment {
+                a: (1e9, 1e9),
+                b: (1e9 + 1000.0, 1e9),
+                label: "W999".into(),
+            },
+            HighlightSegment {
+                a: (f64::NAN, 0.0),
+                b: (0.0, 0.0),
+                label: String::new(),
+            },
+        ];
+        let _ = render_cad_pixmap_for_test(&doc, 320, 200, &opts, false);
     }
 
     #[test]

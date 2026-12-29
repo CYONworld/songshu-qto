@@ -68,6 +68,21 @@
 //!   砌体工程小计只含砌体墙体积 m³（用户疑「砌体平方」即旧
 //!   小计同列 m³+m² 所致，砌体行本身恒 m³）。
 //!
+//! - 逐笔行（v1.3.0）：[`AutoWallInput::segment_id`] 非空的墙段
+//!   一段一行（L2 组小计行 + L3 逐段行，行名含段 ID/墙厚/长，
+//!   公式长×(逐段高度或净高)×厚−本段洞口扣减−本段柱重叠−
+//!   构造柱按段长分摊−人工扣减，来源绑定段 ID/端点/标记，
+//!   未确认段标待核对）；无段 ID 保持原分组单行（金标不变），
+//!   同组无段 ID 余段合并「无段ID汇总」行。逐笔和与组总量
+//!   对账（无逐段高度/人工扣减/单段下限 0 时严格相等，差异
+//!   在组小计备注明示）。人工扣减
+//!   （[`AutoWallInput::manual_deduction_m3`]）与自动扣减分开
+//!   记账、公式明示。调用方只有组级柱重叠总量时用
+//!   [`distribute_column_overlap_deduction_by_length`] 按段长
+//!   分摊，禁止全压第一段；洞口只给组级面积、构造柱组级
+//!   扣减在逐笔模式内同样按段长分摊并警告。抹灰仍按组行
+//!   m²（逐段抹灰未做）。
+//!
 //! 防双入口重复计量：所有生成行备注统一带 [`AUTO_TAKEOFF_MARK`]；
 //! [`clear_auto_takeoff_rows`] 同时清理新标记与旧两入口标记
 //! （[`LEGACY_GEO_MARK`] / [`LEGACY_COMPONENT_MARK`]），人工覆盖/锁定行
@@ -163,6 +178,47 @@ pub struct AutoWallInput {
     /// 旧数据默认砌体（既有口径不变）。
     #[serde(default)]
     pub material: WallMaterial,
+    /// 稳定段 ID（v1.3.0，如墙网 `W001`）：非空时本段进入
+    /// 逐笔行模式——一段一行生成计算行（行名含段 ID/墙厚/长，
+    /// 来源绑定段 ID），同材质同墙厚组保留组小计行；为空保持
+    /// 原分组行为（金标口径不变）。同一次输入内段 ID 应唯一，
+    /// 重复时警告并以 `#n` 区分量测标签。不得含 `[]`/控制字符
+    /// （公式注释用）。旧数据默认空串。
+    #[serde(default)]
+    pub segment_id: String,
+    /// 段端点 a（v1.3.0，图纸原始坐标，与墙网 `WallSegment.a`
+    /// 同系）：逐笔行来源定位用，不参与计量。旧数据默认 None。
+    #[serde(default)]
+    pub segment_a: Option<(f64, f64)>,
+    /// 段端点 b（v1.3.0），见 `segment_a`。
+    #[serde(default)]
+    pub segment_b: Option<(f64, f64)>,
+    /// 段标记标签（v1.3.0，如墙网 `flags` 的
+    /// 桥接/延伸/修剪/T交点分段/碎段/洞口宽超段长/自由端）：
+    /// 进逐笔行备注/特征，异常标记另汇总警告。旧数据默认空。
+    #[serde(default)]
+    pub segment_flags: Vec<String>,
+    /// 逐段墙高（m，v1.3.0）：Some 时逐笔公式用此高度
+    /// （已是该段计量高度，core 不再扣梁高——调用方给净高
+    /// 还是毛高须自行统一并在来源说明中明示）；None 用组
+    /// 净高口径（砌体层高-梁高、其余层高）。旧数据默认 None。
+    #[serde(default)]
+    pub height_m: Option<f64>,
+    /// 本段是否已人工确认（v1.3.0）：false 时逐笔行标
+    /// 「待核对：本段未确认」并警告。默认 false（不悄悄
+    /// 视为已确认），调用方确认后显式置 true。
+    #[serde(default)]
+    pub confirmed: bool,
+    /// 人工扣减体积（m³，v1.3.0）：与自动扣减（洞口/柱
+    /// 重叠/构造柱）分开记账，逐笔公式明示 `-X[人工扣减]`，
+    /// 不得混入 `opening_deduction_m3` 等自动扣减字段。
+    /// 必须 ≥0（人工增量不在此字段表达）。旧数据默认 0。
+    #[serde(default)]
+    pub manual_deduction_m3: f64,
+    /// 人工扣减说明（v1.3.0）：扣减 >0 时应填写理由，
+    /// 进逐笔行备注；为空时警告。旧数据默认空串。
+    #[serde(default)]
+    pub manual_deduction_note: String,
 }
 
 impl AutoWallInput {
@@ -175,7 +231,54 @@ impl AutoWallInput {
             opening_deduction_m3: 0.0,
             column_overlap_deduction_m3: 0.0,
             material: WallMaterial::Masonry,
+            segment_id: String::new(),
+            segment_a: None,
+            segment_b: None,
+            segment_flags: Vec::new(),
+            height_m: None,
+            confirmed: false,
+            manual_deduction_m3: 0.0,
+            manual_deduction_note: String::new(),
         }
+    }
+
+    /// 标稳定段 ID 与端点（v1.3.0 逐笔行模式，见字段说明）。
+    /// 端点为图纸原始坐标；无端点传 None。
+    pub fn with_segment(
+        mut self,
+        segment_id: impl Into<String>,
+        segment_a: Option<(f64, f64)>,
+        segment_b: Option<(f64, f64)>,
+    ) -> Self {
+        self.segment_id = segment_id.into();
+        self.segment_a = segment_a;
+        self.segment_b = segment_b;
+        self
+    }
+
+    /// 标段标记标签（v1.3.0，如墙网 `WallSegment.flags`）。
+    pub fn with_segment_flags(mut self, flags: Vec<String>) -> Self {
+        self.segment_flags = flags;
+        self
+    }
+
+    /// 标逐段墙高（m，v1.3.0，见 `height_m` 字段口径）。
+    pub fn with_height_m(mut self, height_m: f64) -> Self {
+        self.height_m = Some(height_m);
+        self
+    }
+
+    /// 标本段已人工确认（v1.3.0，默认未确认标待核对）。
+    pub fn with_confirmed(mut self, confirmed: bool) -> Self {
+        self.confirmed = confirmed;
+        self
+    }
+
+    /// 挂人工扣减（m³ + 说明，v1.3.0，与自动扣减分开记账）。
+    pub fn with_manual_deduction(mut self, deduction_m3: f64, note: impl Into<String>) -> Self {
+        self.manual_deduction_m3 = deduction_m3;
+        self.manual_deduction_note = note.into();
+        self
     }
 
     /// 标墙材质（混凝土/未知，见 [`WallMaterial`]）。
@@ -194,6 +297,53 @@ impl AutoWallInput {
     pub fn with_column_overlap_deduction_m3(mut self, deduction_m3: f64) -> Self {
         self.column_overlap_deduction_m3 = deduction_m3;
         self
+    }
+}
+
+/// 组级扣减总量按段长比例分摊到各段（v1.3.0）：调用方只有
+/// 组级总量（如墙网 `column_overlap_deduction_m3` 全组一个数）
+/// 而逐笔行需要本段扣减时用此分摊，**禁止把总量全压第一段**
+/// （第一段公式扣减失真、其余段虚高，逐段复核无从对账）。
+///
+/// 返回与 `segment_lengths_m` 等长的分摊量，合计与 `total_m3`
+/// 严格相等（末段取余数吸收浮点误差）。`total_m3` 非正/非
+/// 有限时全零；段长非正/非有限按零权重，全零权重时等分
+/// （保总量不丢失，调用方应先校验段长）。
+pub fn apportion_deduction_by_length(total_m3: f64, segment_lengths_m: &[f64]) -> Vec<f64> {
+    if segment_lengths_m.is_empty() {
+        return Vec::new();
+    }
+    if !total_m3.is_finite() || total_m3 <= 0.0 {
+        return vec![0.0; segment_lengths_m.len()];
+    }
+    let weights: Vec<f64> = segment_lengths_m
+        .iter()
+        .map(|l| if l.is_finite() && *l > 0.0 { *l } else { 0.0 })
+        .collect();
+    let weight_sum: f64 = weights.iter().sum();
+    let mut shares: Vec<f64> = if weight_sum > 0.0 {
+        weights.iter().map(|w| total_m3 * w / weight_sum).collect()
+    } else {
+        vec![total_m3 / segment_lengths_m.len() as f64; segment_lengths_m.len()]
+    };
+    // 末段取余数：分摊合计与总量严格相等（对账不差浮点尾数）
+    let assigned: f64 = shares[..shares.len() - 1].iter().sum();
+    let last = shares.len() - 1;
+    shares[last] = total_m3 - assigned;
+    shares
+}
+
+/// 把组级墙柱重叠扣减总量按段长比例分摊写入各段输入
+/// （v1.3.0）：覆盖各段原 `column_overlap_deduction_m3`
+/// （组总量模式与逐段已算模式二选一，勿混用）。调用方只有
+/// 墙网组级 `column_overlap_deduction_m3` 时必须经此分摊
+/// 再生成逐笔行，禁止全压第一段。分摊规则见
+/// [`apportion_deduction_by_length`]。
+pub fn distribute_column_overlap_deduction_by_length(walls: &mut [AutoWallInput], total_m3: f64) {
+    let lengths: Vec<f64> = walls.iter().map(|w| w.centerline_length_m).collect();
+    let shares = apportion_deduction_by_length(total_m3, &lengths);
+    for (wall, share) in walls.iter_mut().zip(shares) {
+        wall.column_overlap_deduction_m3 = share;
     }
 }
 
@@ -972,6 +1122,8 @@ pub fn build_auto_takeoff(
         thickness_notes: Vec<String>,
         layers: Vec<String>,
         sources: Vec<String>,
+        /// 本组逐段输入（v1.3.0 逐笔行模式用；无段 ID 时不读）
+        entries: Vec<AutoWallInput>,
     }
     // 按（材质，墙厚mm）分组：混凝土/未知不与砌体同组（beta.29 A3）
     let mut wall_groups: BTreeMap<(WallMaterial, i64), WallGroup> = BTreeMap::new();
@@ -985,6 +1137,31 @@ pub fn build_auto_takeoff(
             &format!("第{}段墙柱重叠扣减体积", i + 1),
             w.column_overlap_deduction_m3,
         )?;
+        // v1.3.0 逐段字段校验：逐段高为正、人工扣减非负、
+        // 段 ID 不含公式注释定界符、端点有限
+        if let Some(h) = w.height_m {
+            check_positive(&format!("第{}段墙逐段墙高", i + 1), h)?;
+        }
+        check_non_negative(
+            &format!("第{}段墙人工扣减体积", i + 1),
+            w.manual_deduction_m3,
+        )?;
+        if w.segment_id
+            .chars()
+            .any(|c| matches!(c, '[' | ']') || c.is_control())
+        {
+            return Err(format!(
+                "第{}段墙 segment_id 不得含 [] 或控制字符（公式注释用）",
+                i + 1
+            ));
+        }
+        for (name, pt) in [("segment_a", w.segment_a), ("segment_b", w.segment_b)] {
+            if let Some((x, y)) = pt
+                && (!x.is_finite() || !y.is_finite())
+            {
+                return Err(format!("第{}段墙 {name} 坐标必须为有限数", i + 1));
+            }
+        }
         let used_default_thickness = w.thickness_m.is_none();
         let t = w.thickness_m.unwrap_or(p.default_wall_thickness_m);
         check_positive(&format!("第{}段墙厚", i + 1), t)?;
@@ -1002,6 +1179,7 @@ pub fn build_auto_takeoff(
                 thickness_notes: Vec::new(),
                 layers: Vec::new(),
                 sources: Vec::new(),
+                entries: Vec::new(),
             });
         g.centerline_m += w.centerline_length_m;
         g.segments += 1;
@@ -1013,6 +1191,7 @@ pub fn build_auto_takeoff(
         }
         push_unique(&mut g.layers, w.layer.trim());
         push_unique(&mut g.sources, w.source_label.trim());
+        g.entries.push(w.clone());
     }
 
     // 待补参数 warnings（行备注同步标「待补参数」，默认值可用但不明示不行）
@@ -1528,7 +1707,7 @@ pub fn build_auto_takeoff(
             let mut row = CalcRow::item_from_measurement(
                 2,
                 Specialty::Civil,
-                volume_row_name,
+                volume_row_name.clone(),
                 volume_formula,
                 "m³",
                 format!(
@@ -1572,8 +1751,398 @@ pub fn build_auto_takeoff(
             if !review_txt.is_empty() {
                 row.item_feature.push_str("；墙厚/洞口待核对（见备注）");
             }
-            body.push(row);
-            out.item_count += 1;
+            // ---------- v1.3.0 逐笔行模式 ----------
+            // 本组任一段带 segment_id 时：L2 组小计行 + L3 一段一行
+            // （无段 ID 的余段合并一行「无段ID汇总」），公式
+            // 长×(逐段高度或净高)×厚−本段洞口−本段柱重叠−构造柱
+            // 分摊−人工扣减，自动/人工扣减分开记账明示。无段 ID
+            // 时 segment_rows 为 None，保持原分组单行（金标不变）。
+            let segment_rows: Option<(CalcRow, Vec<CalcRow>, f64)> = if g
+                .entries
+                .iter()
+                .any(|e| !e.segment_id.trim().is_empty())
+            {
+                let lengths: Vec<f64> = g.entries.iter().map(|e| e.centerline_length_m).collect();
+                // 洞口扣减：逐段已给（组和>0）用逐段值；只给组级
+                // 洞口面积时按段长比例分摊体积并警告（不全压首段）
+                let opening_apportioned = opening_deduction <= 1e-9 && opening_area > 1e-9;
+                let opening_shares: Vec<f64> = if opening_apportioned {
+                    warnings.push(format!(
+                            "{wall_desc}逐笔行洞口扣减未逐段给出，组级洞口面积 {opening_area:.3}m²×墙厚已按段长比例分摊到各段，请核对洞口实际所在段后逐段填写"
+                        ));
+                    apportion_deduction_by_length(opening_area * thickness_m, &lengths)
+                } else {
+                    g.entries.iter().map(|e| e.opening_deduction_m3).collect()
+                };
+                // 构造柱扣减只有组级总量：按段长比例分摊
+                let tie_shares = apportion_deduction_by_length(tie_deduction, &lengths);
+                // 段 ID 重复检测（量测标签以 #n 区分，防 upsert 串段）
+                let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for e in &g.entries {
+                    let id = e.segment_id.trim();
+                    if !id.is_empty() {
+                        *id_counts.entry(id.to_string()).or_insert(0) += 1;
+                    }
+                }
+                for (id, count) in &id_counts {
+                    if *count > 1 {
+                        warnings.push(format!(
+                                "{wall_desc}段 ID {id} 重复 {count} 次，逐笔行量测已以 #n 区分，请核对段 ID 唯一性"
+                            ));
+                    }
+                }
+                let mut id_seen: BTreeMap<String, usize> = BTreeMap::new();
+                let mut rows: Vec<CalcRow> = Vec::new();
+                let mut total = 0.0;
+                let mut any_clamped = false;
+                let mut unconfirmed_ids: Vec<String> = Vec::new();
+                let mut anomaly_ids: Vec<String> = Vec::new();
+                // 无段 ID 余段汇总（fallback 长等）：长/扣减分别合计，
+                // 高度逐段不同时毛量按 Σ长×高 字面量明示
+                let mut rest_len = 0.0;
+                let mut rest_gross_terms: Vec<String> = Vec::new();
+                let mut rest_opening = 0.0;
+                let mut rest_column = 0.0;
+                let mut rest_tie = 0.0;
+                let mut rest_manual = 0.0;
+                let mut rest_manual_notes: Vec<String> = Vec::new();
+                let mut rest_count = 0usize;
+                for (idx, e) in g.entries.iter().enumerate() {
+                    let seg_opening = opening_shares[idx];
+                    let seg_tie = tie_shares[idx];
+                    let height_m = e.height_m.unwrap_or(net_height_m);
+                    let id = e.segment_id.trim().to_string();
+                    if id.is_empty() {
+                        rest_count += 1;
+                        rest_len += e.centerline_length_m;
+                        rest_gross_terms.push(format!(
+                            "{}*{}",
+                            fmt_deduction(e.centerline_length_m),
+                            fmt_deduction(height_m)
+                        ));
+                        rest_opening += seg_opening;
+                        rest_column += e.column_overlap_deduction_m3;
+                        rest_tie += seg_tie;
+                        rest_manual += e.manual_deduction_m3;
+                        if e.manual_deduction_m3 > 1e-9 {
+                            if e.manual_deduction_note.trim().is_empty() {
+                                warnings.push(format!(
+                                    "{wall_desc}无段ID墙人工扣减 {:.4}m³ 无说明，请补扣减理由",
+                                    e.manual_deduction_m3
+                                ));
+                            } else {
+                                push_unique(&mut rest_manual_notes, e.manual_deduction_note.trim());
+                            }
+                        }
+                        continue;
+                    }
+                    let nth = {
+                        let n = id_seen.entry(id.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    let id_tag = if id_counts.get(&id).copied().unwrap_or(0) > 1 {
+                        format!("{id}#{nth}")
+                    } else {
+                        id.clone()
+                    };
+                    let seg_meas = meas_alloc.upsert(
+                        e.layer.trim(),
+                        MeasureKind::Length,
+                        e.centerline_length_m,
+                        "m",
+                        format!("{meas_prefix} / 墙段{id_tag}中心线长（{mat_qual}{t_mm}厚）"),
+                    );
+                    let (height_expr, height_txt) = match e.height_m {
+                        Some(h) => (
+                            format!("{}[逐段墙高]", fmt_deduction(h)),
+                            format!("逐段墙高 {}m（调用方给定，不再扣梁高）", fmt_num(h)),
+                        ),
+                        None => (
+                            vol_height_expr.clone(),
+                            if beam_h > 0.0 {
+                                format!(
+                                    "砌筑净高 {}m（层高{}-梁高{}）",
+                                    fmt_num(net_height_m),
+                                    fmt_num(p.storey_height_m),
+                                    fmt_num(beam_h)
+                                )
+                            } else {
+                                format!("层高 {}m", fmt_num(p.storey_height_m))
+                            },
+                        ),
+                    };
+                    let auto_deduction = seg_opening + e.column_overlap_deduction_m3 + seg_tie;
+                    let raw = e.centerline_length_m * height_m * thickness_m
+                        - auto_deduction
+                        - e.manual_deduction_m3;
+                    let seg_volume = raw.max(0.0);
+                    if raw < -1e-9 {
+                        any_clamped = true;
+                        warnings.push(format!(
+                                "墙段{id}扣减后体积 {raw:.4}m³ 为负，已按 MAX(0,...) 下限 0 计、超额部分未扣（自动扣减 {auto_deduction:.4}m³、人工扣减 {:.4}m³），请核对本段扣减是否重复或超量",
+                                e.manual_deduction_m3
+                            ));
+                    }
+                    total += seg_volume;
+                    if !e.confirmed {
+                        unconfirmed_ids.push(id.clone());
+                    }
+                    if e.segment_flags.iter().any(|f| {
+                        matches!(f.trim(), "碎段" | "洞口宽超段长" | "自由端" | "来源不明")
+                    }) {
+                        anomaly_ids.push(id.clone());
+                    }
+                    if e.manual_deduction_m3 > 1e-9 && e.manual_deduction_note.trim().is_empty() {
+                        warnings.push(format!(
+                            "墙段{id}人工扣减 {:.4}m³ 无说明，请补扣减理由",
+                            e.manual_deduction_m3
+                        ));
+                    }
+                    let mut formula = format!(
+                        "{}[墙段{id}中心线长]*{height_expr}*{thickness_expr}[墙厚{t_mm}]",
+                        seg_meas.id
+                    );
+                    if seg_opening > 1e-9 {
+                        formula.push_str(&format!(
+                            "-{}[{}]",
+                            fmt_deduction(seg_opening),
+                            if opening_apportioned {
+                                "扣门窗洞口体积·按段长分摊"
+                            } else {
+                                "扣本段门窗洞口体积"
+                            }
+                        ));
+                    }
+                    if e.column_overlap_deduction_m3 > 1e-9 {
+                        formula.push_str(&format!(
+                            "-{}[扣本段柱重叠体积]",
+                            fmt_deduction(e.column_overlap_deduction_m3)
+                        ));
+                    }
+                    if seg_tie > 1e-9 {
+                        formula.push_str(&format!(
+                            "-{}[扣构造柱体积·按段长分摊]",
+                            fmt_deduction(seg_tie)
+                        ));
+                    }
+                    if e.manual_deduction_m3 > 1e-9 {
+                        formula.push_str(&format!(
+                            "-{}[人工扣减]",
+                            fmt_deduction(e.manual_deduction_m3)
+                        ));
+                    }
+                    let formula = format!("MAX(0,{formula})");
+                    let coords_txt = match (e.segment_a, e.segment_b) {
+                        (Some(a), Some(b)) => format!(
+                            "，端点 ({:.1},{:.1})→({:.1},{:.1})（图纸坐标）",
+                            a.0, a.1, b.0, b.1
+                        ),
+                        _ => String::new(),
+                    };
+                    let flags_txt = if e.segment_flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；段标记[{}]", e.segment_flags.join("/"))
+                    };
+                    let confirmed_txt = if e.confirmed {
+                        "；本段已人工确认"
+                    } else {
+                        "；待核对：本段未确认"
+                    };
+                    let manual_txt = if e.manual_deduction_m3 > 1e-9 {
+                        format!(
+                            "；人工扣减 {:.4}m³（与自动扣减分开记账，公式明示[人工扣减]{}）",
+                            e.manual_deduction_m3,
+                            if e.manual_deduction_note.trim().is_empty() {
+                                "，无说明待补".to_string()
+                            } else {
+                                format!("，说明：{}", e.manual_deduction_note.trim())
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let src_txt = source_text(
+                        &if e.layer.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![e.layer.trim().to_string()]
+                        },
+                        &if e.source_label.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![e.source_label.trim().to_string()]
+                        },
+                    );
+                    let mut seg_row = CalcRow::item_from_measurement(
+                        3,
+                        Specialty::Civil,
+                        format!("{id} {volume_row_name} 长{:.2}m", e.centerline_length_m),
+                        formula,
+                        "m³",
+                        format!(
+                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-本段洞口-本段柱重叠-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}；自动扣减合计 {auto_deduction:.4}m³（洞口 {seg_opening:.4}、柱重叠 {:.4}、构造柱分摊 {seg_tie:.4}）{manual_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
+                            e.centerline_length_m, e.column_overlap_deduction_m3
+                        ),
+                        &seg_meas,
+                    );
+                    seg_row.floor = floor.clone();
+                    seg_row.source_label = Some(format!("墙段{id}{coords_txt}"));
+                    seg_row.item_feature =
+                        format!("{t_mm}厚墙逐段按体积 m³ 结算，段{id}，扣本段洞口/柱重叠");
+                    if e.manual_deduction_m3 > 1e-9 {
+                        seg_row.item_feature.push_str("、人工扣减单列");
+                    }
+                    if !e.segment_flags.is_empty() {
+                        seg_row
+                            .item_feature
+                            .push_str(&format!("；段标记{}", e.segment_flags.join("/")));
+                    }
+                    if !e.confirmed {
+                        seg_row.item_feature.push_str("；本段未确认待核对");
+                    }
+                    if !pending_txt.is_empty() {
+                        seg_row.item_feature.push_str("；待补参数（见备注）");
+                    }
+                    rows.push(seg_row);
+                }
+                if rest_count > 0 {
+                    let rest_meas = meas_alloc.upsert(
+                        first_layer(&g.layers),
+                        MeasureKind::Length,
+                        rest_len,
+                        "m",
+                        format!("{meas_prefix} / 墙中心线长（{mat_qual}{t_mm}厚·无段ID）"),
+                    );
+                    let rest_auto = rest_opening + rest_column + rest_tie;
+                    // 毛量：各余段长×高之和（高度可逐段不同）×墙厚；
+                    // 公式字面量明示每段长×高，量测只作长合计追溯
+                    let rest_gross_area: f64 = g
+                        .entries
+                        .iter()
+                        .filter(|e| e.segment_id.trim().is_empty())
+                        .map(|e| e.centerline_length_m * e.height_m.unwrap_or(net_height_m))
+                        .sum();
+                    let raw = rest_gross_area * thickness_m - rest_auto - rest_manual;
+                    let rest_volume = raw.max(0.0);
+                    if raw < -1e-9 {
+                        any_clamped = true;
+                        warnings.push(format!(
+                                "{wall_desc}无段ID汇总扣减后体积 {raw:.4}m³ 为负，已按 MAX(0,...) 下限 0 计，请核对扣减"
+                            ));
+                    }
+                    total += rest_volume;
+                    let mut formula = format!(
+                        "({})[无段ID墙长×高]*{thickness_expr}[墙厚{t_mm}]",
+                        rest_gross_terms.join("+")
+                    );
+                    if rest_opening > 1e-9 {
+                        formula
+                            .push_str(&format!("-{}[扣门窗洞口体积]", fmt_deduction(rest_opening)));
+                    }
+                    if rest_column > 1e-9 {
+                        formula.push_str(&format!("-{}[扣柱重叠体积]", fmt_deduction(rest_column)));
+                    }
+                    if rest_tie > 1e-9 {
+                        formula.push_str(&format!(
+                            "-{}[扣构造柱体积·按段长分摊]",
+                            fmt_deduction(rest_tie)
+                        ));
+                    }
+                    if rest_manual > 1e-9 {
+                        formula.push_str(&format!("-{}[人工扣减]", fmt_deduction(rest_manual)));
+                    }
+                    let mut rest_row = CalcRow::item_from_measurement(
+                        3,
+                        Specialty::Civil,
+                        format!("{volume_row_name}（无段ID汇总）"),
+                        format!("MAX(0,{formula})"),
+                        "m³",
+                        format!(
+                            "{mark_prefix}；{wall_desc}无段ID墙 {rest_count} 段汇总行（无中心线段 ID，如无端点 fallback 长，不能逐笔追溯，请核对），中心线长合计 {rest_len:.3}m；自动扣减合计 {rest_auto:.4}m³{}，公式 MAX(0,(Σ长×高)×墙厚-自动扣减-人工扣减) 按 m³ 结算{material_txt}{pending_txt}{review_txt}",
+                            if rest_manual > 1e-9 {
+                                format!(
+                                    "；人工扣减 {rest_manual:.4}m³（分开记账{}）",
+                                    if rest_manual_notes.is_empty() {
+                                        "，无说明待补".to_string()
+                                    } else {
+                                        format!("，说明：{}", rest_manual_notes.join("；"))
+                                    }
+                                )
+                            } else {
+                                String::new()
+                            }
+                        ),
+                        &rest_meas,
+                    );
+                    rest_row.floor = floor.clone();
+                    rest_row.item_feature =
+                        format!("{t_mm}厚墙无段ID汇总按体积 m³ 结算，扣门窗洞口");
+                    rows.push(rest_row);
+                }
+                if !unconfirmed_ids.is_empty() {
+                    warnings.push(format!(
+                        "{wall_desc}逐笔行 {} 段未人工确认（{}），已标待核对，请逐段确认后重算",
+                        unconfirmed_ids.len(),
+                        unconfirmed_ids.join("、")
+                    ));
+                }
+                if !anomaly_ids.is_empty() {
+                    warnings.push(format!(
+                            "{wall_desc}逐笔行 {} 段带异常标记（{}：碎段/洞口宽超段长/自由端/来源不明），请逐段核对",
+                            anomaly_ids.len(),
+                            anomaly_ids.join("、")
+                        ));
+                }
+                // 对账：无逐段高度/人工扣减/单段下限 0 时，逐笔和
+                // 必须与分组口径组总量严格相等
+                let plain = !any_clamped
+                    && g.entries
+                        .iter()
+                        .all(|e| e.height_m.is_none() && e.manual_deduction_m3 <= 1e-9);
+                if plain {
+                    debug_assert!(
+                        (total - volume).abs() < 1e-6,
+                        "逐笔和 {total} 与组总量 {volume} 对账不平"
+                    );
+                }
+                let diff = total - volume;
+                let reconcile_txt = if diff.abs() < 0.0005 {
+                    format!("逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 对账一致")
+                } else {
+                    format!(
+                        "逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 差 {diff:.4}m³（逐段高度/人工扣减/单段下限0所致，见逐段行备注）"
+                    )
+                };
+                let mut header = group_row(
+                    2,
+                    Specialty::Civil,
+                    &format!("{volume_row_name}（组小计）"),
+                    &mark_prefix,
+                    &floor,
+                );
+                header.note.push_str(&format!(
+                        "；{wall_desc}逐笔行组小计：{} 段中心线长合计 {:.3}m，展开见逐段行（一段一行、来源绑定段ID），本行是分组小计不单独计量；{reconcile_txt}{pending_txt}{review_txt}",
+                        g.segments, g.centerline_m
+                    ));
+                Some((header, rows, total))
+            } else {
+                None
+            };
+            match segment_rows {
+                Some((header, rows, total)) => {
+                    // 预览合计以逐笔和为准（分组口径 volume 已先计入）
+                    out.wall_volume_m3 += total - volume;
+                    out.item_count += rows.len();
+                    body.push(header);
+                    body.extend(rows);
+                }
+                None => {
+                    body.push(row);
+                    out.item_count += 1;
+                }
+            }
 
             if p.include_wall_plaster {
                 // beta.33 A1 有房间装修时室内面已由房间墙面计，
@@ -4243,5 +4812,350 @@ mod tests {
             "{:?}",
             out2.warnings
         );
+    }
+
+    #[test]
+    fn v130_segment_rows_reconcile_with_group_golden() {
+        // 金样五段带段 ID、洞口扣减逐段给出：逐笔和 = 分组金标
+        // 23.3136，组小计行保留，抹灰仍组行 m²
+        let mut input = gold_input();
+        let ids = ["W001", "W002", "W003", "W004", "W005"];
+        for (w, id) in input.walls.iter_mut().zip(ids) {
+            w.segment_id = id.to_string();
+            w.confirmed = true;
+        }
+        input.walls[0].segment_a = Some((0.0, 0.0));
+        input.walls[0].segment_b = Some((8000.0, 0.0));
+        // 窗洞扣 W001、门洞扣 W005（逐段已算体积）
+        input.walls[0].opening_deduction_m3 = 1.5 * 1.5 * 0.24;
+        input.walls[4].opening_deduction_m3 = 0.9 * 2.1 * 0.24;
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        let out = apply_auto_takeoff(&mut doc, &input).unwrap();
+        assert!(
+            (out.wall_volume_m3 - 23.3136).abs() < 1e-6,
+            "逐笔和 {} 应与金标 23.3136 对账",
+            out.wall_volume_m3
+        );
+        // 组小计行（L2 Group）+ 五段逐笔行（L3 Item）
+        let header = doc
+            .rows
+            .iter()
+            .find(|r| r.name.contains("组小计"))
+            .expect("应有组小计行");
+        assert_eq!(header.kind, RowKind::Group);
+        assert_eq!(header.level, 2);
+        assert!(header.note.contains("对账一致"), "{}", header.note);
+        let seg_rows: Vec<&CalcRow> = doc
+            .rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Item && r.level == 3 && r.unit == "m³")
+            .collect();
+        assert_eq!(seg_rows.len(), 5, "{:?}", doc.rows);
+        for (row, id) in seg_rows.iter().zip(ids) {
+            assert!(row.name.contains(id), "{}", row.name);
+            assert!(row.name.contains("240厚"), "{}", row.name);
+            assert!(row.name.contains("长"), "{}", row.name);
+            assert!(
+                row.note.contains(&format!("来源绑定段ID {id}")),
+                "{}",
+                row.note
+            );
+            assert!(
+                row.source_label.as_deref().unwrap_or_default().contains(id),
+                "{:?}",
+                row.source_label
+            );
+        }
+        // 逐段公式求值和 = 金标（行小计 3 位小数舍入内）
+        let eval_sum: f64 = seg_rows.iter().map(|r| eval_of(&doc, r)).sum();
+        assert!((eval_sum - 23.3136).abs() < 0.01, "{eval_sum}");
+        // W001 公式明示本段洞口扣减，量测标签绑定段 ID
+        assert!(
+            seg_rows[0].formula.contains("扣本段门窗洞口体积"),
+            "{}",
+            seg_rows[0].formula
+        );
+        assert!(
+            doc.measurements
+                .iter()
+                .any(|m| m.label.contains("墙段W001中心线长")),
+            "{:?}",
+            doc.measurements
+        );
+        // 抹灰仍为组行 m² 单独分部
+        assert!(
+            doc.rows
+                .iter()
+                .any(|r| r.unit == "m²" && r.name.contains("墙面抹灰")),
+            "{:?}",
+            doc.rows
+        );
+        // 无段 ID 分组模式无组小计、单行金标不变
+        let grouped = build_auto_takeoff(&gold_input(), &[]).unwrap();
+        assert!((grouped.wall_volume_m3 - 23.3136).abs() < 1e-6);
+        assert!(!grouped.rows.iter().any(|r| r.name.contains("组小计")));
+    }
+
+    #[test]
+    fn v130_segment_height_manual_deduction_confirmed_flags() {
+        // W001 逐段高 2.5 + 人工扣减 0.1（带说明）；W002 未确认
+        // 带异常标记 + 本段柱重叠 0.05。自动/人工分开记账
+        let mut w1 = AutoWallInput::new(4.0, 0.24)
+            .with_segment("W001", Some((0.0, 0.0)), Some((4000.0, 0.0)))
+            .with_segment_flags(vec!["桥接".into()])
+            .with_height_m(2.5)
+            .with_confirmed(true)
+            .with_manual_deduction(0.1, "过梁另计");
+        w1.layer = "墙体".into();
+        let w2 = AutoWallInput::new(4.0, 0.24)
+            .with_segment("W002", None, None)
+            .with_segment_flags(vec!["碎段".into(), "自由端".into()])
+            .with_column_overlap_deduction_m3(0.05);
+        let input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                drawing_id: "D01".into(),
+                storey_height_m: 3.0,
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls: vec![w1, w2],
+            ..AutoTakeoffInput::default()
+        };
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        // W001 4×2.5×0.24-0.1=2.3；W002 4×3×0.24-0.05=2.83
+        assert!(
+            (out.wall_volume_m3 - 5.13).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert!(r1.formula.contains("逐段墙高"), "{}", r1.formula);
+        assert!(r1.formula.contains("[人工扣减]"), "{}", r1.formula);
+        assert!(r1.note.contains("人工扣减 0.1000m³"), "{}", r1.note);
+        assert!(r1.note.contains("说明：过梁另计"), "{}", r1.note);
+        assert!(r1.note.contains("自动扣减合计 0.0000m³"), "{}", r1.note);
+        assert!(r1.note.contains("本段已人工确认"), "{}", r1.note);
+        assert!(r1.note.contains("段标记[桥接]"), "{}", r1.note);
+        let r2 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W002"))
+            .unwrap();
+        assert!(r2.formula.contains("扣本段柱重叠体积"), "{}", r2.formula);
+        assert!(!r2.formula.contains("人工扣减"), "{}", r2.formula);
+        assert!(r2.note.contains("待核对：本段未确认"), "{}", r2.note);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("未人工确认")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("异常标记")),
+            "{:?}",
+            out.warnings
+        );
+        // 组小计备注明示与分组口径差（逐段高/人工扣减所致）
+        let header = out.rows.iter().find(|r| r.name.contains("组小计")).unwrap();
+        assert!(header.note.contains("差 -0.5800m³"), "{}", header.note);
+        // 人工扣减无说明警告
+        let input2 = AutoTakeoffInput {
+            walls: vec![
+                AutoWallInput::new(4.0, 0.24)
+                    .with_segment("W001", None, None)
+                    .with_manual_deduction(0.1, ""),
+            ],
+            ..input.clone()
+        };
+        let out2 = build_auto_takeoff(&input2, &[]).unwrap();
+        assert!(
+            out2.warnings
+                .iter()
+                .any(|w| w.contains("人工扣减") && w.contains("无说明")),
+            "{:?}",
+            out2.warnings
+        );
+    }
+
+    #[test]
+    fn v130_column_overlap_apportioned_by_length_not_first_segment() {
+        // 分摊辅助：按段长比例、合计严格相等、禁止全压第一段
+        let shares = apportion_deduction_by_length(0.9, &[1.0, 2.0, 3.0]);
+        assert_eq!(shares.len(), 3);
+        assert!((shares[0] - 0.15).abs() < 1e-12, "{shares:?}");
+        assert!((shares[1] - 0.3).abs() < 1e-12, "{shares:?}");
+        assert!((shares[2] - 0.45).abs() < 1e-12, "{shares:?}");
+        assert!((shares.iter().sum::<f64>() - 0.9).abs() < 1e-12);
+        assert!(apportion_deduction_by_length(1.0, &[]).is_empty());
+        assert_eq!(
+            apportion_deduction_by_length(0.0, &[1.0, 2.0]),
+            vec![0.0, 0.0]
+        );
+        // 组级总量写入各段：2m/6m 两段分 0.8 → 0.2/0.6
+        let mut walls = vec![
+            AutoWallInput::new(2.0, 0.24).with_segment("W001", None, None),
+            AutoWallInput::new(6.0, 0.24).with_segment("W002", None, None),
+        ];
+        distribute_column_overlap_deduction_by_length(&mut walls, 0.8);
+        assert!((walls[0].column_overlap_deduction_m3 - 0.2).abs() < 1e-12);
+        assert!((walls[1].column_overlap_deduction_m3 - 0.6).abs() < 1e-12);
+        for w in &mut walls {
+            w.confirmed = true;
+        }
+        let input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            ..AutoTakeoffInput::default()
+        };
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        // 8×3×0.24-0.8=4.96，逐段公式各扣本段分摊量
+        assert!(
+            (out.wall_volume_m3 - 4.96).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        let r2 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W002"))
+            .unwrap();
+        assert!(
+            r1.formula.contains("-0.2[扣本段柱重叠体积]"),
+            "{}",
+            r1.formula
+        );
+        assert!(
+            r2.formula.contains("-0.6[扣本段柱重叠体积]"),
+            "{}",
+            r2.formula
+        );
+    }
+
+    #[test]
+    fn v130_opening_area_apportioned_and_mixed_rest_and_duplicate_id() {
+        // 洞口只给组级面积（挂载 240）：逐笔按段长分摊体积并警告，
+        // 总量与分组口径一致 8×3×0.24-1.5×1.5×0.24=5.22
+        let walls = vec![
+            AutoWallInput::new(2.0, 0.24)
+                .with_segment("W001", None, None)
+                .with_confirmed(true),
+            AutoWallInput::new(6.0, 0.24)
+                .with_segment("W002", None, None)
+                .with_confirmed(true),
+        ];
+        let input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            door_windows: vec![
+                AutoDoorWindowInput::new(DoorWindowKind::Window, 1.5, 1.5, 1)
+                    .with_mounted_wall_thickness(0.24),
+            ],
+            ..AutoTakeoffInput::default()
+        };
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!(
+            (out.wall_volume_m3 - 5.22).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        assert!(
+            out.warnings.iter().any(|w| w.contains("按段长比例分摊")),
+            "{:?}",
+            out.warnings
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert!(
+            r1.formula.contains("扣门窗洞口体积·按段长分摊"),
+            "{}",
+            r1.formula
+        );
+        assert!(r1.formula.contains("-0.135["), "{}", r1.formula);
+
+        // 混合：一段带 ID + 一段无 ID（fallback）→ 逐笔行 + 无段ID汇总行
+        let input = AutoTakeoffInput {
+            walls: vec![
+                AutoWallInput::new(4.0, 0.24)
+                    .with_segment("W001", None, None)
+                    .with_confirmed(true),
+                AutoWallInput::new(2.0, 0.24),
+            ],
+            ..input.clone()
+        };
+        let mut input = input;
+        input.door_windows = Vec::new();
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!((out.wall_volume_m3 - 6.0 * 3.0 * 0.24).abs() < 1e-9);
+        assert!(out.rows.iter().any(|r| r.name.starts_with("W001")));
+        assert!(
+            out.rows.iter().any(|r| r.name.contains("无段ID汇总")),
+            "{:?}",
+            out.rows.iter().map(|r| &r.name).collect::<Vec<_>>()
+        );
+
+        // 段 ID 重复：警告 + 量测标签 #n 区分，总量不串
+        let input = AutoTakeoffInput {
+            walls: vec![
+                AutoWallInput::new(2.0, 0.24)
+                    .with_segment("W001", None, None)
+                    .with_confirmed(true),
+                AutoWallInput::new(6.0, 0.24)
+                    .with_segment("W001", None, None)
+                    .with_confirmed(true),
+            ],
+            ..input.clone()
+        };
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!((out.wall_volume_m3 - 8.0 * 3.0 * 0.24).abs() < 1e-9);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("段 ID W001 重复")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(
+            out.measurements
+                .iter()
+                .any(|m| m.label.contains("墙段W001#1中心线长"))
+                && out
+                    .measurements
+                    .iter()
+                    .any(|m| m.label.contains("墙段W001#2中心线长")),
+            "{:?}",
+            out.measurements
+        );
+    }
+
+    #[test]
+    fn v130_wall_input_old_json_serde_default_compat() {
+        // 旧数据无 v1.3.0 字段：段 ID 空（分组模式）、未确认、
+        // 无逐段高/人工扣减/标记/端点
+        let old: AutoWallInput =
+            serde_json::from_str(r#"{"centerline_length_m":8.0,"thickness_m":0.24}"#).unwrap();
+        assert_eq!(old.segment_id, "");
+        assert_eq!(old.segment_a, None);
+        assert_eq!(old.segment_b, None);
+        assert!(old.segment_flags.is_empty());
+        assert_eq!(old.height_m, None);
+        assert!(!old.confirmed);
+        assert_eq!(old.manual_deduction_m3, 0.0);
+        assert_eq!(old.manual_deduction_note, "");
     }
 }
