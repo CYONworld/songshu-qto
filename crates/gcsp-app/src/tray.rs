@@ -320,8 +320,10 @@ static EFFECTIVE_WIZARD_VISIBLE: AtomicI8 = AtomicI8::new(-1);
 pub fn set_effective_wizard_visible(visible: bool) {
     EFFECTIVE_WIZARD_VISIBLE.store(if visible { 1 } else { 0 }, Ordering::Relaxed);
 }
-static SHOW_SETTINGS_FLAG: AtomicBool = AtomicBool::new(false);
-static SHOW_DETAIL_FLAG: AtomicBool = AtomicBool::new(true);
+/// sub_bar 真实行高 ×10（app 每帧/变更时发布，见
+/// sync_layout_snapshot）：分隔条命中 top_end 据此算，设置/模板
+/// 覆盖浮层不占 sub_bar 行，不再用幽灵 SHOW_SETTINGS_FLAG 猜高。
+static SUB_H_X10: AtomicI32 = AtomicI32::new(0);
 
 static LEFT_W_X10: AtomicI32 = AtomicI32::new(2250);
 static RIGHT_W_X10: AtomicI32 = AtomicI32::new(2800);
@@ -477,7 +479,7 @@ pub fn load_settings() -> AppSettings {
         cfg.status_col_width = cfg.status_col_width.clamp(64.0, 180.0);
     }
     MINIMIZE_TO_TRAY.store(cfg.minimize_to_tray, Ordering::Relaxed);
-    sync_layout_snapshot(&cfg, false);
+    sync_layout_snapshot(&cfg, 0.0);
     cfg
 }
 
@@ -549,7 +551,7 @@ pub fn save_settings(cfg: &AppSettings) {
     }
 }
 
-pub fn sync_layout_snapshot(cfg: &AppSettings, show_settings: bool) {
+pub fn sync_layout_snapshot(cfg: &AppSettings, sub_h: f64) {
     if DRAG_MODE.load(Ordering::Relaxed) == 0 {
         LEFT_W_X10.store((cfg.left_width * 10.0) as i32, Ordering::Relaxed);
         RIGHT_W_X10.store((cfg.right_width * 10.0) as i32, Ordering::Relaxed);
@@ -557,8 +559,7 @@ pub fn sync_layout_snapshot(cfg: &AppSettings, show_settings: bool) {
         DETAIL_H_X10.store((cfg.detail_height * 10.0) as i32, Ordering::Relaxed);
     }
     SHOW_WIZARD_FLAG.store(cfg.show_wizard, Ordering::Relaxed);
-    SHOW_SETTINGS_FLAG.store(show_settings, Ordering::Relaxed);
-    SHOW_DETAIL_FLAG.store(cfg.show_detail_pane, Ordering::Relaxed);
+    SUB_H_X10.store((sub_h.max(0.0) * 10.0) as i32, Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -649,11 +650,10 @@ pub fn sample_edge_drag() -> DragTickResult {
         };
 
         let pad = 8.0;
-        let top_end = if SHOW_SETTINGS_FLAG.load(Ordering::Relaxed) {
-            104.0
-        } else {
-            54.0
-        };
+        // 中间区顶 = 根边距6 + 顶栏约42 + 行距6 + sub_bar 真实行高
+        // (+其行距6)；sub_h 由 app 按 pending64/新建104/菜单48/无0 发布
+        let sub_h = SUB_H_X10.load(Ordering::Relaxed) as f64 / 10.0;
+        let top_end = 54.0 + if sub_h > 0.0 { sub_h + 6.0 } else { 0.0 };
         let bot_start = ch - 36.0;
         let lw = LEFT_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
         let rw = RIGHT_W_X10.load(Ordering::Relaxed) as f64 / 10.0;
@@ -664,7 +664,6 @@ pub fn sample_edge_drag() -> DragTickResult {
             1 => true,
             _ => SHOW_WIZARD_FLAG.load(Ordering::Relaxed),
         };
-        let show_det = SHOW_DETAIL_FLAG.load(Ordering::Relaxed);
 
         let mut mode = DRAG_MODE.load(Ordering::Relaxed);
         let mut hit = 0u8;
@@ -687,20 +686,10 @@ pub fn sample_edge_drag() -> DragTickResult {
                     hit = 3;
                 }
             }
-            let cl = pad + lw + 10.0;
-            let cr = if show_wiz {
-                cw - pad - rw - 10.0
-            } else {
-                cw - pad
-            };
-            if hit == 0
-                && show_det
-                && lx >= cl
-                && lx <= cr
-                && (ly - (bot_start - dh - 4.0)).abs() <= 10.0
-            {
-                hit = 4;
-            }
+            // 详情区高度拖拽（旧 hit==4）已清理：fx 卡固定高、
+            // detail_height/show_detail_pane 不再驱动布局，幽灵
+            // 命中带只会抢中央区底部点击。changed 元组 dh 仍透传
+            // 原值，settings 字段保留兼容旧文件。
         }
 
         if mode == 0 && just_down && hit != 0 {
@@ -709,23 +698,15 @@ pub fn sample_edge_drag() -> DragTickResult {
         }
 
         if mode != 0 {
-            let cur = if mode == 3 || mode == 4 {
-                IDC_SIZENS
-            } else {
-                IDC_SIZEWE
-            };
+            let cur = if mode == 3 { IDC_SIZENS } else { IDC_SIZEWE };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
-            let (mut nlw, mut nrw, mut npct, mut ndh) = (lw, rw, pct, dh);
+            let (mut nlw, mut nrw, mut npct, ndh) = (lw, rw, pct, dh);
             match mode {
                 1 => nlw = (lx - pad - 4.0).clamp(160.0, 480.0),
                 2 => nrw = (cw - pad - 4.0 - lx).clamp(200.0, 480.0),
                 3 => {
                     let mid_h = (bot_start - top_end).max(100.0);
                     npct = ((ly - top_end) / mid_h * 100.0).clamp(22.0, 82.0);
-                }
-                4 => {
-                    let max_dh = ((bot_start - top_end) * 0.65).clamp(160.0, 420.0);
-                    ndh = (bot_start - ly - 4.0).clamp(86.0, max_dh);
                 }
                 _ => {}
             }
@@ -758,11 +739,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             };
         }
         if hit != 0 {
-            let cur = if hit == 3 || hit == 4 {
-                IDC_SIZENS
-            } else {
-                IDC_SIZEWE
-            };
+            let cur = if hit == 3 { IDC_SIZENS } else { IDC_SIZEWE };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
         }
         DragTickResult {

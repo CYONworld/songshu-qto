@@ -1740,6 +1740,126 @@ mod tests {
         );
     }
 
+    #[test]
+    fn segment_manual_split_excel_pdf_quantities_consistent() {
+        // F：逐段人工扣减/拆分叶段行在 core 求值、审计表、
+        // 清单、Excel（计算书公式缓存值+清单数值+审计数值）
+        // 与 PDF（清单量+明细结果文本）中数值一致（3 位小数）。
+        use gcsp_core::{
+            AutoTakeoffInput, AutoTakeoffParams, AutoWallInput, ManualDeductionKind,
+            apply_auto_takeoff, evaluate_tree,
+        };
+        let walls = vec![
+            AutoWallInput::new(3.7, 0.24)
+                .with_segment("W001a", Some((0.0, 0.0)), Some((3700.0, 0.0)))
+                .with_split_parent("W001")
+                .with_confirmed(true)
+                .with_opening_deduction_complete(true)
+                .with_manual_deduction_typed(0.123, ManualDeductionKind::Other, "QZ-1", "签证扣减"),
+            AutoWallInput::new(2.3, 0.24)
+                .with_segment("W001b", Some((3700.0, 0.0)), Some((6000.0, 0.0)))
+                .with_split_parent("W001")
+                .with_confirmed(true)
+                .with_opening_deduction_complete(true)
+                .with_manual_deduction_typed(0.045, ManualDeductionKind::Other, "QZ-2", "签证扣减"),
+            AutoWallInput::new(5.1, 0.24)
+                .with_segment("W002", Some((0.0, 4000.0)), Some((5100.0, 4000.0)))
+                .with_confirmed(true)
+                .with_opening_deduction_m3(0.4536)
+                .with_opening_deduction_complete(true)
+                .with_manual_deduction_typed(0.07, ManualDeductionKind::Other, "QZ-3", "签证扣减"),
+        ];
+        let input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                include_wall_plaster: false,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            ..AutoTakeoffInput::default()
+        };
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &input).unwrap();
+        // 理论量（3 位小数）：3.7×3×0.24-0.123=2.541；
+        // 2.3×3×0.24-0.045=1.611；5.1×3×0.24-0.4536-0.07=3.148
+        let expected: [(&str, f64); 3] = [("W001a", 2.541), ("W001b", 1.611), ("W002", 3.148)];
+        let evals = evaluate_tree(&doc);
+        let audit = audit_rows(&doc);
+        let bill = bill_of_quantities_rows(&doc);
+        for (id, qty) in expected {
+            let (row, ev) = doc
+                .rows
+                .iter()
+                .zip(&evals)
+                .find(|(r, _)| r.name.starts_with(id))
+                .unwrap();
+            assert_eq!(row.unit, "m³");
+            assert!(
+                (ev.subtotal.clone().unwrap() - qty).abs() < 1e-9,
+                "{id} core 求值 {} != {qty}",
+                ev.subtotal.clone().unwrap()
+            );
+            let audit_row = audit.iter().find(|a| a.name.starts_with(id)).unwrap();
+            assert_eq!(audit_row.quantity, Some(qty), "{id} 审计表量");
+            let bill_row = bill
+                .iter()
+                .find(|b| b.item_name.starts_with(id))
+                .unwrap_or_else(|| panic!("清单缺 {id}：{bill:?}"));
+            assert_eq!(bill_row.unit, "m³");
+            assert!(
+                (bill_row.quantity - qty).abs() < 1e-9,
+                "{id} 清单量 {} != {qty}",
+                bill_row.quantity
+            );
+        }
+        // Excel：计算书 sheet1 公式缓存值、清单 sheet3 数值、
+        // 审计 sheet5 数值均含各段量
+        let xlsx = std::env::temp_dir().join("gcsp_export_segment_consistency_test.xlsx");
+        export_to_xlsx(&doc, &xlsx).expect("export xlsx");
+        let sheet_numbers = |entry: &str| -> Vec<f64> {
+            let xml = xlsx_entry_text(&xlsx, entry);
+            xml.split("<v>")
+                .skip(1)
+                .filter_map(|part| part.split("</v>").next())
+                .filter_map(|v| v.trim().parse::<f64>().ok())
+                .collect()
+        };
+        for entry in [
+            "xl/worksheets/sheet1.xml",
+            "xl/worksheets/sheet3.xml",
+            "xl/worksheets/sheet5.xml",
+        ] {
+            let nums = sheet_numbers(entry);
+            for (id, qty) in expected {
+                assert!(
+                    nums.iter().any(|v| (v - qty).abs() < 1e-9),
+                    "{entry} 缺 {id} 量 {qty}：{nums:?}"
+                );
+            }
+        }
+        // PDF：清单工程量与明细结果文本（UTF-16BE hex）含各段量
+        let pdf = std::env::temp_dir().join("gcsp_export_segment_consistency_test.pdf");
+        export_to_pdf(&doc, &pdf).expect("export pdf");
+        let bytes = std::fs::read(&pdf).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let hex = |t: &str| -> String {
+            t.chars()
+                .map(|c| format!("{:04X}", c as u32))
+                .collect::<String>()
+        };
+        for (id, qty) in expected {
+            assert!(
+                text.contains(&hex(&format!("{qty:.3}"))),
+                "PDF 缺 {id} 清单量 {qty:.3}"
+            );
+            assert!(
+                text.contains(&hex(&format!("{qty:.3} m³"))),
+                "PDF 缺 {id} 明细结果 {qty:.3} m³"
+            );
+        }
+    }
+
     /// 读回 xlsx（zip）中某个条目的文本内容。
     fn xlsx_entry_text(path: &Path, entry: &str) -> String {
         use std::io::Read;

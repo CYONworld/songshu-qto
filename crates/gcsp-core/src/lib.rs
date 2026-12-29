@@ -16,11 +16,14 @@ pub mod templates;
 pub use auto_takeoff::{
     AUTO_TAKEOFF_MARK, AutoBeamInput, AutoColumnInput, AutoDoorWindowInput, AutoRoomInput,
     AutoTakeoffInput, AutoTakeoffOutput, AutoTakeoffParams, AutoTieColumnInput, AutoWallInput,
-    ClearAutoRowsResult, DEFAULT_SHAFT_AREA_THRESHOLD_M2, LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK,
-    WallMaterial, apply_auto_takeoff, apportion_deduction_by_length, auto_takeoff_mark_prefix,
-    build_auto_takeoff, clear_all_auto_takeoff_rows, clear_auto_takeoff_rows,
-    clear_auto_takeoff_rows_scoped, distribute_column_overlap_deduction_by_length,
-    is_auto_takeoff_row,
+    ClearAutoRowsResult, DEFAULT_SHAFT_AREA_THRESHOLD_M2, GROUP_DIFF_ROUNDING_TOL_M3,
+    LEGACY_COMPONENT_MARK, LEGACY_GEO_MARK, SegmentDeductionDetail, SegmentRefillCandidate,
+    SegmentRefillValidation, WallMaterial, apply_auto_takeoff, apportion_deduction_by_length,
+    auto_takeoff_mark_prefix, build_auto_takeoff, clear_all_auto_takeoff_rows,
+    clear_auto_takeoff_rows, clear_auto_takeoff_rows_scoped,
+    distribute_column_overlap_deduction_by_length, expand_split_segment_leaves,
+    is_auto_takeoff_row, refill_segment_state, validate_segment_refill,
+    validate_split_segment_refill,
 };
 pub use check::{Issue, IssueKind, IssueSeverity, check_project};
 pub use diff::{
@@ -894,6 +897,306 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     true
 }
 
+/// 人工扣减类型（Hardy 评审 E2，防双扣数据层）：人工扣减必须
+/// 标明扣的是什么，core 才能与本段已自动扣的同类量比对重合。
+/// 旧 .gcsp 无此字段默认 [`ManualDeductionKind::Other`]（不臆测
+/// 旧扣减的种类，UI 应提示补选类型/来源键）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum ManualDeductionKind {
+    /// 构造柱（与自动构造柱分摊扣减可能重合）
+    TieColumn,
+    /// 门窗洞口（与自动洞口扣减可能重合）
+    DoorWindow,
+    /// 其他（过梁、预留洞、签证等非自动扣减项；默认）
+    #[default]
+    Other,
+}
+
+impl ManualDeductionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ManualDeductionKind::TieColumn => "构造柱",
+            ManualDeductionKind::DoorWindow => "门窗",
+            ManualDeductionKind::Other => "其他",
+        }
+    }
+
+    pub fn all() -> [ManualDeductionKind; 3] {
+        [
+            ManualDeductionKind::TieColumn,
+            ManualDeductionKind::DoorWindow,
+            ManualDeductionKind::Other,
+        ]
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s.trim() {
+            "构造柱" => Some(ManualDeductionKind::TieColumn),
+            "门窗" | "门窗洞口" | "洞口" => Some(ManualDeductionKind::DoorWindow),
+            "其他" => Some(ManualDeductionKind::Other),
+            _ => None,
+        }
+    }
+}
+
+/// 自动扣减种类（本段已自动扣明细，Hardy 评审 E2/E3）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum AutoDeductionKind {
+    /// 门窗洞口扣减体积
+    Opening,
+    /// 墙柱重叠扣减体积
+    ColumnOverlap,
+    /// 构造柱与砌体重叠扣减体积（组级总量按段长分摊）
+    TieColumn,
+}
+
+impl AutoDeductionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AutoDeductionKind::Opening => "门窗洞口",
+            AutoDeductionKind::ColumnOverlap => "柱重叠",
+            AutoDeductionKind::TieColumn => "构造柱",
+        }
+    }
+
+    /// 与之同类的人工扣减类型（柱重叠无对应人工类型，只能靠
+    /// 来源键判定重合）。
+    pub fn manual_kind(&self) -> Option<ManualDeductionKind> {
+        match self {
+            AutoDeductionKind::Opening => Some(ManualDeductionKind::DoorWindow),
+            AutoDeductionKind::ColumnOverlap => None,
+            AutoDeductionKind::TieColumn => Some(ManualDeductionKind::TieColumn),
+        }
+    }
+}
+
+/// 本段一条已自动扣明细（Hardy 评审 E2）：供 UI 在人工扣减
+/// 编辑处逐条列出「本段已自动扣 X」，用户填人工扣减前先看
+/// 是否已扣过；随逐笔行落盘（`WallSegmentRecord.auto_deductions`），
+/// 保存重开后仍可列出。`apportioned=true` 表示该量是组级总量
+/// 按段长分摊到本段的估算量（E3，公式/备注统一标「分摊」），
+/// 不是本段实测扣减。`source_key` 为本条的稳定来源键（如
+/// `tie-column:group:240`、`opening:W001`），`source_keys` 为
+/// 可识别的具体来源标识（如构造柱编号 `GZ1`、门窗编号
+/// `C1515`）；人工扣减来源键与任一相等即判定确定双扣。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AutoDeductionDetail {
+    pub kind: AutoDeductionKind,
+    /// 本段自动扣减体积（m³）
+    #[serde(default)]
+    pub amount_m3: f64,
+    /// 是否组级分摊量（true=分摊估算，公式/备注标「分摊」）
+    #[serde(default)]
+    pub apportioned: bool,
+    /// 稳定来源键（UI 列表选中回填人工扣减来源键用）
+    #[serde(default)]
+    pub source_key: String,
+    /// 具体来源标识（构造柱编号/门窗编号等，可空）
+    #[serde(default)]
+    pub source_keys: Vec<String>,
+}
+
+impl Default for AutoDeductionKind {
+    fn default() -> Self {
+        AutoDeductionKind::Opening
+    }
+}
+
+impl AutoDeductionDetail {
+    pub fn new(
+        kind: AutoDeductionKind,
+        amount_m3: f64,
+        apportioned: bool,
+        source_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            amount_m3,
+            apportioned,
+            source_key: source_key.into(),
+            source_keys: Vec::new(),
+        }
+    }
+
+    /// UI 列表一行文本：`构造柱 0.1234m³（分摊）` /
+    /// `门窗洞口 0.4536m³（本段）`，分摊量统一带「分摊」字样。
+    pub fn display_text(&self) -> String {
+        format!(
+            "{} {:.4}m³（{}）",
+            self.kind.label(),
+            self.amount_m3,
+            if self.apportioned { "分摊" } else { "本段" }
+        )
+    }
+
+    /// 人工扣减来源键是否与本条来源键/具体标识相等（确定双扣）。
+    pub fn matches_source_key(&self, key: &str) -> bool {
+        let key = normalize_deduction_source_key(key);
+        if key.is_empty() {
+            return false;
+        }
+        normalize_deduction_source_key(&self.source_key) == key
+            || self
+                .source_keys
+                .iter()
+                .any(|k| normalize_deduction_source_key(k) == key)
+    }
+}
+
+/// 来源键归一：去空白、ASCII 大写（`gz1` 与 `GZ1` 同键）。
+pub fn normalize_deduction_source_key(key: &str) -> String {
+    key.trim().to_ascii_uppercase()
+}
+
+/// 人工扣减与自动扣减重合等级（Hardy 评审 E2 防双扣）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualDeductionOverlap {
+    /// 无重合迹象
+    None,
+    /// 可能重合：同类型自动扣减已存在，但来源键不足以确认
+    /// 是同一处（须人工核对，不得静默双扣）
+    Possible,
+    /// 确定重合：人工扣减来源键与某条自动扣减来源键相等
+    Definite,
+}
+
+/// 人工扣减重合判定结果：等级 + 命中的自动扣减明细 + 说明。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManualDeductionOverlapCheck {
+    pub level: ManualDeductionOverlap,
+    pub matched: Vec<AutoDeductionDetail>,
+    pub message: String,
+}
+
+impl ManualDeductionOverlapCheck {
+    pub fn is_overlap(&self) -> bool {
+        self.level != ManualDeductionOverlap::None
+    }
+}
+
+/// 人工扣减防双扣重合判定（Hardy 评审 E2）：
+/// - 人工量 ≤0 或本段无自动扣减 → 无重合；
+/// - 来源键与某条自动扣减来源键/具体标识相等 → 确定双扣；
+/// - 类型为构造柱/门窗且本段已有同类自动扣减 → 可能双扣，
+///   除非人工来源键已具体标识、且同类自动扣减的具体标识
+///   列表非空且不含该键（可确认是另一处，如扣 GZ9 而自动
+///   只扣了 GZ1）；
+/// - 类型「其他」只靠来源键判定（过梁等本就不在自动扣减内）。
+pub fn check_manual_deduction_overlap(
+    kind: ManualDeductionKind,
+    source_key: &str,
+    amount_m3: f64,
+    auto_details: &[AutoDeductionDetail],
+) -> ManualDeductionOverlapCheck {
+    let none = ManualDeductionOverlapCheck {
+        level: ManualDeductionOverlap::None,
+        matched: Vec::new(),
+        message: String::new(),
+    };
+    if !amount_m3.is_finite() || amount_m3 <= 1e-9 {
+        return none;
+    }
+    let active: Vec<&AutoDeductionDetail> = auto_details
+        .iter()
+        .filter(|d| d.amount_m3.is_finite() && d.amount_m3 > 1e-9)
+        .collect();
+    if active.is_empty() {
+        return none;
+    }
+    let definite: Vec<AutoDeductionDetail> = active
+        .iter()
+        .filter(|d| d.matches_source_key(source_key))
+        .map(|d| (*d).clone())
+        .collect();
+    if !definite.is_empty() {
+        let list = definite
+            .iter()
+            .map(|d| d.display_text())
+            .collect::<Vec<_>>()
+            .join("、");
+        return ManualDeductionOverlapCheck {
+            level: ManualDeductionOverlap::Definite,
+            matched: definite,
+            message: format!(
+                "人工扣减来源键「{}」与本段已自动扣明细重合（{list}），确定双扣，请删除人工扣减或改来源键后重算",
+                source_key.trim()
+            ),
+        };
+    }
+    if kind == ManualDeductionKind::Other {
+        return none;
+    }
+    let same_kind: Vec<&AutoDeductionDetail> = active
+        .iter()
+        .copied()
+        .filter(|d| d.kind.manual_kind() == Some(kind))
+        .collect();
+    if same_kind.is_empty() {
+        return none;
+    }
+    // 来源键已具体标识且同类自动扣减的具体标识可枚举、不含
+    // 该键 → 可确认是另一处，不判重合。
+    let key = normalize_deduction_source_key(source_key);
+    if !key.is_empty()
+        && same_kind.iter().all(|d| !d.source_keys.is_empty())
+        && !same_kind.iter().any(|d| d.matches_source_key(source_key))
+    {
+        return none;
+    }
+    let matched: Vec<AutoDeductionDetail> = same_kind.iter().map(|d| (*d).clone()).collect();
+    let list = matched
+        .iter()
+        .map(|d| d.display_text())
+        .collect::<Vec<_>>()
+        .join("、");
+    ManualDeductionOverlapCheck {
+        level: ManualDeductionOverlap::Possible,
+        matched,
+        message: format!(
+            "人工扣减类型「{}」与本段已自动扣同类量重合（{list}），可能双扣，请核对是否同一处（填来源键可精确判定）",
+            kind.label()
+        ),
+    }
+}
+
+/// 逐段洞口扣减完整性标记（Hardy 评审 E4）：逐笔行洞口扣减
+/// 是逐段完整给出、组级分摊、还是缺失/对不上，必须明示，
+/// 不得把「未给」静默当「本段无洞口」。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum OpeningDeductionCompleteness {
+    /// 未声明且无组级洞口量可对账（旧数据/未接线）
+    #[default]
+    Unknown,
+    /// 逐段完整给出（0 表示确认本段无洞口），或逐段和与组级
+    /// 洞口面积×墙厚在舍入级内对账一致
+    Complete,
+    /// 明确未完整给出，或逐段和明显小于组级洞口量（有洞口
+    /// 未落到段）
+    Incomplete,
+    /// 只有组级洞口面积，逐段量是按段长分摊的估算（标分摊）
+    Apportioned,
+    /// 逐段和与组级洞口量差异超过舍入级且逐段和更大
+    /// （疑重复扣/规格口径不一致）
+    Mismatch,
+}
+
+impl OpeningDeductionCompleteness {
+    pub fn label(&self) -> &'static str {
+        match self {
+            OpeningDeductionCompleteness::Unknown => "洞口扣减完整性未声明",
+            OpeningDeductionCompleteness::Complete => "洞口扣减逐段完整",
+            OpeningDeductionCompleteness::Incomplete => "洞口扣减未完整",
+            OpeningDeductionCompleteness::Apportioned => "洞口扣减组级分摊",
+            OpeningDeductionCompleteness::Mismatch => "洞口扣减与组级量不一致",
+        }
+    }
+
+    /// 是否须标待核对（完整以外均待核对）。
+    pub fn needs_review(&self) -> bool {
+        *self != OpeningDeductionCompleteness::Complete
+    }
+}
+
 /// 逐笔墙段记录（v1.3.0-beta.1）：随逐笔计算行落盘（`CalcRow.seg`），
 /// 保存重开后仍可按段端点精确定位到图纸对应墙段，并承载逐段人工
 /// 状态（人工扣减/逐段高度/已确认/人工拆分来源），重新生成时 app
@@ -949,6 +1252,23 @@ pub struct WallSegmentRecord {
     /// 人工扣减说明（扣减 >0 时应填写理由）
     #[serde(default)]
     pub manual_deduction_note: String,
+    /// 人工扣减类型（构造柱/门窗/其他，Hardy 评审 E2 防双扣）；
+    /// 旧 .gcsp 无此字段默认「其他」，UI 应提示补选。
+    #[serde(default)]
+    pub manual_deduction_kind: ManualDeductionKind,
+    /// 人工扣减来源键（如构造柱编号 `GZ1`、门窗编号 `C1515`，
+    /// 或从本段自动扣明细列表选中的来源键）；与自动扣减来源
+    /// 键相等即确定双扣。旧 .gcsp 默认空串。
+    #[serde(default)]
+    pub manual_deduction_source_key: String,
+    /// 本段已自动扣明细（自动洞口/柱重叠/构造柱，含分摊标记
+    /// 与来源键，Hardy 评审 E2/E3）：生成时由 core 写入，UI
+    /// 在人工扣减编辑处逐条列出防双扣；旧 .gcsp 默认空。
+    #[serde(default)]
+    pub auto_deductions: Vec<AutoDeductionDetail>,
+    /// 逐段洞口扣减完整性（Hardy 评审 E4）；旧 .gcsp 默认未声明。
+    #[serde(default)]
+    pub opening_deduction_completeness: OpeningDeductionCompleteness,
     /// 人工拆分来源段 ID（如 `W001a` 的 split_parent=`W001`）；
     /// 空=墙网原段。重新生成时 app 按此把原段展开为拆分叶段
     #[serde(default)]
@@ -960,6 +1280,36 @@ impl WallSegmentRecord {
     pub fn has_geometry(&self) -> bool {
         matches!((self.a, self.b), (Some(a), Some(b))
             if a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite())
+    }
+
+    /// 本段自动扣减合计（m³，洞口+柱重叠+构造柱）。
+    pub fn auto_deduction_total_m3(&self) -> f64 {
+        self.auto_deductions
+            .iter()
+            .map(|d| d.amount_m3)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .sum()
+    }
+
+    /// 本段人工扣减与已自动扣明细的重合判定（E2 防双扣），
+    /// UI 编辑人工扣减时即时调用提示，生成时 core 同样判定。
+    pub fn manual_deduction_overlap_check(&self) -> ManualDeductionOverlapCheck {
+        check_manual_deduction_overlap(
+            self.manual_deduction_kind,
+            &self.manual_deduction_source_key,
+            self.manual_deduction_m3,
+            &self.auto_deductions,
+        )
+    }
+
+    /// 是否带须回填校验的人工状态（人工扣减/逐段高度/已确认/
+    /// 拆分来源任一非默认）：重新生成回填前须过端点/长度校验
+    /// （E5），无人工状态时回填无可套用、校验恒过。
+    pub fn has_manual_state(&self) -> bool {
+        self.manual_deduction_m3 > 1e-9
+            || self.height_m.is_some()
+            || self.confirmed
+            || !self.split_parent.trim().is_empty()
     }
 }
 
@@ -2385,6 +2735,15 @@ mod tests {
             confirmed: true,
             manual_deduction_m3: 0.1,
             manual_deduction_note: "洞口".into(),
+            manual_deduction_kind: ManualDeductionKind::DoorWindow,
+            manual_deduction_source_key: "C1515".into(),
+            auto_deductions: vec![AutoDeductionDetail::new(
+                AutoDeductionKind::TieColumn,
+                0.0864,
+                true,
+                "tie-column:group:240",
+            )],
+            opening_deduction_completeness: OpeningDeductionCompleteness::Complete,
             split_parent: "W001".into(),
             ..Default::default()
         });
@@ -2393,9 +2752,25 @@ mod tests {
         assert!(seg.has_geometry());
         assert_eq!(seg.split_parent, "W001");
         assert_eq!(seg.manual_deduction_m3, 0.1);
-        // 段记录旧 JSON 缺字段默认填充
+        // E2/E3/E4 新字段往返保留
+        assert_eq!(seg.manual_deduction_kind, ManualDeductionKind::DoorWindow);
+        assert_eq!(seg.manual_deduction_source_key, "C1515");
+        assert_eq!(seg.auto_deductions.len(), 1);
+        assert!(seg.auto_deductions[0].apportioned);
+        assert_eq!(
+            seg.opening_deduction_completeness,
+            OpeningDeductionCompleteness::Complete
+        );
+        // 段记录旧 JSON 缺字段默认填充（旧 .gcsp 兼容）
         let seg: WallSegmentRecord = serde_json::from_str(r#"{"id":"W002"}"#).unwrap();
         assert!(!seg.has_geometry() && !seg.confirmed && seg.flags.is_empty());
+        assert_eq!(seg.manual_deduction_kind, ManualDeductionKind::Other);
+        assert_eq!(seg.manual_deduction_source_key, "");
+        assert!(seg.auto_deductions.is_empty());
+        assert_eq!(
+            seg.opening_deduction_completeness,
+            OpeningDeductionCompleteness::Unknown
+        );
     }
 
     #[test]

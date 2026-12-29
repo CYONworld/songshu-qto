@@ -68,6 +68,17 @@
 //!   砌体工程小计只含砌体墙体积 m³（用户疑「砌体平方」即旧
 //!   小计同列 m³+m² 所致，砌体行本身恒 m³）。
 //!
+//! - 防双扣/分摊/完整性/回填校验（Hardy 评审 E2–E5）：人工
+//!   扣减带类型（构造柱/门窗/其他）与来源键，生成时与本段
+//!   已自动扣明细（洞口/柱重叠/构造柱，含分摊标记与来源键，
+//!   见 [`SegmentDeductionDetail`] 与段记录 `auto_deductions`）
+//!   比对重合，同源确定双扣、同类可能双扣均警告标待核对；
+//!   组级分摊量（构造柱/组级洞口/柱重叠）在公式与备注统一
+//!   标「分摊」；逐段洞口完整性明示（完整/未完整/分摊/不一
+//!   致），组级差异阈值收紧到舍入级
+//!   [`GROUP_DIFF_ROUNDING_TOL_M3`]；段 ID 回填人工状态前过
+//!   端点/长度校验（[`refill_segment_state`] /
+//!   [`expand_split_segment_leaves`]），不过标待核对不静默套用。
 //! - 逐笔行（v1.3.0）：[`AutoWallInput::segment_id`] 非空的墙段
 //!   一段一行（L2 组小计行 + L3 逐段行，行名含段 ID/墙厚/长，
 //!   公式长×(逐段高度或净高)×厚−本段洞口扣减−本段柱重叠−
@@ -95,8 +106,10 @@ use crate::rooms::{
     RoomCoverageCheck, RoomLinkInput, build_room_rows, check_room_coverage, is_room_name_noise,
 };
 use crate::{
-    CalcRow, MeasureKind, MeasurementRecord, ProjectDoc, RowKind, SUMMARY_DETAIL_MARK, Specialty,
-    is_summary_detail_row,
+    AutoDeductionDetail, AutoDeductionKind, CalcRow, ManualDeductionKind,
+    ManualDeductionOverlapCheck, MeasureKind, MeasurementRecord, OpeningDeductionCompleteness,
+    ProjectDoc, ReviewStatus, RowKind, SUMMARY_DETAIL_MARK, Specialty, WallSegmentRecord,
+    check_manual_deduction_overlap, is_summary_detail_row,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -219,6 +232,34 @@ pub struct AutoWallInput {
     /// 进逐笔行备注；为空时警告。旧数据默认空串。
     #[serde(default)]
     pub manual_deduction_note: String,
+    /// 人工扣减类型（构造柱/门窗/其他，Hardy 评审 E2）：与
+    /// 本段同类自动扣减比对防双扣。旧数据默认「其他」。
+    #[serde(default)]
+    pub manual_deduction_kind: ManualDeductionKind,
+    /// 人工扣减来源键（如 `GZ1`/`C1515`，E2）：与自动扣减
+    /// 来源键相等即确定双扣。旧数据默认空串。
+    #[serde(default)]
+    pub manual_deduction_source_key: String,
+    /// 柱重叠扣减是否为组级分摊量（E3）：经
+    /// [`distribute_column_overlap_deduction_by_length`] 分摊
+    /// 写入时为 true，公式/备注标「分摊」；逐段实测写入为
+    /// false，标「本段」。旧数据默认 false。
+    #[serde(default)]
+    pub column_overlap_apportioned: bool,
+    /// 本段洞口扣减是否已逐段完整给出（E4）：Some(true)=完整
+    /// （0 表示确认无洞口），Some(false)=明确未完整，None=
+    /// 未声明（core 按逐段和与组级洞口量对账推断，推断不出
+    /// 标未声明待核对）。旧数据默认 None。
+    #[serde(default)]
+    pub opening_deduction_complete: Option<bool>,
+    /// 本段洞口的具体来源标识（门窗编号等，E2）：进自动扣
+    /// 明细 `source_keys`，供人工扣减来源键精确比对。
+    #[serde(default)]
+    pub opening_source_keys: Vec<String>,
+    /// 人工拆分来源段 ID（E5/F）：非空表示本段是拆分叶段，
+    /// 生成行段记录保留此来源，重新生成按拆分叶段展开。
+    #[serde(default)]
+    pub split_parent: String,
 }
 
 impl AutoWallInput {
@@ -239,6 +280,12 @@ impl AutoWallInput {
             confirmed: false,
             manual_deduction_m3: 0.0,
             manual_deduction_note: String::new(),
+            manual_deduction_kind: ManualDeductionKind::Other,
+            manual_deduction_source_key: String::new(),
+            column_overlap_apportioned: false,
+            opening_deduction_complete: None,
+            opening_source_keys: Vec::new(),
+            split_parent: String::new(),
         }
     }
 
@@ -275,9 +322,41 @@ impl AutoWallInput {
     }
 
     /// 挂人工扣减（m³ + 说明，v1.3.0，与自动扣减分开记账）。
+    /// 类型重置为「其他」、来源键清空——带类型/来源键的扣减
+    /// 用 [`Self::with_manual_deduction_typed`]（E2 防双扣）。
     pub fn with_manual_deduction(mut self, deduction_m3: f64, note: impl Into<String>) -> Self {
         self.manual_deduction_m3 = deduction_m3;
         self.manual_deduction_note = note.into();
+        self.manual_deduction_kind = ManualDeductionKind::Other;
+        self.manual_deduction_source_key = String::new();
+        self
+    }
+
+    /// 挂带类型与来源键的人工扣减（E2 防双扣）：生成时与本段
+    /// 已自动扣明细比对，同类/同源重合警告并标待核对。
+    pub fn with_manual_deduction_typed(
+        mut self,
+        deduction_m3: f64,
+        kind: ManualDeductionKind,
+        source_key: impl Into<String>,
+        note: impl Into<String>,
+    ) -> Self {
+        self.manual_deduction_m3 = deduction_m3;
+        self.manual_deduction_kind = kind;
+        self.manual_deduction_source_key = source_key.into();
+        self.manual_deduction_note = note.into();
+        self
+    }
+
+    /// 声明本段洞口扣减完整性（E4，见字段说明）。
+    pub fn with_opening_deduction_complete(mut self, complete: bool) -> Self {
+        self.opening_deduction_complete = Some(complete);
+        self
+    }
+
+    /// 标人工拆分来源段 ID（拆分叶段，见 `split_parent`）。
+    pub fn with_split_parent(mut self, split_parent: impl Into<String>) -> Self {
+        self.split_parent = split_parent.into();
         self
     }
 
@@ -293,9 +372,12 @@ impl AutoWallInput {
         self
     }
 
-    /// 挂已算好的墙柱重叠扣减体积（m³）。
+    /// 挂已算好的墙柱重叠扣减体积（m³，逐段实测口径，
+    /// 非分摊；组级总量须经
+    /// [`distribute_column_overlap_deduction_by_length`] 分摊）。
     pub fn with_column_overlap_deduction_m3(mut self, deduction_m3: f64) -> Self {
         self.column_overlap_deduction_m3 = deduction_m3;
+        self.column_overlap_apportioned = false;
         self
     }
 }
@@ -344,7 +426,388 @@ pub fn distribute_column_overlap_deduction_by_length(walls: &mut [AutoWallInput]
     let shares = apportion_deduction_by_length(total_m3, &lengths);
     for (wall, share) in walls.iter_mut().zip(shares) {
         wall.column_overlap_deduction_m3 = share;
+        // E3：分摊量必须可识别，公式/备注统一标「分摊」，
+        // 不得冒充本段实测柱重叠。
+        wall.column_overlap_apportioned = total_m3 > 1e-9;
     }
+}
+
+/// 段 ID 回填校验的候选新段（E5）：重新识别出的同 ID 墙段
+/// 几何。端点为图纸原始坐标（与旧段记录同系），长度/墙厚为米。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentRefillCandidate {
+    pub id: String,
+    pub a: Option<(f64, f64)>,
+    pub b: Option<(f64, f64)>,
+    pub length_m: f64,
+    pub thickness_m: f64,
+}
+
+impl SegmentRefillCandidate {
+    pub fn from_wall(wall: &AutoWallInput) -> Self {
+        Self {
+            id: wall.segment_id.trim().to_string(),
+            a: wall.segment_a,
+            b: wall.segment_b,
+            length_m: wall.centerline_length_m,
+            thickness_m: wall.thickness_m.unwrap_or(0.0),
+        }
+    }
+
+    pub fn from_record(record: &WallSegmentRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            a: record.a,
+            b: record.b,
+            length_m: record.length_m,
+            thickness_m: record.thickness_m,
+        }
+    }
+}
+
+/// 段 ID 回填校验结果（E5）：`applicable=false` 表示旧人工
+/// 状态不得套用到新段（标待核对、人工扣减/逐段高度/确认
+/// 不回填），`reasons` 逐条说明不过的原因。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentRefillValidation {
+    pub applicable: bool,
+    pub reasons: Vec<String>,
+    /// 新旧段长差（m，新-旧）；无可比长度时 None
+    pub length_diff_m: Option<f64>,
+    /// 端点最大移位（米制等效，按旧段长/旧端点距换算）；
+    /// 无端点几何时 None
+    pub max_endpoint_shift_m: Option<f64>,
+}
+
+impl SegmentRefillValidation {
+    pub fn is_ok(&self) -> bool {
+        self.applicable
+    }
+
+    /// 待核对说明（不过时拼进段标记/备注/状态栏）。
+    pub fn pending_note(&self) -> String {
+        if self.applicable {
+            String::new()
+        } else {
+            format!("回填待核对：{}", self.reasons.join("；"))
+        }
+    }
+}
+
+/// 回填校验段长容差下限（m）：新旧段长差超过
+/// `max(此值, 旧长×1%)` 判段已变、旧人工状态不套用。
+pub const SEGMENT_REFILL_LENGTH_TOL_M: f64 = 0.02;
+/// 回填校验端点移位容差下限（m，等效米制）：任一端点移位
+/// 超过 `max(此值, 旧长×1%)` 判段已移位。
+pub const SEGMENT_REFILL_ENDPOINT_TOL_M: f64 = 0.02;
+/// 回填校验墙厚容差（m）：墙厚差超过此值判段已变。
+pub const SEGMENT_REFILL_THICKNESS_TOL_M: f64 = 0.0015;
+
+fn refill_length_tol(old_length_m: f64) -> f64 {
+    SEGMENT_REFILL_LENGTH_TOL_M.max(old_length_m.abs() * 0.01)
+}
+
+fn finite_pt(pt: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    pt.filter(|(x, y)| x.is_finite() && y.is_finite())
+}
+
+/// 段 ID 回填校验（Hardy 评审 E5）：段 ID 相同不等于同一段
+/// ——重新识别后同 ID 段可能已移位/变长（墙网排序赋值），
+/// 旧人工扣减/逐段高度/确认套到新段会扣错墙。套用前校验
+/// 端点（允许 a/b 互换）与段长/墙厚，任一不过即不套用并
+/// 标待核对。旧记录无人工状态时恒过（无可套用）。
+pub fn validate_segment_refill(
+    old: &WallSegmentRecord,
+    candidate: &SegmentRefillCandidate,
+) -> SegmentRefillValidation {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut length_diff_m = None;
+    let mut max_endpoint_shift_m = None;
+    if old.id.trim() != candidate.id.trim() {
+        reasons.push(format!(
+            "段 ID 不一致（旧 {} / 新 {}）",
+            old.id.trim(),
+            candidate.id.trim()
+        ));
+        return SegmentRefillValidation {
+            applicable: false,
+            reasons,
+            length_diff_m,
+            max_endpoint_shift_m,
+        };
+    }
+    if !old.has_manual_state() {
+        return SegmentRefillValidation {
+            applicable: true,
+            reasons,
+            length_diff_m,
+            max_endpoint_shift_m,
+        };
+    }
+    // 段长校验
+    if old.length_m.is_finite() && old.length_m > 0.0 && candidate.length_m.is_finite() {
+        let diff = candidate.length_m - old.length_m;
+        length_diff_m = Some(diff);
+        if diff.abs() > refill_length_tol(old.length_m) {
+            reasons.push(format!(
+                "段长已变（旧 {:.3}m / 新 {:.3}m，差 {:+.3}m 超容差 {:.3}m）",
+                old.length_m,
+                candidate.length_m,
+                diff,
+                refill_length_tol(old.length_m)
+            ));
+        }
+    } else {
+        reasons.push("旧段记录无有效段长，无法校验回填".to_string());
+    }
+    // 墙厚校验（两者都有效时）
+    if old.thickness_m.is_finite()
+        && old.thickness_m > 0.0
+        && candidate.thickness_m.is_finite()
+        && candidate.thickness_m > 0.0
+        && (candidate.thickness_m - old.thickness_m).abs() > SEGMENT_REFILL_THICKNESS_TOL_M
+    {
+        reasons.push(format!(
+            "墙厚已变（旧 {:.3}m / 新 {:.3}m）",
+            old.thickness_m, candidate.thickness_m
+        ));
+    }
+    // 端点校验：旧有几何而新无（或反之）无法确认同一段
+    let (oa, ob) = (finite_pt(old.a), finite_pt(old.b));
+    let (na, nb) = (finite_pt(candidate.a), finite_pt(candidate.b));
+    match (oa, ob, na, nb) {
+        (Some(oa), Some(ob), Some(na), Some(nb)) => {
+            let old_span_raw = ((ob.0 - oa.0).powi(2) + (ob.1 - oa.1).powi(2)).sqrt();
+            if old_span_raw <= 1e-9 {
+                reasons.push("旧段端点重合，无法校验回填".to_string());
+            } else {
+                // 原始坐标→米等效比例（旧段长/旧端点距）
+                let scale = if old.length_m.is_finite() && old.length_m > 0.0 {
+                    old.length_m / old_span_raw
+                } else {
+                    0.0
+                };
+                let dist = |p: (f64, f64), q: (f64, f64)| {
+                    ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt() * scale
+                };
+                let direct = dist(oa, na).max(dist(ob, nb));
+                let swapped = dist(oa, nb).max(dist(ob, na));
+                let shift = direct.min(swapped);
+                max_endpoint_shift_m = Some(shift);
+                let tol = SEGMENT_REFILL_ENDPOINT_TOL_M.max(old.length_m.abs() * 0.01);
+                if shift > tol {
+                    reasons.push(format!(
+                        "段端点已移位（最大移位 {shift:.3}m 超容差 {tol:.3}m）"
+                    ));
+                }
+            }
+        }
+        (Some(_), Some(_), _, _) => {
+            reasons.push("新段无端点几何，无法校验与旧段是否同一段".to_string());
+        }
+        _ => {
+            reasons.push("旧段记录无端点几何，无法校验与新段是否同一段".to_string());
+        }
+    }
+    SegmentRefillValidation {
+        applicable: reasons.is_empty(),
+        reasons,
+        length_diff_m,
+        max_endpoint_shift_m,
+    }
+}
+
+/// 把旧段人工状态回填到新段输入（E5）：先过
+/// [`validate_segment_refill`]，通过才套用确认/人工扣减
+/// （含类型/来源键）/逐段高度/拆分来源；不过则**不套用**
+/// 任何人工状态，本段强制未确认并加「回填待核对」标记，
+/// 返回校验结果供 UI 明示（不静默套用、也不静默丢弃）。
+pub fn refill_segment_state(
+    wall: &mut AutoWallInput,
+    old: &WallSegmentRecord,
+) -> SegmentRefillValidation {
+    let candidate = SegmentRefillCandidate::from_wall(wall);
+    let validation = validate_segment_refill(old, &candidate);
+    if validation.applicable {
+        wall.confirmed = old.confirmed;
+        wall.manual_deduction_m3 = old.manual_deduction_m3;
+        wall.manual_deduction_note = old.manual_deduction_note.clone();
+        wall.manual_deduction_kind = old.manual_deduction_kind;
+        wall.manual_deduction_source_key = old.manual_deduction_source_key.clone();
+        if old.height_m.is_some() {
+            wall.height_m = old.height_m;
+        }
+        if !old.split_parent.trim().is_empty() {
+            wall.split_parent = old.split_parent.clone();
+        }
+    } else {
+        wall.confirmed = false;
+        if !wall.segment_flags.iter().any(|f| f == "回填待核对") {
+            wall.segment_flags.push("回填待核对".to_string());
+        }
+    }
+    validation
+}
+
+/// 人工拆分叶段回填校验（E5/F）：父段重新识别后，叶段合计
+/// 长须与父段长在容差内、叶段端点须落在父段线上（投影在
+/// 父段跨度内、横向偏移小），否则叶段人工状态不展开套用。
+pub fn validate_split_segment_refill(
+    parent: &SegmentRefillCandidate,
+    leaves: &[WallSegmentRecord],
+) -> SegmentRefillValidation {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut length_diff_m = None;
+    if leaves.len() < 2 {
+        reasons.push(format!("拆分叶段不足 2 段（{} 段）", leaves.len()));
+    }
+    for leaf in leaves {
+        if leaf.split_parent.trim() != parent.id.trim() {
+            reasons.push(format!(
+                "叶段 {} 拆分来源 {} 与父段 {} 不一致",
+                leaf.id, leaf.split_parent, parent.id
+            ));
+        }
+    }
+    let leaf_total: f64 = leaves.iter().map(|l| l.length_m.max(0.0)).sum();
+    if parent.length_m.is_finite() && parent.length_m > 0.0 {
+        let diff = leaf_total - parent.length_m;
+        length_diff_m = Some(diff);
+        if diff.abs() > refill_length_tol(parent.length_m) {
+            reasons.push(format!(
+                "叶段合计长已变（叶合计 {leaf_total:.3}m / 父段 {:.3}m，差 {diff:+.3}m）",
+                parent.length_m
+            ));
+        }
+    } else {
+        reasons.push("父段无有效段长，无法校验拆分回填".to_string());
+    }
+    // 叶段端点落在父段线上（原始坐标，横向偏移按父段比例换米）
+    if let (Some(pa), Some(pb)) = (finite_pt(parent.a), finite_pt(parent.b)) {
+        let d = (pb.0 - pa.0, pb.1 - pa.1);
+        let span_raw = (d.0 * d.0 + d.1 * d.1).sqrt();
+        if span_raw > 1e-9 {
+            let dir = (d.0 / span_raw, d.1 / span_raw);
+            let scale = if parent.length_m > 0.0 {
+                parent.length_m / span_raw
+            } else {
+                0.0
+            };
+            for leaf in leaves {
+                for pt in [finite_pt(leaf.a), finite_pt(leaf.b)].into_iter().flatten() {
+                    let rel = (pt.0 - pa.0, pt.1 - pa.1);
+                    let t = (rel.0 * dir.0 + rel.1 * dir.1) / span_raw;
+                    let lateral_m = (rel.0 * -dir.1 + rel.1 * dir.0).abs() * scale;
+                    if !(-0.02..=1.02).contains(&t)
+                        || lateral_m > SEGMENT_REFILL_ENDPOINT_TOL_M.max(0.05)
+                    {
+                        reasons.push(format!(
+                            "叶段 {} 端点不在父段线上（投影 {t:.2}、横向偏移 {lateral_m:.3}m）",
+                            leaf.id
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    } else if leaves.iter().any(|l| l.has_manual_state()) {
+        reasons.push("父段无端点几何，无法校验拆分叶段位置".to_string());
+    }
+    SegmentRefillValidation {
+        applicable: reasons.is_empty(),
+        reasons,
+        length_diff_m,
+        max_endpoint_shift_m: None,
+    }
+}
+
+/// 按拆分叶段展开父段输入（F）：校验通过时每叶段按叶长比例
+/// 分父段长/洞口扣减、端点沿父段插值、回填叶段人工状态
+/// （人工扣减含类型/来源键、逐段高度、确认）；校验不过时
+/// 只返回父段本身（未确认+「回填待核对」标记，叶段人工
+/// 状态不套用），校验结果供 UI 明示。
+pub fn expand_split_segment_leaves(
+    parent: &AutoWallInput,
+    leaves: &[WallSegmentRecord],
+) -> (Vec<AutoWallInput>, SegmentRefillValidation) {
+    let candidate = SegmentRefillCandidate::from_wall(parent);
+    let validation = validate_split_segment_refill(&candidate, leaves);
+    if !validation.applicable {
+        let mut wall = parent.clone();
+        wall.confirmed = false;
+        if !wall.segment_flags.iter().any(|f| f == "回填待核对") {
+            wall.segment_flags.push("回填待核对".to_string());
+        }
+        return (vec![wall], validation);
+    }
+    let mut sorted: Vec<&WallSegmentRecord> = leaves.iter().collect();
+    if let (Some(pa), Some(pb)) = (parent.segment_a, parent.segment_b) {
+        let d = (pb.0 - pa.0, pb.1 - pa.1);
+        let denom = d.0 * d.0 + d.1 * d.1;
+        sorted.sort_by(|x, y| {
+            let proj = |sg: &WallSegmentRecord| match (sg.a, sg.b) {
+                (Some(p), Some(q)) if denom > 0.0 => {
+                    (((p.0 + q.0) / 2.0 - pa.0) * d.0 + ((p.1 + q.1) / 2.0 - pa.1) * d.1) / denom
+                }
+                _ => 0.0,
+            };
+            proj(x).total_cmp(&proj(y))
+        });
+    }
+    let leaf_total: f64 = sorted.iter().map(|l| l.length_m.max(0.0)).sum();
+    let mut cum = 0.0f64;
+    let mut out: Vec<AutoWallInput> = Vec::new();
+    for leaf in sorted {
+        let frac = if leaf_total > 0.0 {
+            leaf.length_m.max(0.0) / leaf_total
+        } else {
+            1.0 / leaves.len() as f64
+        };
+        let (p0, p1) = match (parent.segment_a, parent.segment_b) {
+            (Some(pa), Some(pb)) => {
+                let d = (pb.0 - pa.0, pb.1 - pa.1);
+                let p0 = (pa.0 + d.0 * cum, pa.1 + d.1 * cum);
+                cum += frac;
+                (Some(p0), Some((pa.0 + d.0 * cum, pa.1 + d.1 * cum)))
+            }
+            _ => {
+                cum += frac;
+                (leaf.a, leaf.b)
+            }
+        };
+        let mut flags = parent.segment_flags.clone();
+        if !flags.iter().any(|f| f == "人工拆分") {
+            flags.push("人工拆分".to_string());
+        }
+        let mut wall = AutoWallInput::new(
+            parent.centerline_length_m * frac,
+            parent.thickness_m.unwrap_or(0.0),
+        )
+        .with_segment(leaf.id.clone(), p0, p1)
+        .with_segment_flags(flags)
+        .with_confirmed(leaf.confirmed)
+        .with_manual_deduction_typed(
+            leaf.manual_deduction_m3,
+            leaf.manual_deduction_kind,
+            leaf.manual_deduction_source_key.clone(),
+            leaf.manual_deduction_note.clone(),
+        )
+        .with_split_parent(parent.segment_id.clone());
+        // 父段未给墙厚（用默认墙厚分组）时叶段同样不给，
+        // 不得写 0 厚导致生成校验失败
+        wall.thickness_m = parent.thickness_m;
+        wall.material = parent.material;
+        wall.layer = parent.layer.clone();
+        wall.source_label = format!("{}（人工拆分叶段{}）", parent.source_label, leaf.id);
+        wall.opening_deduction_m3 = parent.opening_deduction_m3 * frac;
+        wall.opening_deduction_complete = parent.opening_deduction_complete;
+        wall.opening_source_keys = parent.opening_source_keys.clone();
+        if let Some(h) = leaf.height_m {
+            wall = wall.with_height_m(h);
+        }
+        out.push(wall);
+    }
+    (out, validation)
 }
 
 /// 一组同截面柱的输入。`section_area_m2_each` 为**单根**截面面积；
@@ -852,7 +1315,47 @@ pub struct AutoTakeoffOutput {
     pub removed_old_rows: usize,
     /// 因人工覆盖/锁定保留的旧自动行数（纯 build 时为 0）
     pub retained_manual_rows: usize,
+    /// 逐段扣减明细（E2/E3/E4）：每段已自动扣明细（洞口/
+    /// 柱重叠/构造柱，含分摊标记与来源键）、洞口完整性与
+    /// 人工扣减重合判定，供 UI 列出防双扣；与逐笔行段记录
+    /// `WallSegmentRecord.auto_deductions` 同源。
+    pub segment_deductions: Vec<SegmentDeductionDetail>,
 }
+
+/// 一段墙的扣减明细汇总（E2/E3/E4，见
+/// [`AutoTakeoffOutput::segment_deductions`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentDeductionDetail {
+    pub segment_id: String,
+    /// 本段已自动扣明细（量为 0 的种类不列）
+    pub auto_deductions: Vec<AutoDeductionDetail>,
+    pub opening_completeness: OpeningDeductionCompleteness,
+    pub manual_deduction_m3: f64,
+    pub manual_deduction_kind: ManualDeductionKind,
+    pub manual_deduction_source_key: String,
+    /// 人工扣减与自动扣减重合判定（防双扣）
+    pub manual_overlap: ManualDeductionOverlapCheck,
+}
+
+impl SegmentDeductionDetail {
+    /// 本段自动扣减合计（m³）。
+    pub fn auto_total_m3(&self) -> f64 {
+        self.auto_deductions.iter().map(|d| d.amount_m3).sum()
+    }
+
+    /// UI 列表文本行：逐条自动扣明细（分摊量带「分摊」）。
+    pub fn display_lines(&self) -> Vec<String> {
+        self.auto_deductions
+            .iter()
+            .map(|d| d.display_text())
+            .collect()
+    }
+}
+
+/// 组级差异警告阈值（E4，舍入级）：逐段和/组级量对账差异
+/// 超过此值即警告。量取工程量显示 3 位小数的半个舍入单位
+/// （0.0005m³），不再用 0.05m³/10% 的宽松阈值掩盖真差异。
+pub const GROUP_DIFF_ROUNDING_TOL_M3: f64 = 0.0005;
 
 /// 清旧结果计数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1384,6 +1887,9 @@ pub fn build_auto_takeoff(
             .unwrap_or(0.0);
     let mut tie_groups: Vec<TieGroup> = Vec::new();
     let mut tie_deduction_for_wall: BTreeMap<(WallMaterial, i64), f64> = BTreeMap::new();
+    // E2：构造柱扣减归组的同时记录编号，作为自动扣明细的
+    // 具体来源标识（人工扣减来源键 GZ1 可精确比对防双扣）
+    let mut tie_codes_for_wall: BTreeMap<(WallMaterial, i64), Vec<String>> = BTreeMap::new();
     for (i, t) in input.tie_columns.iter().enumerate() {
         check_positive(&format!("第{}组构造柱截面宽", i + 1), t.width_m)?;
         check_positive(&format!("第{}组构造柱截面深", i + 1), t.depth_m)?;
@@ -1448,6 +1954,12 @@ pub fn build_auto_takeoff(
                 *tie_deduction_for_wall
                     .entry((WallMaterial::Masonry, t_mm))
                     .or_insert(0.0) += deduct;
+                push_unique(
+                    tie_codes_for_wall
+                        .entry((WallMaterial::Masonry, t_mm))
+                        .or_default(),
+                    &code,
+                );
                 out.tie_column_masonry_deduction_m3 += deduct;
             }
         }
@@ -1603,9 +2115,14 @@ pub fn build_auto_takeoff(
             }
             if opening_deduction > 1e-9 && opening_area > 1e-9 {
                 let expected = opening_area * thickness_m;
-                if (opening_deduction - expected).abs() > 0.05_f64.max(expected * 0.10) {
+                // E4：组级差异阈值收紧到舍入级（原 0.05m³/10%
+                // 会掩盖真差异，如一樘窗未落段约差 0.1m³ 量级
+                // 以下的小洞口差异），超舍入级即警告待核对。
+                if (opening_deduction - expected).abs() > GROUP_DIFF_ROUNDING_TOL_M3 {
                     warnings.push(format!(
-                        "{wall_desc}已算洞口扣减体积 {opening_deduction:.3}m³ 与洞口面积×墙厚 {expected:.3}m³ 差异较大，体积已按已算扣减计（不双扣），请核对扣减来源"
+                        "{wall_desc}已算洞口扣减体积 {opening_deduction:.4}m³ 与洞口面积×墙厚 {expected:.4}m³ 差 {:+.4}m³（超舍入级 {:.4}m³），体积已按已算扣减计（不双扣），逐段洞口扣减完整性待核对，请核对扣减来源/是否有洞口未落段",
+                        opening_deduction - expected,
+                        GROUP_DIFF_ROUNDING_TOL_M3
                     ));
                 }
             }
@@ -1776,6 +2293,32 @@ pub fn build_auto_takeoff(
                 };
                 // 构造柱扣减只有组级总量：按段长比例分摊
                 let tie_shares = apportion_deduction_by_length(tie_deduction, &lengths);
+                // E4 逐段洞口完整性：逐段和与组级洞口面积×墙厚
+                // 在舍入级内对账一致才算完整；逐段和偏小=有洞口
+                // 未落段（未完整），偏大=疑重复/口径不一致。
+                let opening_expected_m3 = opening_area * thickness_m;
+                let opening_group_status = if opening_apportioned {
+                    OpeningDeductionCompleteness::Apportioned
+                } else if opening_area > 1e-9 {
+                    let diff = opening_deduction - opening_expected_m3;
+                    if diff.abs() <= GROUP_DIFF_ROUNDING_TOL_M3 {
+                        OpeningDeductionCompleteness::Complete
+                    } else if diff < 0.0 {
+                        OpeningDeductionCompleteness::Incomplete
+                    } else {
+                        OpeningDeductionCompleteness::Mismatch
+                    }
+                } else if opening_deduction > 1e-9 {
+                    // 只有逐段扣减、无组级洞口量可对账
+                    OpeningDeductionCompleteness::Unknown
+                } else {
+                    OpeningDeductionCompleteness::Unknown
+                };
+                let opening_evidence = opening_area > 1e-9 || opening_deduction > 1e-9;
+                let tie_codes: Vec<String> = tie_codes_for_wall
+                    .get(&(material, *t_mm))
+                    .cloned()
+                    .unwrap_or_default();
                 // 段 ID 重复检测（量测标签以 #n 区分，防 upsert 串段）
                 let mut id_counts: BTreeMap<String, usize> = BTreeMap::new();
                 for e in &g.entries {
@@ -1797,6 +2340,8 @@ pub fn build_auto_takeoff(
                 let mut any_clamped = false;
                 let mut unconfirmed_ids: Vec<String> = Vec::new();
                 let mut anomaly_ids: Vec<String> = Vec::new();
+                let mut opening_incomplete_ids: Vec<String> = Vec::new();
+                let mut rest_column_apportioned = false;
                 // 无段 ID 余段汇总（fallback 长等）：长/扣减分别合计，
                 // 高度逐段不同时毛量按 Σ长×高 字面量明示
                 let mut rest_len = 0.0;
@@ -1822,6 +2367,8 @@ pub fn build_auto_takeoff(
                         ));
                         rest_opening += seg_opening;
                         rest_column += e.column_overlap_deduction_m3;
+                        rest_column_apportioned |=
+                            e.column_overlap_apportioned && e.column_overlap_deduction_m3 > 1e-9;
                         rest_tie += seg_tie;
                         rest_manual += e.manual_deduction_m3;
                         if e.manual_deduction_m3 > 1e-9 {
@@ -1889,7 +2436,10 @@ pub fn build_auto_takeoff(
                         unconfirmed_ids.push(id.clone());
                     }
                     if e.segment_flags.iter().any(|f| {
-                        matches!(f.trim(), "碎段" | "洞口宽超段长" | "自由端" | "来源不明")
+                        matches!(
+                            f.trim(),
+                            "碎段" | "洞口宽超段长" | "自由端" | "来源不明" | "回填待核对"
+                        )
                     }) {
                         anomaly_ids.push(id.clone());
                     }
@@ -1899,6 +2449,83 @@ pub fn build_auto_takeoff(
                             e.manual_deduction_m3
                         ));
                     }
+                    // E2 本段已自动扣明细（洞口/柱重叠/构造柱，
+                    // 分摊标记+来源键），供 UI 列出防双扣并随段
+                    // 记录落盘；E3 分摊量在此统一标记。
+                    let mut auto_details: Vec<AutoDeductionDetail> = Vec::new();
+                    if seg_opening > 1e-9 {
+                        let mut d = AutoDeductionDetail::new(
+                            AutoDeductionKind::Opening,
+                            seg_opening,
+                            opening_apportioned,
+                            if opening_apportioned {
+                                format!("opening:group:{t_mm}")
+                            } else {
+                                format!("opening:{id}")
+                            },
+                        );
+                        d.source_keys = e.opening_source_keys.clone();
+                        auto_details.push(d);
+                    }
+                    if e.column_overlap_deduction_m3 > 1e-9 {
+                        auto_details.push(AutoDeductionDetail::new(
+                            AutoDeductionKind::ColumnOverlap,
+                            e.column_overlap_deduction_m3,
+                            e.column_overlap_apportioned,
+                            if e.column_overlap_apportioned {
+                                format!("column-overlap:group:{t_mm}")
+                            } else {
+                                format!("column-overlap:{id}")
+                            },
+                        ));
+                    }
+                    if seg_tie > 1e-9 {
+                        let mut d = AutoDeductionDetail::new(
+                            AutoDeductionKind::TieColumn,
+                            seg_tie,
+                            true,
+                            format!("tie-column:group:{t_mm}"),
+                        );
+                        d.source_keys = tie_codes.clone();
+                        auto_details.push(d);
+                    }
+                    // E4 本段洞口完整性：显式声明优先，其次组级对账
+                    let opening_status = match e.opening_deduction_complete {
+                        Some(true) => OpeningDeductionCompleteness::Complete,
+                        Some(false) => OpeningDeductionCompleteness::Incomplete,
+                        None => opening_group_status,
+                    };
+                    let opening_needs_review = opening_status.needs_review()
+                        && (opening_evidence || e.opening_deduction_complete == Some(false));
+                    if opening_needs_review
+                        && opening_status != OpeningDeductionCompleteness::Apportioned
+                    {
+                        opening_incomplete_ids.push(id.clone());
+                    }
+                    // E2 人工扣减与自动扣减重合判定（防双扣）
+                    let manual_overlap = check_manual_deduction_overlap(
+                        e.manual_deduction_kind,
+                        &e.manual_deduction_source_key,
+                        e.manual_deduction_m3,
+                        &auto_details,
+                    );
+                    if manual_overlap.is_overlap() {
+                        warnings.push(format!(
+                            "墙段{id}待核对：{}（人工扣减 {:.4}m³ 类型{}仍计入公式，未静默删除，请核对后改类型/来源键或清除）",
+                            manual_overlap.message,
+                            e.manual_deduction_m3,
+                            e.manual_deduction_kind.label()
+                        ));
+                    }
+                    out.segment_deductions.push(SegmentDeductionDetail {
+                        segment_id: id.clone(),
+                        auto_deductions: auto_details.clone(),
+                        opening_completeness: opening_status,
+                        manual_deduction_m3: e.manual_deduction_m3,
+                        manual_deduction_kind: e.manual_deduction_kind,
+                        manual_deduction_source_key: e.manual_deduction_source_key.clone(),
+                        manual_overlap: manual_overlap.clone(),
+                    });
                     let mut formula = format!(
                         "{}[墙段{id}中心线长]*{height_expr}*{thickness_expr}[墙厚{t_mm}]",
                         seg_meas.id
@@ -1915,9 +2542,16 @@ pub fn build_auto_takeoff(
                         ));
                     }
                     if e.column_overlap_deduction_m3 > 1e-9 {
+                        // E3：组级分摊的柱重叠统一标「分摊」，不得
+                        // 冒充本段实测（旧公式恒标本段是评审点）
                         formula.push_str(&format!(
-                            "-{}[扣本段柱重叠体积]",
-                            fmt_deduction(e.column_overlap_deduction_m3)
+                            "-{}[{}]",
+                            fmt_deduction(e.column_overlap_deduction_m3),
+                            if e.column_overlap_apportioned {
+                                "扣柱重叠体积·按段长分摊"
+                            } else {
+                                "扣本段柱重叠体积"
+                            }
                         ));
                     }
                     if seg_tie > 1e-9 {
@@ -1952,17 +2586,52 @@ pub fn build_auto_takeoff(
                     };
                     let manual_txt = if e.manual_deduction_m3 > 1e-9 {
                         format!(
-                            "；人工扣减 {:.4}m³（与自动扣减分开记账，公式明示[人工扣减]{}）",
+                            "；人工扣减 {:.4}m³（类型{}、来源键{}，与自动扣减分开记账，公式明示[人工扣减]{}{}）",
                             e.manual_deduction_m3,
+                            e.manual_deduction_kind.label(),
+                            if e.manual_deduction_source_key.trim().is_empty() {
+                                "未填".to_string()
+                            } else {
+                                e.manual_deduction_source_key.trim().to_string()
+                            },
                             if e.manual_deduction_note.trim().is_empty() {
                                 "，无说明待补".to_string()
                             } else {
                                 format!("，说明：{}", e.manual_deduction_note.trim())
+                            },
+                            if manual_overlap.is_overlap() {
+                                format!("；待核对：{}", manual_overlap.message)
+                            } else {
+                                String::new()
                             }
                         )
                     } else {
                         String::new()
                     };
+                    // E3 自动扣明细备注统一标分摊/本段
+                    let auto_detail_txt = if auto_details.is_empty() {
+                        "无自动扣减".to_string()
+                    } else {
+                        auto_details
+                            .iter()
+                            .map(|d| d.display_text())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    };
+                    let opening_status_txt =
+                        if opening_evidence || e.opening_deduction_complete.is_some() {
+                            format!(
+                                "；{}{}",
+                                opening_status.label(),
+                                if opening_needs_review {
+                                    "，待核对"
+                                } else {
+                                    ""
+                                }
+                            )
+                        } else {
+                            String::new()
+                        };
                     let src_txt = source_text(
                         &if e.layer.trim().is_empty() {
                             Vec::new()
@@ -1982,8 +2651,8 @@ pub fn build_auto_takeoff(
                         formula,
                         "m³",
                         format!(
-                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-本段洞口-本段柱重叠-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}；自动扣减合计 {auto_deduction:.4}m³（洞口 {seg_opening:.4}、柱重叠 {:.4}、构造柱分摊 {seg_tie:.4}）{manual_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
-                            e.centerline_length_m, e.column_overlap_deduction_m3
+                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-洞口扣减-柱重叠扣减-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}；自动扣减合计 {auto_deduction:.4}m³（{auto_detail_txt}）{opening_status_txt}{manual_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
+                            e.centerline_length_m
                         ),
                         &seg_meas,
                     );
@@ -2002,9 +2671,63 @@ pub fn build_auto_takeoff(
                     if !e.confirmed {
                         seg_row.item_feature.push_str("；本段未确认待核对");
                     }
+                    if auto_details.iter().any(|d| d.apportioned) {
+                        seg_row.item_feature.push_str("；含分摊扣减（见备注）");
+                    }
+                    if opening_needs_review {
+                        seg_row
+                            .item_feature
+                            .push_str(&format!("；{}待核对", opening_status.label()));
+                    }
+                    if manual_overlap.is_overlap() {
+                        seg_row
+                            .item_feature
+                            .push_str("；人工扣减疑与自动扣减双扣待核对");
+                    }
                     if !pending_txt.is_empty() {
                         seg_row.item_feature.push_str("；待补参数（见备注）");
                     }
+                    // E2/E4/E5 段记录由 core 直接落盘（端点/人工
+                    // 状态含类型来源键/自动扣明细/洞口完整性/
+                    // 拆分来源），app 不必再按段 ID 猜填；已确认
+                    // 且无待核对项才绿灯已核对。
+                    let default_height_expr = vol_height_expr.clone();
+                    seg_row.seg = Some(WallSegmentRecord {
+                        id: id.clone(),
+                        a: e.segment_a,
+                        b: e.segment_b,
+                        drawing_id: drawing_id.clone(),
+                        scope_tag: scope_tag.clone(),
+                        scope_name: String::new(),
+                        layer: e.layer.clone(),
+                        length_m: e.centerline_length_m,
+                        thickness_m: e.thickness_m.unwrap_or(thickness_m),
+                        height_m: e.height_m,
+                        default_height_expr,
+                        flags: e.segment_flags.clone(),
+                        confirmed: e.confirmed,
+                        manual_deduction_m3: e.manual_deduction_m3,
+                        manual_deduction_note: e.manual_deduction_note.clone(),
+                        manual_deduction_kind: e.manual_deduction_kind,
+                        manual_deduction_source_key: e.manual_deduction_source_key.clone(),
+                        auto_deductions: auto_details.clone(),
+                        opening_deduction_completeness: opening_status,
+                        split_parent: e.split_parent.clone(),
+                    });
+                    let seg_pending = !e.confirmed
+                        || opening_needs_review
+                        || manual_overlap.is_overlap()
+                        || e.segment_flags.iter().any(|f| {
+                            matches!(
+                                f.trim(),
+                                "碎段" | "洞口宽超段长" | "自由端" | "来源不明" | "回填待核对"
+                            )
+                        });
+                    seg_row.review_status = if e.confirmed && !seg_pending {
+                        ReviewStatus::Verified
+                    } else {
+                        ReviewStatus::Pending
+                    };
                     rows.push(seg_row);
                 }
                 if rest_count > 0 {
@@ -2038,11 +2761,27 @@ pub fn build_auto_takeoff(
                         rest_gross_terms.join("+")
                     );
                     if rest_opening > 1e-9 {
-                        formula
-                            .push_str(&format!("-{}[扣门窗洞口体积]", fmt_deduction(rest_opening)));
+                        // E3：无段ID汇总的组级洞口分摊同样标分摊
+                        formula.push_str(&format!(
+                            "-{}[{}]",
+                            fmt_deduction(rest_opening),
+                            if opening_apportioned {
+                                "扣门窗洞口体积·按段长分摊"
+                            } else {
+                                "扣门窗洞口体积"
+                            }
+                        ));
                     }
                     if rest_column > 1e-9 {
-                        formula.push_str(&format!("-{}[扣柱重叠体积]", fmt_deduction(rest_column)));
+                        formula.push_str(&format!(
+                            "-{}[{}]",
+                            fmt_deduction(rest_column),
+                            if rest_column_apportioned {
+                                "扣柱重叠体积·按段长分摊"
+                            } else {
+                                "扣柱重叠体积"
+                            }
+                        ));
                     }
                     if rest_tie > 1e-9 {
                         formula.push_str(&format!(
@@ -2060,7 +2799,17 @@ pub fn build_auto_takeoff(
                         format!("MAX(0,{formula})"),
                         "m³",
                         format!(
-                            "{mark_prefix}；{wall_desc}无段ID墙 {rest_count} 段汇总行（无中心线段 ID，如无端点 fallback 长，不能逐笔追溯，请核对），中心线长合计 {rest_len:.3}m；自动扣减合计 {rest_auto:.4}m³{}，公式 MAX(0,(Σ长×高)×墙厚-自动扣减-人工扣减) 按 m³ 结算{material_txt}{pending_txt}{review_txt}",
+                            "{mark_prefix}；{wall_desc}无段ID墙 {rest_count} 段汇总行（无中心线段 ID，如无端点 fallback 长，不能逐笔追溯，请核对），中心线长合计 {rest_len:.3}m；自动扣减合计 {rest_auto:.4}m³（门窗洞口 {rest_opening:.4}m³{}、柱重叠 {rest_column:.4}m³{}、构造柱 {rest_tie:.4}m³（分摊））{}，公式 MAX(0,(Σ长×高)×墙厚-自动扣减-人工扣减) 按 m³ 结算{material_txt}{pending_txt}{review_txt}",
+                            if opening_apportioned {
+                                "（分摊）"
+                            } else {
+                                "（本段）"
+                            },
+                            if rest_column_apportioned {
+                                "（分摊）"
+                            } else {
+                                "（本段）"
+                            },
                             if rest_manual > 1e-9 {
                                 format!(
                                     "；人工扣减 {rest_manual:.4}m³（分开记账{}）",
@@ -2090,9 +2839,17 @@ pub fn build_auto_takeoff(
                 }
                 if !anomaly_ids.is_empty() {
                     warnings.push(format!(
-                            "{wall_desc}逐笔行 {} 段带异常标记（{}：碎段/洞口宽超段长/自由端/来源不明），请逐段核对",
+                            "{wall_desc}逐笔行 {} 段带异常标记（{}：碎段/洞口宽超段长/自由端/来源不明/回填待核对），请逐段核对",
                             anomaly_ids.len(),
                             anomaly_ids.join("、")
+                        ));
+                }
+                if !opening_incomplete_ids.is_empty() {
+                    warnings.push(format!(
+                            "{wall_desc}逐笔行 {} 段洞口扣减完整性待核对（{}：{}），未给逐段洞口不得当无洞口，请逐段填写或声明完整后重算",
+                            opening_incomplete_ids.len(),
+                            opening_incomplete_ids.join("、"),
+                            opening_group_status.label()
                         ));
                 }
                 // 对账：无逐段高度/人工扣减/单段下限 0 时，逐笔和
@@ -2108,11 +2865,26 @@ pub fn build_auto_takeoff(
                     );
                 }
                 let diff = total - volume;
-                let reconcile_txt = if diff.abs() < 0.0005 {
-                    format!("逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 对账一致")
+                // E4：对账差异阈值舍入级；无逐段高度/人工扣减/
+                // 下限 0 时超舍入级即真差异，必须警告不得只写备注
+                if plain && diff.abs() > GROUP_DIFF_ROUNDING_TOL_M3 {
+                    warnings.push(format!(
+                        "{wall_desc}逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 差 {diff:+.4}m³（超舍入级 {:.4}m³），且无逐段高度/人工扣减/单段下限0可解释，请核对逐段扣减完整性",
+                        GROUP_DIFF_ROUNDING_TOL_M3
+                    ));
+                }
+                let reconcile_txt = if diff.abs() <= GROUP_DIFF_ROUNDING_TOL_M3 {
+                    format!(
+                        "逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 对账一致（差 {diff:+.4}m³ 在舍入级内）"
+                    )
                 } else {
                     format!(
-                        "逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 差 {diff:.4}m³（逐段高度/人工扣减/单段下限0所致，见逐段行备注）"
+                        "逐段行合计 {total:.4}m³ 与分组口径组总量 {volume:.4}m³ 差 {diff:+.4}m³（{}，见逐段行备注）",
+                        if plain {
+                            "超舍入级且无逐段高度/人工扣减/单段下限0可解释，待核对"
+                        } else {
+                            "逐段高度/人工扣减/单段下限0所致"
+                        }
                     )
                 };
                 let mut header = group_row(
@@ -2123,7 +2895,7 @@ pub fn build_auto_takeoff(
                     &floor,
                 );
                 header.note.push_str(&format!(
-                        "；{wall_desc}逐笔行组小计：{} 段中心线长合计 {:.3}m，展开见逐段行（一段一行、来源绑定段ID），本行是分组小计不单独计量；{reconcile_txt}{pending_txt}{review_txt}",
+                        "；{wall_desc}逐笔行组小计：{} 段中心线长合计 {:.3}m，展开见逐段行（一段一行、来源绑定段ID，组级分摊扣减在逐段公式/备注统一标「分摊」），本行是分组小计不单独计量；{reconcile_txt}{pending_txt}{review_txt}",
                         g.segments, g.centerline_m
                     ));
                 Some((header, rows, total))
@@ -5031,16 +5803,31 @@ mod tests {
             .iter()
             .find(|r| r.name.starts_with("W002"))
             .unwrap();
+        // E3：组级柱重叠分摊公式/备注统一标「分摊」，不冒充本段
         assert!(
-            r1.formula.contains("-0.2[扣本段柱重叠体积]"),
+            r1.formula.contains("-0.2[扣柱重叠体积·按段长分摊]"),
             "{}",
             r1.formula
         );
         assert!(
-            r2.formula.contains("-0.6[扣本段柱重叠体积]"),
+            r2.formula.contains("-0.6[扣柱重叠体积·按段长分摊]"),
             "{}",
             r2.formula
         );
+        assert!(r1.note.contains("柱重叠 0.2000m³（分摊）"), "{}", r1.note);
+        assert!(
+            r1.item_feature.contains("含分摊扣减"),
+            "{}",
+            r1.item_feature
+        );
+        let detail = out
+            .segment_deductions
+            .iter()
+            .find(|d| d.segment_id == "W001")
+            .unwrap();
+        assert_eq!(detail.auto_deductions.len(), 1);
+        assert!(detail.auto_deductions[0].apportioned);
+        assert_eq!(detail.display_lines(), vec!["柱重叠 0.2000m³（分摊）"]);
     }
 
     #[test]
@@ -5157,5 +5944,444 @@ mod tests {
         assert!(!old.confirmed);
         assert_eq!(old.manual_deduction_m3, 0.0);
         assert_eq!(old.manual_deduction_note, "");
+        // E2/E4/E5 新字段旧数据默认：类型其他、来源键空、
+        // 完整性未声明、非分摊、无拆分来源
+        assert_eq!(old.manual_deduction_kind, ManualDeductionKind::Other);
+        assert_eq!(old.manual_deduction_source_key, "");
+        assert!(!old.column_overlap_apportioned);
+        assert_eq!(old.opening_deduction_complete, None);
+        assert!(old.opening_source_keys.is_empty());
+        assert_eq!(old.split_parent, "");
+    }
+
+    #[test]
+    fn e2_manual_kind_source_overlap_and_auto_details() {
+        // W001 已自动扣：本段洞口 0.4536（C1515）+ 柱重叠分摊
+        // 0.06 + 构造柱分摊 0.0864（GZ1）；人工再扣构造柱
+        // GZ1 0.05 → 确定双扣警告+待核对（量不静默删除）
+        let mut w1 = AutoWallInput::new(4.0, 0.24)
+            .with_segment("W001", Some((0.0, 0.0)), Some((4000.0, 0.0)))
+            .with_confirmed(true)
+            .with_opening_deduction_m3(0.4536)
+            .with_opening_deduction_complete(true)
+            .with_manual_deduction_typed(0.05, ManualDeductionKind::TieColumn, "gz1", "构造柱另扣");
+        w1.opening_source_keys = vec!["C1515".into()];
+        let w2 = AutoWallInput::new(4.0, 0.24)
+            .with_segment("W002", Some((4000.0, 0.0)), Some((8000.0, 0.0)))
+            .with_confirmed(true)
+            .with_opening_deduction_complete(true)
+            .with_manual_deduction_typed(0.03, ManualDeductionKind::Other, "QZ-1", "签证");
+        let mut walls = vec![w1, w2];
+        distribute_column_overlap_deduction_by_length(&mut walls, 0.12);
+        let mut tie = AutoTieColumnInput::new("GZ1", 1, 0.24, 0.24);
+        tie.height_m = Some(3.0);
+        tie.wall_thickness_m = Some(0.24);
+        let input = AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            tie_columns: vec![tie],
+            ..AutoTakeoffInput::default()
+        };
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        let detail = out
+            .segment_deductions
+            .iter()
+            .find(|d| d.segment_id == "W001")
+            .unwrap();
+        // 自动明细三条齐全：洞口本段、柱重叠分摊、构造柱分摊
+        assert_eq!(detail.auto_deductions.len(), 3, "{detail:?}");
+        let by_kind = |k: AutoDeductionKind| {
+            detail
+                .auto_deductions
+                .iter()
+                .find(|d| d.kind == k)
+                .unwrap()
+                .clone()
+        };
+        assert!(!by_kind(AutoDeductionKind::Opening).apportioned);
+        assert_eq!(
+            by_kind(AutoDeductionKind::Opening).source_keys,
+            vec!["C1515".to_string()]
+        );
+        assert!(by_kind(AutoDeductionKind::ColumnOverlap).apportioned);
+        let tie_detail = by_kind(AutoDeductionKind::TieColumn);
+        assert!(tie_detail.apportioned);
+        assert_eq!(tie_detail.source_keys, vec!["GZ1".to_string()]);
+        assert!((tie_detail.amount_m3 - 0.0864).abs() < 1e-9);
+        assert_eq!(
+            detail.manual_overlap.level,
+            crate::ManualDeductionOverlap::Definite
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("确定双扣") && w.contains("W001")),
+            "{:?}",
+            out.warnings
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert!(r1.note.contains("类型构造柱"), "{}", r1.note);
+        assert!(r1.note.contains("来源键gz1"), "{}", r1.note);
+        assert!(r1.note.contains("构造柱 0.0864m³（分摊）"), "{}", r1.note);
+        assert!(r1.note.contains("门窗洞口 0.4536m³（本段）"), "{}", r1.note);
+        assert!(
+            r1.formula.contains("[扣构造柱体积·按段长分摊]"),
+            "{}",
+            r1.formula
+        );
+        assert!(
+            r1.formula.contains("[扣柱重叠体积·按段长分摊]"),
+            "{}",
+            r1.formula
+        );
+        assert!(
+            r1.item_feature.contains("双扣待核对"),
+            "{}",
+            r1.item_feature
+        );
+        // 已确认但双扣待核对 → 红灯待核对，不绿灯
+        assert_eq!(r1.review_status, ReviewStatus::Pending);
+        // 段记录落盘：类型/来源键/自动明细/完整性齐全
+        let seg = r1.seg.as_ref().expect("core 应直接填段记录");
+        assert_eq!(seg.manual_deduction_kind, ManualDeductionKind::TieColumn);
+        assert_eq!(seg.manual_deduction_source_key, "gz1");
+        assert_eq!(seg.auto_deductions.len(), 3);
+        assert_eq!(
+            seg.opening_deduction_completeness,
+            OpeningDeductionCompleteness::Complete
+        );
+        assert_eq!(
+            seg.manual_deduction_overlap_check().level,
+            crate::ManualDeductionOverlap::Definite
+        );
+        // 重合判定表：同类无来源键=可能；具体异键=无；其他=无
+        let possible = check_manual_deduction_overlap(
+            ManualDeductionKind::DoorWindow,
+            "",
+            0.1,
+            &detail.auto_deductions,
+        );
+        assert_eq!(possible.level, crate::ManualDeductionOverlap::Possible);
+        let distinct = check_manual_deduction_overlap(
+            ManualDeductionKind::TieColumn,
+            "GZ9",
+            0.1,
+            &detail.auto_deductions,
+        );
+        assert_eq!(distinct.level, crate::ManualDeductionOverlap::None);
+        let other = check_manual_deduction_overlap(
+            ManualDeductionKind::Other,
+            "",
+            0.1,
+            &detail.auto_deductions,
+        );
+        assert_eq!(other.level, crate::ManualDeductionOverlap::None);
+        // 来源键命中自动明细通用键同样确定双扣
+        let by_generic = check_manual_deduction_overlap(
+            ManualDeductionKind::Other,
+            "column-overlap:group:240",
+            0.1,
+            &detail.auto_deductions,
+        );
+        assert_eq!(by_generic.level, crate::ManualDeductionOverlap::Definite);
+    }
+
+    #[test]
+    fn e4_opening_completeness_and_group_diff_rounding_tol() {
+        let base_walls = |opening_w1: f64| {
+            vec![
+                AutoWallInput::new(4.0, 0.24)
+                    .with_segment("W001", None, None)
+                    .with_confirmed(true)
+                    .with_opening_deduction_m3(opening_w1),
+                AutoWallInput::new(4.0, 0.24)
+                    .with_segment("W002", None, None)
+                    .with_confirmed(true),
+            ]
+        };
+        let mk = |walls: Vec<AutoWallInput>| AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            door_windows: vec![
+                AutoDoorWindowInput::new(DoorWindowKind::Window, 1.5, 1.5, 1)
+                    .with_mounted_wall_thickness(0.24),
+            ],
+            ..AutoTakeoffInput::default()
+        };
+        // 组级洞口 2.25m²×0.24=0.54；逐段和 0.53 差 -0.01
+        // （旧阈值 0.05/10% 不警告）→ 现在超舍入级警告+未完整
+        let out = build_auto_takeoff(&mk(base_walls(0.53)), &[]).unwrap();
+        assert!(
+            out.warnings.iter().any(|w| w.contains("超舍入级")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("洞口扣减完整性待核对")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(
+            out.segment_deductions
+                .iter()
+                .all(|d| { d.opening_completeness == OpeningDeductionCompleteness::Incomplete })
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert!(r1.note.contains("洞口扣减未完整，待核对"), "{}", r1.note);
+        assert_eq!(r1.review_status, ReviewStatus::Pending);
+        // 差 0.0004 在舍入级内 → 完整、无组级差异警告、绿灯
+        let out = build_auto_takeoff(&mk(base_walls(0.5396)), &[]).unwrap();
+        assert!(
+            !out.warnings.iter().any(|w| w.contains("超舍入级")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(
+            out.segment_deductions
+                .iter()
+                .all(|d| { d.opening_completeness == OpeningDeductionCompleteness::Complete })
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert_eq!(r1.review_status, ReviewStatus::Verified);
+        // 逐段和偏大 → 不一致（疑重复扣）
+        let out = build_auto_takeoff(&mk(base_walls(0.60)), &[]).unwrap();
+        assert!(
+            out.segment_deductions
+                .iter()
+                .all(|d| { d.opening_completeness == OpeningDeductionCompleteness::Mismatch })
+        );
+        // 只有组级面积 → 分摊标记（公式/备注/明细统一分摊）
+        let out = build_auto_takeoff(&mk(base_walls(0.0)), &[]).unwrap();
+        assert!(
+            out.segment_deductions
+                .iter()
+                .all(|d| { d.opening_completeness == OpeningDeductionCompleteness::Apportioned })
+        );
+        let r1 = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert!(r1.note.contains("门窗洞口 0.2700m³（分摊）"), "{}", r1.note);
+        assert!(r1.note.contains("洞口扣减组级分摊，待核对"), "{}", r1.note);
+        // 显式声明未完整（无门窗输入）同样标待核对
+        let mut input = mk(vec![
+            AutoWallInput::new(4.0, 0.24)
+                .with_segment("W001", None, None)
+                .with_confirmed(true)
+                .with_opening_deduction_complete(false),
+        ]);
+        input.door_windows = Vec::new();
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert_eq!(
+            out.segment_deductions[0].opening_completeness,
+            OpeningDeductionCompleteness::Incomplete
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("洞口扣减完整性待核对")),
+            "{:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn e5_segment_refill_validation_endpoints_and_length() {
+        let old = WallSegmentRecord {
+            id: "W001".into(),
+            a: Some((0.0, 0.0)),
+            b: Some((4000.0, 0.0)),
+            length_m: 4.0,
+            thickness_m: 0.24,
+            height_m: Some(2.5),
+            confirmed: true,
+            manual_deduction_m3: 0.1,
+            manual_deduction_note: "签证".into(),
+            manual_deduction_kind: ManualDeductionKind::Other,
+            manual_deduction_source_key: "QZ-1".into(),
+            ..Default::default()
+        };
+        let fresh = |a: (f64, f64), b: (f64, f64), len: f64| {
+            AutoWallInput::new(len, 0.24).with_segment("W001", Some(a), Some(b))
+        };
+        // 同段（端点互换）校验过，人工状态全回填
+        let mut wall = fresh((4000.0, 0.0), (0.0, 0.0), 4.0);
+        let v = refill_segment_state(&mut wall, &old);
+        assert!(v.is_ok(), "{v:?}");
+        assert!(wall.confirmed);
+        assert_eq!(wall.manual_deduction_m3, 0.1);
+        assert_eq!(wall.manual_deduction_source_key, "QZ-1");
+        assert_eq!(wall.height_m, Some(2.5));
+        // 端点移位 0.5m（同 ID 已是另一段）→ 不套用、标待核对
+        let mut wall = fresh((500.0, 0.0), (4500.0, 0.0), 4.0);
+        let v = refill_segment_state(&mut wall, &old);
+        assert!(!v.is_ok(), "{v:?}");
+        assert!(v.pending_note().contains("端点已移位"), "{v:?}");
+        assert!(!wall.confirmed);
+        assert_eq!(wall.manual_deduction_m3, 0.0);
+        assert_eq!(wall.height_m, None);
+        assert!(wall.segment_flags.iter().any(|f| f == "回填待核对"));
+        // 段长变 4.0→4.5 → 不套用
+        let mut wall = fresh((0.0, 0.0), (4500.0, 0.0), 4.5);
+        let v = refill_segment_state(&mut wall, &old);
+        assert!(!v.is_ok() && v.pending_note().contains("段长已变"), "{v:?}");
+        assert_eq!(wall.manual_deduction_m3, 0.0);
+        // 新段无端点几何 → 无法校验，不静默套用
+        let mut wall = AutoWallInput::new(4.0, 0.24).with_segment("W001", None, None);
+        let v = refill_segment_state(&mut wall, &old);
+        assert!(!v.is_ok(), "{v:?}");
+        assert_eq!(wall.manual_deduction_m3, 0.0);
+        // 旧记录无人工状态 → 恒过（无可套用，不误报待核对）
+        let blank = WallSegmentRecord {
+            id: "W001".into(),
+            ..Default::default()
+        };
+        let mut wall = fresh((500.0, 0.0), (4500.0, 0.0), 4.0);
+        assert!(refill_segment_state(&mut wall, &blank).is_ok());
+        assert!(!wall.segment_flags.iter().any(|f| f == "回填待核对"));
+    }
+
+    #[test]
+    fn f_regenerate_refill_manual_deduction_and_split_leaves() {
+        // 首生成：W001 8m、W002 4m（带本段洞口 0.24）
+        let mk_walls = || {
+            vec![
+                AutoWallInput::new(8.0, 0.24)
+                    .with_segment("W001", Some((0.0, 0.0)), Some((8000.0, 0.0)))
+                    .with_opening_deduction_complete(true),
+                AutoWallInput::new(4.0, 0.24)
+                    .with_segment("W002", Some((0.0, 4000.0)), Some((4000.0, 4000.0)))
+                    .with_opening_deduction_m3(0.24)
+                    .with_opening_deduction_complete(true),
+            ]
+        };
+        let mk_input = |walls: Vec<AutoWallInput>| AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            ..AutoTakeoffInput::default()
+        };
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        apply_auto_takeoff(&mut doc, &mk_input(mk_walls())).unwrap();
+        // 用户编辑：W001 人工扣减 0.2（其他/QZ-1）+确认；
+        // W002 中点拆分两叶各人工扣减 0.05+确认
+        let seg_of = |doc: &ProjectDoc, id: &str| {
+            doc.rows
+                .iter()
+                .find_map(|r| r.seg.clone().filter(|sg| sg.id == id))
+                .unwrap()
+        };
+        let mut old_w001 = seg_of(&doc, "W001");
+        old_w001.confirmed = true;
+        old_w001.manual_deduction_m3 = 0.2;
+        old_w001.manual_deduction_kind = ManualDeductionKind::Other;
+        old_w001.manual_deduction_source_key = "QZ-1".into();
+        old_w001.manual_deduction_note = "签证".into();
+        let parent_w002 = seg_of(&doc, "W002");
+        let leaves: Vec<WallSegmentRecord> = ["W002a", "W002b"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut leaf = parent_w002.clone();
+                leaf.id = id.to_string();
+                leaf.a = Some((i as f64 * 2000.0, 4000.0));
+                leaf.b = Some(((i + 1) as f64 * 2000.0, 4000.0));
+                leaf.length_m = 2.0;
+                leaf.confirmed = true;
+                leaf.manual_deduction_m3 = 0.05;
+                leaf.manual_deduction_note = "拆分扣减".into();
+                leaf.split_parent = "W002".into();
+                leaf
+            })
+            .collect();
+        // 重新生成：新识别墙段经回填/拆分展开助手套用人工状态
+        let fresh = mk_walls();
+        let mut w001 = fresh[0].clone();
+        assert!(refill_segment_state(&mut w001, &old_w001).is_ok());
+        let (leaf_walls, v) = expand_split_segment_leaves(&fresh[1], &leaves);
+        assert!(v.is_ok(), "{v:?}");
+        assert_eq!(leaf_walls.len(), 2);
+        let mut walls = vec![w001];
+        walls.extend(leaf_walls);
+        let out = apply_auto_takeoff(&mut doc, &mk_input(walls)).unwrap();
+        // 毛量 (8+2+2)×3×0.24=8.64，扣洞口 0.24、人工 0.2+0.05×2
+        assert!(
+            (out.wall_volume_m3 - (8.64 - 0.24 - 0.30)).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        for id in ["W001", "W002a", "W002b"] {
+            let row = doc.rows.iter().find(|r| r.name.starts_with(id)).unwrap();
+            assert_eq!(
+                row.formula.matches("[人工扣减]").count(),
+                1,
+                "{id} 人工扣减不得重复: {}",
+                row.formula
+            );
+            assert_eq!(row.review_status, ReviewStatus::Verified, "{id}");
+        }
+        let seg_a = seg_of(&doc, "W002a");
+        assert_eq!(seg_a.split_parent, "W002");
+        assert_eq!(seg_a.manual_deduction_m3, 0.05);
+        // 叶段洞口按比例各半 0.12
+        let row_a = doc
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W002a"))
+            .unwrap();
+        assert!(
+            row_a.formula.contains("-0.12[扣本段门窗洞口体积]"),
+            "{}",
+            row_a.formula
+        );
+        let seg_w001 = seg_of(&doc, "W001");
+        assert_eq!(seg_w001.manual_deduction_source_key, "QZ-1");
+        // 再生成一次行数不变、人工扣减不叠加（防重复计量）
+        let row_count = doc.rows.len();
+        let fresh = mk_walls();
+        let mut w001 = fresh[0].clone();
+        refill_segment_state(&mut w001, &seg_w001);
+        let (leaf_walls, _) =
+            expand_split_segment_leaves(&fresh[1], &[seg_of(&doc, "W002a"), seg_of(&doc, "W002b")]);
+        let mut walls = vec![w001];
+        walls.extend(leaf_walls);
+        let out2 = apply_auto_takeoff(&mut doc, &mk_input(walls)).unwrap();
+        assert_eq!(doc.rows.len(), row_count);
+        assert!((out2.wall_volume_m3 - out.wall_volume_m3).abs() < 1e-9);
+        // 父段已移位时拆分叶段不展开套用（E5）
+        let moved_parent = AutoWallInput::new(4.0, 0.24).with_segment(
+            "W002",
+            Some((0.0, 5000.0)),
+            Some((4000.0, 5000.0)),
+        );
+        let (walls, v) = expand_split_segment_leaves(&moved_parent, &leaves);
+        assert!(!v.is_ok(), "{v:?}");
+        assert_eq!(walls.len(), 1);
+        assert_eq!(walls[0].manual_deduction_m3, 0.0);
+        assert!(walls[0].segment_flags.iter().any(|f| f == "回填待核对"));
     }
 }
