@@ -22,13 +22,14 @@ pub const COL_POS_MAX_W: [f64; 10] = [
     140.0, 360.0, 1400.0, 120.0, 140.0, 180.0, 140.0, 320.0, 180.0, 420.0,
 ];
 
-/// beta.36 表格右侧滚动条预留：行区在 ScrollViewer 内（margin 1
-/// + 滚动条约 12px），表头不在。十列总宽统一按「中央区宽-预留」
+/// beta.36 表格右侧滚动条预留：行区在 ScrollViewer 内，表头不在。
+/// v1.2.2 预留 14→18：WinUI 滚动条实际约 16 DIP + 行 Button
+/// 边框 2，14 时行容器比视口宽、右部被压/裁（Hardy 实测）。十列总宽统一按「中央区宽-预留」
 /// 计算，表头与行区共用同一组像素宽，件数往后的列界在表头/行/
 /// 高亮竖线/拖拽命中四处严格对齐（beta.34 公式列改 Star 剩余宽
 /// 后命中仍按 cw[2] 固定宽算，件数后全部错位；行区 Star 又被
 /// 滚动条压窄，与表头再差一截）。
-pub const TABLE_SCROLL_RESERVE: f64 = 14.0;
+pub const TABLE_SCROLL_RESERVE: f64 = 18.0;
 /// 备注列宽范围；0=自动（宽屏 160/窄屏 110）。
 pub const NOTE_COL_MIN_W: f64 = 80.0;
 pub const NOTE_COL_MAX_W: f64 = 420.0;

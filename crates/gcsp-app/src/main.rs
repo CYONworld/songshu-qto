@@ -1925,7 +1925,15 @@ fn instant_select_row(
             .max_height(h)
             .padding(Thickness::uniform(0.0))
             .background(Brush::Solid(Color::transparent()))
-            .content(inner)
+            // v1.2.2 WinUI Button 模板边框厚 1，内容区左内缩 1 DIP：
+            // 未选中行列界比表头/选中行（无 Button 包裹）右移 1，
+            // 125% 缩放下分隔线肉眼错位。内容左移 1 抵消内缩，
+            // 三者列界原点一致（Hardy v1.2.1 实测残留）。
+            .content(
+                Grid::new()
+                    .margin(Thickness::new(-1.0, 0.0, 0.0, 0.0))
+                    .children((inner,)),
+            )
             .on_click(on_click)
             .into(),
     );
@@ -13626,293 +13634,311 @@ impl Component for GcspApp {
                             StackPanel::new().spacing(3.0).children(kinds_btns),
                         )),
                         ScrollViewer::new().grid_row(1).content(
-                            StackPanel::new().spacing(5.0).children({
-                                // v1.2.1 抽屉正文（说明/参数字段/预览/自定义
-                                // 模板）整体滚动，标题与确认按钮固定可见。
-                                let mut items: Vec<View> = vec![
-                                    TextBlock::new()
-                                        .text(self.wizard_kind.desc())
-                                        .text_wrapping(TextWrapping::Wrap)
-                                        .foreground(fg_mut.clone())
-                                        .font_size(11.0)
-                                        .into(),
-                                    {
-                                        let meta = self.wizard_kind.metadata();
+                            // 右预留 14 给覆盖式滚动条，内容右缘不被遮挡
+                            StackPanel::new()
+                                .spacing(5.0)
+                                .margin(Thickness::new(0.0, 0.0, 14.0, 0.0))
+                                .children({
+                                    // v1.2.1 抽屉正文（说明/参数字段/预览/自定义
+                                    // 模板）整体滚动，标题与确认按钮固定可见。
+                                    let mut items: Vec<View> = vec![
                                         TextBlock::new()
-                                            .text(format!(
-                                                "适用范围：{}\n前提假设：{}\n模板版本：v{}",
-                                                meta.scope,
-                                                meta.assumptions.join("；"),
-                                                meta.version
-                                            ))
+                                            .text(self.wizard_kind.desc())
                                             .text_wrapping(TextWrapping::Wrap)
-                                            .foreground(fg_mut.clone())
-                                            .font_size(10.5)
-                                    }
-                                    .into(),
-                                    StackPanel::new()
-                                        .spacing(4.0)
-                                        .children((
-                                            TextBlock::new()
-                                                .text(fields[0].0)
-                                                .foreground(fg_mut.clone())
-                                                .font_size(11.5),
-                                            themed_text_box(&pal)
-                                                .text(self.wizard_vals[0].as_str())
-                                                .on_text_changed(context.callback(msg_wiz0)),
-                                            TextBlock::new()
-                                                .text(fields[1].0)
-                                                .foreground(fg_mut.clone())
-                                                .font_size(11.5),
-                                            themed_text_box(&pal)
-                                                .text(self.wizard_vals[1].as_str())
-                                                .on_text_changed(context.callback(msg_wiz1)),
-                                            TextBlock::new()
-                                                .text(fields[2].0)
-                                                .foreground(fg_mut.clone())
-                                                .font_size(11.5),
-                                            themed_text_box(&pal)
-                                                .text(self.wizard_vals[2].as_str())
-                                                .on_text_changed(context.callback(msg_wiz2)),
-                                            TextBlock::new()
-                                                .text(fields[3].0)
-                                                .foreground(fg_mut.clone())
-                                                .font_size(11.5),
-                                            themed_text_box(&pal)
-                                                .text(self.wizard_vals[3].as_str())
-                                                .on_text_changed(context.callback(msg_wiz3)),
-                                            TextBlock::new()
-                                                .text(fields[4].0)
-                                                .foreground(fg_mut.clone())
-                                                .font_size(11.5),
-                                            themed_text_box(&pal)
-                                                .text(self.wizard_vals[4].as_str())
-                                                .on_text_changed(context.callback(msg_wiz4)),
-                                        ))
-                                        .into(),
-                                    TextBlock::new()
-                                        .text(self.wizard_preview.as_str())
-                                        .foreground(fg_acc.clone())
-                                        .font_size(12.0)
-                                        .into(),
-                                    TextBlock::new()
-                                        .text(format!(
-                                            "自定义模板（{} 个）",
-                                            self.doc.custom_templates.len()
-                                        ))
-                                        .foreground(fg_pri.clone())
-                                        .font_size(12.0)
-                                        .into(),
-                                ];
-                                if self.doc.custom_templates.is_empty() {
-                                    items.push(
-                                        TextBlock::new()
-                                            .text("暂无：在计算书选中明细行后点「保存为模板」")
                                             .foreground(fg_mut.clone())
                                             .font_size(11.0)
-                                            .text_wrapping(TextWrapping::Wrap)
                                             .into(),
-                                    );
-                                }
-                                for (ti, tpl) in self.doc.custom_templates.iter().enumerate() {
-                                    let meta = tpl.metadata();
-                                    // beta.4 自定义模板参数化编辑：名称/公式({参数}占位)/单位/范围/版本 + 参数表
-                                    let mut rows: Vec<View> = vec![
+                                        {
+                                            let meta = self.wizard_kind.metadata();
+                                            TextBlock::new()
+                                                .text(format!(
+                                                    "适用范围：{}\n前提假设：{}\n模板版本：v{}",
+                                                    meta.scope,
+                                                    meta.assumptions.join("；"),
+                                                    meta.version
+                                                ))
+                                                .text_wrapping(TextWrapping::Wrap)
+                                                .foreground(fg_mut.clone())
+                                                .font_size(10.5)
+                                        }
+                                        .into(),
                                         StackPanel::new()
-                                            .orientation(Orientation::Horizontal)
                                             .spacing(4.0)
                                             .children((
-                                                Button::new()
-                                                    .background(Brush::Solid(pal.btn_active_bg))
-                                                    .content(btn_txt_small(
-                                                        &format!(
-                                                            "应用「{}」v{}",
-                                                            tpl.name, meta.version
-                                                        ),
-                                                        pal.text_acc,
-                                                    ))
-                                                    .on_click(
-                                                        context.message(
-                                                            AppMsg::ApplyCustomTemplate(ti),
-                                                        ),
-                                                    ),
-                                                Button::new()
-                                                    .background(Brush::Solid(pal.btn_bg))
-                                                    .content(btn_txt_small(
-                                                        "删除模板",
-                                                        pal.text_pri,
-                                                    ))
-                                                    .on_click(
-                                                        context.message(
-                                                            AppMsg::DeleteCustomTemplate(ti),
-                                                        ),
-                                                    ),
+                                                TextBlock::new()
+                                                    .text(fields[0].0)
+                                                    .foreground(fg_mut.clone())
+                                                    .font_size(11.5),
+                                                themed_text_box(&pal)
+                                                    .text(self.wizard_vals[0].as_str())
+                                                    .on_text_changed(context.callback(msg_wiz0)),
+                                                TextBlock::new()
+                                                    .text(fields[1].0)
+                                                    .foreground(fg_mut.clone())
+                                                    .font_size(11.5),
+                                                themed_text_box(&pal)
+                                                    .text(self.wizard_vals[1].as_str())
+                                                    .on_text_changed(context.callback(msg_wiz1)),
+                                                TextBlock::new()
+                                                    .text(fields[2].0)
+                                                    .foreground(fg_mut.clone())
+                                                    .font_size(11.5),
+                                                themed_text_box(&pal)
+                                                    .text(self.wizard_vals[2].as_str())
+                                                    .on_text_changed(context.callback(msg_wiz2)),
+                                                TextBlock::new()
+                                                    .text(fields[3].0)
+                                                    .foreground(fg_mut.clone())
+                                                    .font_size(11.5),
+                                                themed_text_box(&pal)
+                                                    .text(self.wizard_vals[3].as_str())
+                                                    .on_text_changed(context.callback(msg_wiz3)),
+                                                TextBlock::new()
+                                                    .text(fields[4].0)
+                                                    .foreground(fg_mut.clone())
+                                                    .font_size(11.5),
+                                                themed_text_box(&pal)
+                                                    .text(self.wizard_vals[4].as_str())
+                                                    .on_text_changed(context.callback(msg_wiz4)),
                                             ))
                                             .into(),
-                                        themed_text_box(&pal)
-                                            .placeholder_text("模板名称")
-                                            .text(tpl.name.as_str())
-                                            .on_text_changed(context.callback(move |t: Rc<str>| {
-                                                AppMsg::EditCustomTemplateField(
-                                                    ti,
-                                                    0,
-                                                    t.to_string(),
-                                                )
-                                            }))
+                                        TextBlock::new()
+                                            .text(self.wizard_preview.as_str())
+                                            .foreground(fg_acc.clone())
+                                            .font_size(12.0)
+                                            // v1.2.2 预览长公式原不换行，右部伸出抽屉被遮挡
+                                            .text_wrapping(TextWrapping::Wrap)
                                             .into(),
-                                        themed_text_box(&pal)
-                                            .placeholder_text("公式，如 {长}*{宽}*{高}")
-                                            .text(tpl.formula_template.as_str())
-                                            .on_text_changed(context.callback(move |t: Rc<str>| {
-                                                AppMsg::EditCustomTemplateField(
-                                                    ti,
-                                                    1,
-                                                    t.to_string(),
-                                                )
-                                            }))
-                                            .into(),
-                                        Grid::new()
-                                            .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
-                                            .column_spacing(4.0)
-                                            .children((
-                                                themed_text_box(&pal)
-                                                    .placeholder_text("单位")
-                                                    .text(tpl.unit.as_str())
-                                                    .on_text_changed(context.callback(
-                                                        move |t: Rc<str>| {
-                                                            AppMsg::EditCustomTemplateField(
-                                                                ti,
-                                                                2,
-                                                                t.to_string(),
-                                                            )
-                                                        },
-                                                    ))
-                                                    .grid_column(0),
-                                                themed_text_box(&pal)
-                                                    .placeholder_text("版本")
-                                                    .text(tpl.version.as_str())
-                                                    .on_text_changed(context.callback(
-                                                        move |t: Rc<str>| {
-                                                            AppMsg::EditCustomTemplateField(
-                                                                ti,
-                                                                4,
-                                                                t.to_string(),
-                                                            )
-                                                        },
-                                                    ))
-                                                    .grid_column(1),
+                                        TextBlock::new()
+                                            .text(format!(
+                                                "自定义模板（{} 个）",
+                                                self.doc.custom_templates.len()
                                             ))
-                                            .into(),
-                                        themed_text_box(&pal)
-                                            .placeholder_text("适用范围")
-                                            .text(tpl.scope.as_str())
-                                            .on_text_changed(context.callback(move |t: Rc<str>| {
-                                                AppMsg::EditCustomTemplateField(
-                                                    ti,
-                                                    3,
-                                                    t.to_string(),
-                                                )
-                                            }))
+                                            .foreground(fg_pri.clone())
+                                            .font_size(12.0)
                                             .into(),
                                     ];
-                                    for (pi, prm) in tpl.params.iter().enumerate() {
-                                        rows.push(
+                                    if self.doc.custom_templates.is_empty() {
+                                        items.push(
+                                            TextBlock::new()
+                                                .text("暂无：在计算书选中明细行后点「保存为模板」")
+                                                .foreground(fg_mut.clone())
+                                                .font_size(11.0)
+                                                .text_wrapping(TextWrapping::Wrap)
+                                                .into(),
+                                        );
+                                    }
+                                    for (ti, tpl) in self.doc.custom_templates.iter().enumerate() {
+                                        let meta = tpl.metadata();
+                                        // beta.4 自定义模板参数化编辑：名称/公式({参数}占位)/单位/范围/版本 + 参数表
+                                        let mut rows: Vec<View> = vec![
+                                            Grid::new()
+                                                .columns([GridLength::Star(1.0), GridLength::Auto])
+                                                .column_spacing(4.0)
+                                                .children((
+                                                    Button::new()
+                                                        .horizontal_alignment(
+                                                            HorizontalAlignment::Stretch,
+                                                        )
+                                                        .background(Brush::Solid(pal.btn_active_bg))
+                                                        .content(btn_txt_small(
+                                                            &format!(
+                                                                "应用「{}」v{}",
+                                                                tpl.name, meta.version
+                                                            ),
+                                                            pal.text_acc,
+                                                        ))
+                                                        .on_click(context.message(
+                                                            AppMsg::ApplyCustomTemplate(ti),
+                                                        ))
+                                                        .grid_column(0),
+                                                    Button::new()
+                                                        .background(Brush::Solid(pal.btn_bg))
+                                                        .content(btn_txt_small(
+                                                            "删除模板",
+                                                            pal.text_pri,
+                                                        ))
+                                                        .on_click(context.message(
+                                                            AppMsg::DeleteCustomTemplate(ti),
+                                                        ))
+                                                        .grid_column(1),
+                                                ))
+                                                .into(),
+                                            themed_text_box(&pal)
+                                                .placeholder_text("模板名称")
+                                                .text(tpl.name.as_str())
+                                                .on_text_changed(context.callback(
+                                                    move |t: Rc<str>| {
+                                                        AppMsg::EditCustomTemplateField(
+                                                            ti,
+                                                            0,
+                                                            t.to_string(),
+                                                        )
+                                                    },
+                                                ))
+                                                .into(),
+                                            themed_text_box(&pal)
+                                                .placeholder_text("公式，如 {长}*{宽}*{高}")
+                                                .text(tpl.formula_template.as_str())
+                                                .on_text_changed(context.callback(
+                                                    move |t: Rc<str>| {
+                                                        AppMsg::EditCustomTemplateField(
+                                                            ti,
+                                                            1,
+                                                            t.to_string(),
+                                                        )
+                                                    },
+                                                ))
+                                                .into(),
                                             Grid::new()
                                                 .columns([
-                                                    GridLength::Pixel(72.0),
                                                     GridLength::Star(1.0),
-                                                    GridLength::Pixel(64.0),
-                                                    GridLength::Pixel(48.0),
+                                                    GridLength::Star(1.0),
                                                 ])
                                                 .column_spacing(4.0)
                                                 .children((
-                                                    TextBlock::new()
-                                                        .text(format!(
-                                                            "{{{}}}",
-                                                            prm.effective_name()
-                                                        ))
-                                                        .foreground(fg_acc.clone())
-                                                        .font_size(11.0)
-                                                        .vertical_alignment(
-                                                            VerticalAlignment::Center,
-                                                        )
-                                                        .grid_column(0),
-                                                    themed_text_box(&pal)
-                                                        .placeholder_text("参数名")
-                                                        .text(prm.label.as_str())
-                                                        .on_text_changed(context.callback(
-                                                            move |t: Rc<str>| {
-                                                                AppMsg::EditCustomTemplateParam(
-                                                                    ti,
-                                                                    pi,
-                                                                    0,
-                                                                    t.to_string(),
-                                                                )
-                                                            },
-                                                        ))
-                                                        .grid_column(1),
-                                                    themed_text_box(&pal)
-                                                        .placeholder_text("默认值")
-                                                        .text(prm.default_value.as_str())
-                                                        .on_text_changed(context.callback(
-                                                            move |t: Rc<str>| {
-                                                                AppMsg::EditCustomTemplateParam(
-                                                                    ti,
-                                                                    pi,
-                                                                    1,
-                                                                    t.to_string(),
-                                                                )
-                                                            },
-                                                        ))
-                                                        .grid_column(2),
                                                     themed_text_box(&pal)
                                                         .placeholder_text("单位")
-                                                        .text(prm.unit.as_str())
+                                                        .text(tpl.unit.as_str())
                                                         .on_text_changed(context.callback(
                                                             move |t: Rc<str>| {
-                                                                AppMsg::EditCustomTemplateParam(
+                                                                AppMsg::EditCustomTemplateField(
                                                                     ti,
-                                                                    pi,
                                                                     2,
                                                                     t.to_string(),
                                                                 )
                                                             },
                                                         ))
-                                                        .grid_column(3),
+                                                        .grid_column(0),
+                                                    themed_text_box(&pal)
+                                                        .placeholder_text("版本")
+                                                        .text(tpl.version.as_str())
+                                                        .on_text_changed(context.callback(
+                                                            move |t: Rc<str>| {
+                                                                AppMsg::EditCustomTemplateField(
+                                                                    ti,
+                                                                    4,
+                                                                    t.to_string(),
+                                                                )
+                                                            },
+                                                        ))
+                                                        .grid_column(1),
                                                 ))
                                                 .into(),
+                                            themed_text_box(&pal)
+                                                .placeholder_text("适用范围")
+                                                .text(tpl.scope.as_str())
+                                                .on_text_changed(context.callback(
+                                                    move |t: Rc<str>| {
+                                                        AppMsg::EditCustomTemplateField(
+                                                            ti,
+                                                            3,
+                                                            t.to_string(),
+                                                        )
+                                                    },
+                                                ))
+                                                .into(),
+                                        ];
+                                        for (pi, prm) in tpl.params.iter().enumerate() {
+                                            rows.push(
+                                                Grid::new()
+                                                    .columns([
+                                                        GridLength::Pixel(72.0),
+                                                        GridLength::Star(1.0),
+                                                        GridLength::Pixel(64.0),
+                                                        GridLength::Pixel(48.0),
+                                                    ])
+                                                    .column_spacing(4.0)
+                                                    .children((
+                                                        TextBlock::new()
+                                                            .text(format!(
+                                                                "{{{}}}",
+                                                                prm.effective_name()
+                                                            ))
+                                                            .foreground(fg_acc.clone())
+                                                            .font_size(11.0)
+                                                            .vertical_alignment(
+                                                                VerticalAlignment::Center,
+                                                            )
+                                                            .grid_column(0),
+                                                        themed_text_box(&pal)
+                                                            .placeholder_text("参数名")
+                                                            .text(prm.label.as_str())
+                                                            .on_text_changed(context.callback(
+                                                                move |t: Rc<str>| {
+                                                                    AppMsg::EditCustomTemplateParam(
+                                                                        ti,
+                                                                        pi,
+                                                                        0,
+                                                                        t.to_string(),
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .grid_column(1),
+                                                        themed_text_box(&pal)
+                                                            .placeholder_text("默认值")
+                                                            .text(prm.default_value.as_str())
+                                                            .on_text_changed(context.callback(
+                                                                move |t: Rc<str>| {
+                                                                    AppMsg::EditCustomTemplateParam(
+                                                                        ti,
+                                                                        pi,
+                                                                        1,
+                                                                        t.to_string(),
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .grid_column(2),
+                                                        themed_text_box(&pal)
+                                                            .placeholder_text("单位")
+                                                            .text(prm.unit.as_str())
+                                                            .on_text_changed(context.callback(
+                                                                move |t: Rc<str>| {
+                                                                    AppMsg::EditCustomTemplateParam(
+                                                                        ti,
+                                                                        pi,
+                                                                        2,
+                                                                        t.to_string(),
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .grid_column(3),
+                                                    ))
+                                                    .into(),
+                                            );
+                                        }
+                                        rows.push(
+                                            TextBlock::new()
+                                                .text(format!(
+                                                    "范围：{}；假设：{}",
+                                                    meta.scope,
+                                                    meta.assumptions.join("；")
+                                                ))
+                                                .foreground(fg_mut.clone())
+                                                .font_size(10.5)
+                                                .text_wrapping(TextWrapping::Wrap)
+                                                .into(),
+                                        );
+                                        items.push(
+                                            StackPanel::new().spacing(3.0).children(rows).into(),
                                         );
                                     }
-                                    rows.push(
-                                        TextBlock::new()
-                                            .text(format!(
-                                                "范围：{}；假设：{}",
-                                                meta.scope,
-                                                meta.assumptions.join("；")
+                                    items.push(
+                                        Button::new()
+                                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                                            .background(Brush::Solid(pal.btn_bg))
+                                            .content(btn_txt_small(
+                                                "保存当前公式为自定义模板",
+                                                pal.text_acc,
                                             ))
-                                            .foreground(fg_mut.clone())
-                                            .font_size(10.5)
-                                            .text_wrapping(TextWrapping::Wrap)
+                                            .on_click(
+                                                context
+                                                    .message(AppMsg::SaveCurrentFormulaAsTemplate),
+                                            )
                                             .into(),
                                     );
                                     items
-                                        .push(StackPanel::new().spacing(3.0).children(rows).into());
-                                }
-                                items.push(
-                                    Button::new()
-                                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                                        .background(Brush::Solid(pal.btn_bg))
-                                        .content(btn_txt_small(
-                                            "保存当前公式为自定义模板",
-                                            pal.text_acc,
-                                        ))
-                                        .on_click(
-                                            context.message(AppMsg::SaveCurrentFormulaAsTemplate),
-                                        )
-                                        .into(),
-                                );
-                                items
-                            }),
+                                }),
                         ),
                         Grid::new().grid_row(2).children((usage_tip,)),
                         Button::new()
@@ -14033,20 +14059,26 @@ impl Component for GcspApp {
                 Thickness::new(12.0, 10.0, 12.0, 10.0),
                 10.0,
                 ScrollViewer::new().max_height(panel_max_h).content(
-                    StackPanel::new().spacing(8.0).children((
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(8.0)
+                    // 右预留 14 给覆盖式滚动条，按钮右缘不被遮挡
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .margin(Thickness::new(0.0, 0.0, 14.0, 0.0))
+                        .children((
+                        Grid::new()
+                            .columns([GridLength::Star(1.0), GridLength::Auto])
+                            .column_spacing(8.0)
                             .children((
                                 TextBlock::new()
                                     .text("⚙ 设置")
                                     .foreground(fg_acc.clone())
                                     .font_size(14.0)
-                                    .vertical_alignment(VerticalAlignment::Center),
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
                                 Button::new()
                                     .background(Brush::Solid(pal.btn_bg))
                                     .content(btn_txt("✕ 关闭", pal.text_pri))
-                                    .on_click(context.message(AppMsg::ToggleSettingsPanel)),
+                                    .on_click(context.message(AppMsg::ToggleSettingsPanel))
+                                    .grid_column(1),
                             )),
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
@@ -14130,6 +14162,13 @@ impl Component for GcspApp {
                                     }))
                                     .content(btn_txt("4位", pal.text_pri))
                                     .on_click(context.message(AppMsg::SetDecimals(4, 4))),
+                            )),
+                        // v1.2.2 小数位与行高原挤一行（约480 DIP > 面板
+                        // 内容宽362）右部被裁，拆两行
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(6.0)
+                            .children((
                                 TextBlock::new()
                                     .text("行高")
                                     .foreground(fg_mut.clone())
@@ -14194,6 +14233,11 @@ impl Component for GcspApp {
                                     .background(Brush::Solid(pal.btn_bg))
                                     .content(btn_txt("打开草稿目录", pal.text_pri))
                                     .on_click(context.message(AppMsg::OpenDraftDir)),
+                            )),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(6.0)
+                            .children((
                                 Button::new()
                                     .background(Brush::Solid(if self.plaster_include_beam_side {
                                         pal.btn_active_bg
@@ -14662,15 +14706,22 @@ impl Component for GcspApp {
         } else {
             Grid::new().into()
         };
-        let outer = Grid::new().children((
-            Border::new().background(Brush::Solid(pal.canvas_bg)),
-            root_grid,
-            wizard_panel,
-            overlay_panel,
-            auto_result_panel,
-            auto_preview_panel,
-            fx_overlay,
-        ));
+        // v1.2.2 外层 Grid 显式 Star 列/行锁定客户区：无列定义时
+        // 列宽按子项期望宽（顶栏/表格期望宽可超客户区），右对齐
+        // 浮层（设置/模板抽屉）会锚到超宽列的右缘、右部伸出窗口
+        // 被遮挡（Hardy v1.2.1 实测）。Star 后浮层右缘=客户区右缘。
+        let outer = Grid::new()
+            .columns([GridLength::Star(1.0)])
+            .rows([GridLength::Star(1.0)])
+            .children((
+                Border::new().background(Brush::Solid(pal.canvas_bg)),
+                root_grid,
+                wizard_panel,
+                overlay_panel,
+                auto_result_panel,
+                auto_preview_panel,
+                fx_overlay,
+            ));
         let dirty_mark = if self.is_dirty { " *" } else { "" };
         let title = format!(
             "松鼠算量 v{}{dirty_mark} - 工程量计算书",
