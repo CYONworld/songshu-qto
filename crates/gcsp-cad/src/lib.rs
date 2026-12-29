@@ -3128,7 +3128,7 @@ fn render_cad_pixmap(
     use_tile_cache: bool,
 ) -> Result<tiny_skia::Pixmap, String> {
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("创建画布失败")?;
-    pixmap.fill(tiny_skia::Color::from_rgba8(22, 26, 34, 255));
+    pixmap.fill(tiny_skia::Color::from_rgba8(30, 34, 42, 255)); // #1E222A
 
     let visible_layers: HashSet<&str> = doc
         .layers

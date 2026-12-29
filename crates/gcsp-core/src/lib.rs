@@ -1975,6 +1975,91 @@ pub fn round_n(v: f64, decimals: u8) -> f64 {
     if r == -0.0 { 0.0 } else { r }
 }
 
+/// 计算书筛选可见行（beta.4 筛选卡顿优化）：只过滤已算好的
+/// evals，不重算公式/汇总；单遍正扫明细匹配 + 逆扫分组
+/// （旧版每组向前扫子树 O(n²)）。status=None 表示全部。
+/// query 已小写化（空=不搜）。focus 为分部聚焦行区间。
+pub fn filter_visible_rows(
+    rows: &[CalcRow],
+    evals: &[EvalRowOutput],
+    status: Option<ReviewStatus>,
+    query: &str,
+    focus: Option<std::ops::Range<usize>>,
+) -> Vec<usize> {
+    let n = rows.len().min(evals.len());
+    let filtering = !query.is_empty() || status.is_some();
+    let mut item_match = vec![false; n];
+    for i in 0..n {
+        let row = &rows[i];
+        if row.kind != RowKind::Item {
+            continue;
+        }
+        if let Some(st) = status {
+            if row.effective_review_status(evals[i].subtotal.is_err()) != st {
+                continue;
+            }
+        }
+        if query.is_empty() {
+            item_match[i] = true;
+            continue;
+        }
+        let hay = format!(
+            "{} {} {} {} {} {}",
+            row.name,
+            row.formula,
+            row.var_name,
+            row.source_label.as_deref().unwrap_or(""),
+            row.source_measurement_id.as_deref().unwrap_or(""),
+            row.note
+        )
+        .to_lowercase();
+        item_match[i] = hay.contains(query);
+    }
+    // 逆扫：stack 存 (level, 子树有匹配)
+    let mut group_match = vec![false; n];
+    let mut stack: Vec<(u8, bool)> = Vec::new();
+    for i in (0..n).rev() {
+        let row = &rows[i];
+        if row.kind == RowKind::Group {
+            let mut has = !query.is_empty() && row.name.to_lowercase().contains(query);
+            while let Some(&(lvl, m)) = stack.last() {
+                if lvl <= row.level {
+                    break;
+                }
+                has |= m;
+                stack.pop();
+            }
+            group_match[i] = has;
+            stack.push((row.level, has));
+        } else {
+            stack.push((row.level, item_match[i]));
+        }
+    }
+    (0..n)
+        .filter(|&i| {
+            if !evals[i].visible && !filtering {
+                return false;
+            }
+            if filtering {
+                let show = if rows[i].kind == RowKind::Group {
+                    group_match[i]
+                } else {
+                    item_match[i]
+                };
+                if !show {
+                    return false;
+                }
+            }
+            if let Some(rng) = &focus {
+                if !rng.contains(&i) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
     let n = doc.rows.len();
     let mut outputs = Vec::with_capacity(n);
@@ -2163,6 +2248,45 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
 mod tests {
     use super::*;
     use crate::templates::{CustomTemplate, TemplateParam, WizardKind, builtin_template_metas};
+
+    #[test]
+    fn filter_visible_rows_346_fast_and_correct() {
+        // beta.4 筛选卡顿回归：346 行切换筛选只过滤已算 evals
+        let mut rows = vec![CalcRow::group(0, Specialty::Civil, "砌体工程")];
+        for i in 0..345 {
+            let mut r = CalcRow::item(
+                1,
+                Specialty::Civil,
+                "",
+                format!("W{i:03} 墙段"),
+                "1*2",
+                "1",
+                "m³",
+                "",
+            );
+            if i % 3 == 0 {
+                r.review_status = ReviewStatus::Verified;
+            }
+            rows.push(r);
+        }
+        let doc = ProjectDoc {
+            rows: rows.clone(),
+            ..Default::default()
+        };
+        let evals = evaluate_tree(&doc);
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..100 {
+            n = filter_visible_rows(&rows, &evals, Some(ReviewStatus::Pending), "", None).len();
+        }
+        let per = t.elapsed() / 100;
+        assert_eq!(n, 231); // 230 待核对明细 + 1 分组
+        assert!(per.as_micros() < 5000, "筛选路径应<5ms/次，实际 {per:?}");
+        assert_eq!(
+            filter_visible_rows(&rows, &evals, None, "w001", None).len(),
+            2
+        );
+    }
 
     #[test]
     fn old_gcsp_json_loads_with_defaults() {
