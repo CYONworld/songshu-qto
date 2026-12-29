@@ -575,6 +575,20 @@ pub struct WallSegment {
     /// `segment_flags` 进计算行备注，不必逐个 bool 翻译。
     #[serde(default)]
     pub flags: Vec<String>,
+    /// 段材质判定（beta.5）：来源候选按长度加权多数的
+    /// `material_class`（无来源时待指认）。app 据此映射 core
+    /// `WallMaterial`，不再只看图层名猜材质。旧数据待指认。
+    #[serde(default)]
+    pub material_class: crate::geometry::WallMaterialClass,
+    /// 段材质判定依据（beta.5）：多数来源候选的
+    /// `material_basis`，段卡直接显示。旧数据为空串。
+    #[serde(default)]
+    pub material_basis: String,
+    /// 段排除原因（beta.5）：来源候选多数带排除原因时透传
+    /// （楼梯/孤立簇/S-参照重复等），app 默认不勾/不计量。
+    /// 旧数据为 `None`。
+    #[serde(default)]
+    pub exclusion_reason: Option<String>,
 }
 
 /// 墙中心线网络汇总。
@@ -1361,6 +1375,51 @@ pub fn build_wall_network(
                 } else {
                     (a, b)
                 };
+            // beta.5 段材质：来源候选按长度加权多数判定/依据/
+            // 排除原因（无来源待指认，不冒充砌体）
+            let (material_class, material_basis, exclusion_reason) = {
+                use crate::geometry::WallMaterialClass;
+                let mut by_class: std::collections::BTreeMap<WallMaterialClass, (f64, String)> =
+                    std::collections::BTreeMap::new();
+                let mut excluded_len = 0.0;
+                let mut excluded_reason: Option<String> = None;
+                let mut total = 0.0;
+                for &si in &prov.source_indices {
+                    if let Some(src) = walls.get(si) {
+                        total += src.length_m;
+                        let e = by_class
+                            .entry(src.material_class)
+                            .or_insert((0.0, src.material_basis.clone()));
+                        e.0 += src.length_m;
+                        if src.exclusion_reason.is_some() {
+                            excluded_len += src.length_m;
+                            if excluded_reason.is_none() {
+                                excluded_reason = src.exclusion_reason.clone();
+                            }
+                        }
+                    }
+                }
+                match by_class.into_iter().max_by(|x, y| {
+                    x.1.0
+                        .partial_cmp(&y.1.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }) {
+                    Some((class, (_, basis))) => (
+                        class,
+                        basis,
+                        if total > 0.0 && excluded_len * 2.0 >= total {
+                            excluded_reason
+                        } else {
+                            None
+                        },
+                    ),
+                    None => (
+                        WallMaterialClass::Unassigned,
+                        "来源不明，材质待指认，不按砌体计".into(),
+                        None,
+                    ),
+                }
+            };
             WallSegment {
                 a,
                 b,
@@ -1380,6 +1439,9 @@ pub fn build_wall_network(
                 has_free_end: free_end_count > 0,
                 free_end_count,
                 flags,
+                material_class,
+                material_basis,
+                exclusion_reason,
             }
         })
         .collect();
@@ -2063,5 +2125,39 @@ mod tests {
         assert!(!old.opening_width_exceeds_length && !old.has_free_end);
         assert_eq!(old.free_end_count, 0);
         assert!(old.flags.is_empty());
+        assert_eq!(
+            old.material_class,
+            crate::geometry::WallMaterialClass::Unassigned
+        );
+        assert!(old.material_basis.is_empty());
+        assert_eq!(old.exclusion_reason, None);
+    }
+
+    #[test]
+    fn beta5_segment_material_propagates_from_source() {
+        use crate::geometry::WallMaterialClass;
+        let doc = make_doc(0.001);
+        let mut shear = wall((0.0, 0.0), (8000.0, 0.0));
+        shear.material_class = WallMaterialClass::ShearWall;
+        shear.material_basis = "与S-结构参照墙轮廓重合98%→混凝土剪力墙".into();
+        shear.is_concrete_wall = true;
+        let net = build_wall_network(&doc, &[shear], &[], &[], 5.5);
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        assert_eq!(net.segments[0].material_class, WallMaterialClass::ShearWall);
+        assert!(net.segments[0].material_basis.contains("重合98%"));
+        assert!(net.segments[0].exclusion_reason.is_none());
+        // 来源带排除原因 → 段透传排除
+        let mut excluded = wall((0.0, 5000.0), (8000.0, 5000.0));
+        excluded.exclusion_reason = Some("楼梯图层默认排除".into());
+        let net = build_wall_network(&doc, &[excluded], &[], &[], 5.5);
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        assert!(
+            net.segments[0]
+                .exclusion_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("楼梯")),
+            "{:?}",
+            net.segments[0]
+        );
     }
 }

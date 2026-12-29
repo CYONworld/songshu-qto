@@ -1297,6 +1297,20 @@ pub struct WallSegmentRecord {
     /// 打戳；未确认/旧 .gcsp 默认空串）。
     #[serde(default)]
     pub verified_at: String,
+    /// 本段材质标签（beta.5，如「砌体」「混凝土剪力墙」
+    /// 「混凝土墙」「材质待核对」）：生成时由 core 按输入
+    /// 材质写入，段卡直接显示，不再靠图层名现猜。旧 .gcsp
+    /// 默认空串（材质未知，不臆造）。
+    #[serde(default)]
+    pub material_label: String,
+    /// 本段材质判定依据（beta.5，cad `material_basis` 透传）：
+    /// 段卡/审计显示。旧 .gcsp 默认空串。
+    #[serde(default)]
+    pub material_basis: String,
+    /// 本段排除原因（beta.5）：非空表示默认应排除却被生成
+    /// （已按待核对计），段卡明示。旧 .gcsp 默认空串。
+    #[serde(default)]
+    pub exclusion_reason: String,
 }
 
 impl WallSegmentRecord {

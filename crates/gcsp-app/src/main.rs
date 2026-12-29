@@ -7,7 +7,7 @@ use gcsp_cad::{
     AssignKind, BadgeMode, BlockCount, CadDocument, CadPrimitive, CadRenderOptions, CadTextItem,
     ComponentCategory, DrawingUnit, GeoCandidate, GeoKind, HighlightSegment, ImportDiagnostics,
     LayerAssignment, LayerSemantic, LayerStat, RebarAnnotation, RebarKind, SheetDedupInfo,
-    SheetKind, SheetScope, SheetScopeSource, UncertainItem, UnitSource,
+    SheetKind, SheetScope, SheetScopeSource, UncertainItem, UnitSource, WallMaterialClass,
     apply_suspicious_wall_defaults, block_indices_near, build_demo_drawing, build_wall_network,
     category_summaries, check_room_coverage as cad_check_room_coverage, classify_layer_category,
     classify_sheet_kind, closed_region_refs, count_blocks, count_tie_column_labels,
@@ -252,6 +252,135 @@ fn wall_material_for_layer(layer: &str, assignments: &[LayerAssignment]) -> Wall
     } else {
         WallMaterial::Masonry
     }
+}
+
+/// beta.5 识别列表墙段材质分组（砌体/混凝土剪力/待指认/
+/// 已排除）：基于现有候选字段（is_concrete_wall/图层分类/
+/// 可疑层/S-结构参照）+ 已确认图层指认判定，计数即各组
+/// 真实段数。候选暂无 basis 字段，判定依据文案由图层 +
+/// 墙厚现生成（段卡/右栏/列表行共用）。返回
+/// (组序, 组名, 依据)。口径与 wall_material_for_layer 一致：
+/// 已确认指认优先；S-/可疑/非墙类图层未指认 = 待指认
+/// （不按砌体计）；已确认指认为非墙或轴线/标注层 = 已排除。
+fn wall_bucket_basis(
+    c: &GeoCandidate,
+    assignments: &[LayerAssignment],
+) -> (u8, &'static str, String) {
+    let thick = (c.width_m * 1000.0).round() as i64;
+    if let Some(a) = assignments
+        .iter()
+        .find(|a| !a.is_block && a.confirmed && a.name == c.layer)
+    {
+        return match a.kind {
+            AssignKind::Wall => (
+                0,
+                "砌体",
+                format!("图层[{}]已确认指认为墙体·厚{thick}mm", c.layer),
+            ),
+            AssignKind::ConcreteWall => (
+                1,
+                "混凝土剪力",
+                format!("图层[{}]已确认指认为混凝土墙·厚{thick}mm", c.layer),
+            ),
+            _ => (
+                3,
+                "已排除",
+                format!(
+                    "图层[{}]已确认指认为{}·厚{thick}mm，不按墙算量",
+                    c.layer,
+                    a.kind.label()
+                ),
+            ),
+        };
+    }
+    // beta.5 后端判定优先：排除原因/材质类/依据由 cad 识别给出
+    if let Some(reason) = &c.exclusion_reason {
+        return (3, "已排除", reason.clone());
+    }
+    if !c.material_basis.is_empty() {
+        return match c.material_class {
+            WallMaterialClass::Masonry => (0, "砌体", c.material_basis.clone()),
+            WallMaterialClass::ShearWall | WallMaterialClass::ConcreteWall => {
+                (1, "混凝土剪力", c.material_basis.clone())
+            }
+            WallMaterialClass::Unassigned => (2, "待指认", c.material_basis.clone()),
+        };
+    }
+    if is_structural_reference_layer(&c.layer) {
+        return (
+            2,
+            "待指认",
+            format!(
+                "图层[{}]为S-结构参照层·厚{thick}mm，未指认前不按砌体计",
+                c.layer
+            ),
+        );
+    }
+    if is_suspicious_wall_layer(&c.layer) {
+        return (
+            2,
+            "待指认",
+            format!("图层[{}]为可疑图层·厚{thick}mm，待指认确认", c.layer),
+        );
+    }
+    let cat = classify_layer_category(&c.layer);
+    if matches!(cat, ComponentCategory::Axis | ComponentCategory::Annotation) {
+        return (
+            3,
+            "已排除",
+            format!(
+                "图层[{}]为{}类图层·厚{thick}mm，不按墙算量",
+                c.layer,
+                cat.label()
+            ),
+        );
+    }
+    if !cat.is_wall() {
+        return (
+            2,
+            "待指认",
+            format!(
+                "图层[{}]为{}类图层（非墙体层）·厚{thick}mm，待指认确认",
+                c.layer,
+                cat.label()
+            ),
+        );
+    }
+    if c.is_concrete_wall || cat == ComponentCategory::ConcreteWall {
+        (
+            1,
+            "混凝土剪力",
+            format!(
+                "图层[{}]为混凝土墙类图层·厚{thick}mm{}",
+                c.layer,
+                if c.is_concrete_wall {
+                    "（候选混凝土标记）"
+                } else {
+                    ""
+                }
+            ),
+        )
+    } else {
+        (
+            0,
+            "砌体",
+            format!("图层[{}]为墙体层·厚{thick}mm，无混凝土墙标记", c.layer),
+        )
+    }
+}
+
+/// beta.5 逐笔段卡材质判定依据：段记录无材质/basis 字段，
+/// 由段图层 + 墙厚 + 已确认指认现生成（与候选分组同口径；
+/// 段无 is_concrete_wall，混凝土判定靠图层分类/指认）。
+fn seg_material_basis(layer: &str, thickness_m: f64, assignments: &[LayerAssignment]) -> String {
+    let probe = GeoCandidate {
+        kind: GeoKind::Wall,
+        layer: layer.to_string(),
+        width_m: thickness_m,
+        ..Default::default()
+    };
+    let (_, bucket, basis) = wall_bucket_basis(&probe, assignments);
+    format!("材质判定：{bucket}（依据：{basis}）")
 }
 
 /// 一幅（或整图）自动算量的结果：批量逐幅生成时汇总用，
@@ -1891,10 +2020,24 @@ struct ThemePalette {
     danger_hover_bg: Color,
     danger_pressed_bg: Color,
     danger_text: Color,
-    /// 琥珀提示条（未选中目标分部/双扣提醒）
+    /// 琥珀提示条（未选中目标分部/双扣提醒；浅色
+    /// #FFFBEB 底 + #F59E0B 边 + #B45309 字，公式检查
+    /// 警告档同色）
     amber_bg: Color,
     amber_border: Color,
     amber_text: Color,
+    /// beta.5 公式检查结果档：错误浅红/红边/红字、无问题
+    /// 普通底 + 绿 ✓（警告档复用琥珀三色）
+    check_err_bg: Color,
+    check_err_border: Color,
+    check_err_text: Color,
+    check_warn_hover_bg: Color,
+    check_ok_text: Color,
+    /// beta.5 模板抽屉目标分部信息条（去按钮化：浅灰底 +
+    /// 左 3px 蓝竖条 + 深灰字；未选复用琥珀三色）
+    info_bg: Color,
+    info_bar: Color,
+    info_text: Color,
     /// 列表项 hover 极淡灰（公式模板选中项除外，选中保持浅蓝）
     list_hover_bg: Color,
     row_even: Color,
@@ -1943,6 +2086,14 @@ impl ThemePalette {
                 amber_bg: Color::argb(255, 69, 26, 3),
                 amber_border: Color::argb(255, 245, 158, 11),
                 amber_text: Color::argb(255, 252, 211, 77),
+                check_err_bg: Color::argb(255, 69, 10, 10), // #450A0A
+                check_err_border: Color::argb(255, 239, 68, 68), // #EF4444
+                check_err_text: Color::argb(255, 252, 165, 165), // #FCA5A5
+                check_warn_hover_bg: Color::argb(255, 120, 53, 15), // #78350F
+                check_ok_text: Color::argb(255, 74, 222, 128), // #4ADE80
+                info_bg: Color::argb(255, 31, 41, 55),      // #1F2937
+                info_bar: Color::argb(255, 96, 165, 250),   // #60A5FA
+                info_text: Color::argb(255, 203, 213, 225), // #CBD5E1
                 list_hover_bg: Color::argb(255, 42, 47, 57),
                 row_even: Color::argb(255, 29, 32, 39),
                 row_odd: Color::argb(255, 33, 37, 45),
@@ -1988,10 +2139,18 @@ impl ThemePalette {
                 danger_hover_bg: Color::argb(255, 254, 226, 226), // #FEE2E2
                 danger_pressed_bg: Color::argb(255, 254, 202, 202), // #FECACA,
                 danger_text: Color::argb(255, 220, 38, 38),       // #DC2626
-                amber_bg: Color::argb(255, 254, 243, 199),        // #FEF3C7
-                amber_border: Color::argb(255, 245, 158, 11),
-                amber_text: Color::argb(255, 146, 64, 14),
-                list_hover_bg: Color::argb(255, 233, 236, 239), // #E9ECEF
+                amber_bg: Color::argb(255, 255, 251, 235),        // #FFFBEB
+                amber_border: Color::argb(255, 245, 158, 11),     // #F59E0B
+                amber_text: Color::argb(255, 180, 83, 9),         // #B45309
+                check_err_bg: Color::argb(255, 254, 242, 242),    // #FEF2F2
+                check_err_border: Color::argb(255, 239, 68, 68),  // #EF4444
+                check_err_text: Color::argb(255, 220, 38, 38),    // #DC2626
+                check_warn_hover_bg: Color::argb(255, 254, 243, 199), // #FEF3C7
+                check_ok_text: Color::argb(255, 22, 163, 74),     // #16A34A
+                info_bg: Color::argb(255, 241, 245, 249),         // #F1F5F9
+                info_bar: Color::argb(255, 37, 99, 235),          // #2563EB
+                info_text: Color::argb(255, 51, 65, 85),          // #334155
+                list_hover_bg: Color::argb(255, 233, 236, 239),   // #E9ECEF
                 row_even: Color::argb(255, 255, 255, 255),
                 row_odd: Color::argb(255, 250, 250, 251), // #FAFAFB,
                 row_sel: Color::argb(255, 232, 240, 254), // #E8F0FE,
@@ -2061,6 +2220,37 @@ fn btn_feedback_danger(pal: &ThemePalette) -> ResourceOverrides {
         None,
         None,
     )
+}
+
+/// beta.5 保存有未保存修改档：浅蓝强调底（sel_bg #E8F0FE）
+/// + 1px 实蓝边（cta_border #2563EB）+ sel_text 字，与导出
+/// Excel 实心蓝 CTA 错开；深色对应深蓝底/亮蓝边/浅蓝字。
+fn btn_feedback_save_dirty(pal: &ThemePalette) -> ResourceOverrides {
+    btn_feedback_variant(
+        pal.sel_hover_bg,
+        pal.sel_pressed_bg,
+        pal.cta_border,
+        Some(pal.cta_border),
+        Some(pal.sel_bg),
+    )
+}
+
+/// beta.5 普通白底档：常态底/边锁定（浅色 #FFFFFF/#D1D5DB），
+/// 保存无修改、公式检查未检查/无问题用。
+fn btn_feedback_plain(pal: &ThemePalette) -> ResourceOverrides {
+    btn_feedback_variant(
+        pal.btn_hover_bg,
+        pal.btn_pressed_bg,
+        pal.border,
+        Some(pal.border),
+        Some(pal.btn_bg),
+    )
+}
+
+/// beta.5 结果着色档（公式检查错误/警告）：常态底/边锁定为
+/// 结果色，hover/按下加深一档，松开恢复结果色。
+fn btn_feedback_tint(bg: Color, border: Color, hover: Color, pressed: Color) -> ResourceOverrides {
+    btn_feedback_variant(hover, pressed, border, Some(border), Some(bg))
 }
 
 /// 列表项反馈（公式模板）：未选中 hover 极淡灰、按下浅蓝；
@@ -2945,6 +3135,9 @@ impl GcspApp {
         }
         self.redo_stack.clear();
         self.is_dirty = true;
+        // beta.5 文档已改：旧公式检查结果作废，按钮回未检查
+        // 普通底，不拿过期错误/警告/✓ 着色
+        self.check_ran = false;
         self.edit_session = None;
     }
 
@@ -5535,8 +5728,19 @@ impl GcspApp {
                         name: format!("{mat}中心线长({:.0}厚)", c.width_m * 1000.0),
                     });
                     self.rerender_cad_preview();
+                    // beta.5 点取覆盖砌体段：nearest_geo_candidate
+                    // 对全部候选就近拾取（墙中心线段距优先），
+                    // 砌体/混凝土墙同路不按材质过滤；状态栏带
+                    // 材质判定依据
+                    let basis_txt = if c.kind == GeoKind::Wall {
+                        let (_, bucket, basis) =
+                            wall_bucket_basis(&c, &self.effective_assignments());
+                        format!("；材质判定：{bucket}（依据：{basis}）")
+                    } else {
+                        String::new()
+                    };
                     self.status_text = format!(
-                        "已选中{mat}候选 #{}「{}」（图层 [{}]）：长 {:.2}m 厚 {:.0}mm 置信{:.0}%。右侧「确认入表」或点自动算量汇总",
+                        "已选中{mat}候选 #{}「{}」（图层 [{}]）：长 {:.2}m 厚 {:.0}mm 置信{:.0}%{basis_txt}。右侧「确认入表」或点自动算量汇总",
                         gi + 1,
                         c.label,
                         c.layer,
@@ -7379,6 +7583,9 @@ impl GcspApp {
                             .find(|sg| sg.id == sid)
                             .map(|sg| sg.verified_at.clone())
                             .unwrap_or_default(),
+                        material_label: w.material.label().to_string(),
+                        material_basis: w.material_basis.clone(),
+                        exclusion_reason: w.exclusion_reason.clone(),
                     });
                     if w.confirmed && !row.locked && !row.manual_override {
                         row.review_status = ReviewStatus::Verified;
@@ -10496,8 +10703,15 @@ impl Component for GcspApp {
                     self.cad_pan_y = 0.0;
                     self.cad_view_changed();
                     self.rerender_cad_preview();
+                    let basis_txt = if c.kind == GeoKind::Wall {
+                        let (_, bucket, basis) =
+                            wall_bucket_basis(&c, &self.effective_assignments());
+                        format!("；材质判定：{bucket}（依据：{basis}）")
+                    } else {
+                        String::new()
+                    };
                     self.status_text = format!(
-                        "已定位几何候选 #{} {}「{}」[{}] 置信度{:.0}%（画布红色菱形标记，已缩放至候选范围）",
+                        "已定位几何候选 #{} {}「{}」[{}] 置信度{:.0}%{basis_txt}（画布红色菱形标记，已缩放至候选范围）",
                         i + 1,
                         c.kind.label(),
                         c.label,
@@ -12085,20 +12299,24 @@ impl Component for GcspApp {
                                     },
                                 ))
                                 .on_click(context.message(AppMsg::ToggleOpenMenu)),
-                            // 主 CTA 档：有未保存修改（保存 *）时描边浅蓝加粗
+                            // beta.5 保存与导出 Excel 错开：导出实心蓝
+                            // CTA 常驻；保存有未保存修改 = 浅蓝强调
+                            // （#E8F0FE/#2563EB 边/#1D4ED8 字 + ●），
+                            // 无修改 = 普通白底（#FFFFFF/#D1D5DB/
+                            // #1F2937），深色对应
                             Button::new()
                                 .resource_overrides(if self.is_dirty {
-                                    btn_feedback_cta(&pal)
+                                    btn_feedback_save_dirty(&pal)
                                 } else {
-                                    btn_feedback(&pal)
+                                    btn_feedback_plain(&pal)
                                 })
                                 .background(Brush::Solid(if self.is_dirty {
-                                    pal.cta_bg
+                                    pal.sel_bg
                                 } else {
                                     pal.btn_bg
                                 }))
                                 .content(if self.is_dirty {
-                                    btn_txt_bold("保存 *", pal.cta_text)
+                                    btn_txt_bold("● 保存", pal.sel_text)
                                 } else {
                                     btn_txt("保存", pal.text_pri)
                                 })
@@ -12865,6 +13083,44 @@ impl Component for GcspApp {
                 } else {
                     Grid::new().into()
                 };
+                // beta.5 公式检查按结果着色：状态源 check_ran +
+                // check_issues（run_formula_check 缓存，文档改动
+                // 经 push_undo 作废回未检查）。错误浅红/红边/
+                // 红字；警告（无错误）琥珀；无问题普通白底 +
+                // 绿 ✓；未检查普通白底。深色对应。
+                let check_errs = self.check_issues.iter().filter(|i| i.is_error()).count();
+                let (check_bg, check_feedback, check_label, check_text, check_ok) =
+                    if !self.check_ran {
+                        (pal.btn_bg, btn_feedback_plain(&pal), "公式检查", pal.text_pri, false)
+                    } else if check_errs > 0 {
+                        (
+                            pal.check_err_bg,
+                            btn_feedback_tint(
+                                pal.check_err_bg,
+                                pal.check_err_border,
+                                pal.danger_hover_bg,
+                                pal.danger_pressed_bg,
+                            ),
+                            "公式检查 ✕",
+                            pal.check_err_text,
+                            false,
+                        )
+                    } else if !self.check_issues.is_empty() {
+                        (
+                            pal.amber_bg,
+                            btn_feedback_tint(
+                                pal.amber_bg,
+                                pal.amber_border,
+                                pal.check_warn_hover_bg,
+                                pal.check_warn_hover_bg,
+                            ),
+                            "公式检查 ⚠",
+                            pal.amber_text,
+                            false,
+                        )
+                    } else {
+                        (pal.btn_bg, btn_feedback_plain(&pal), "公式检查", pal.text_pri, true)
+                    };
                 let table_cmd_bar = round_card(
                     pal.toolbar_bg, pal.border, Thickness::new(8.0, 5.0, 8.0, 5.0), 8.0,
                     StackPanel::new().spacing(4.0).children((
@@ -12874,7 +13130,7 @@ impl Component for GcspApp {
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("复制", pal.text_pri)).on_click(context.message(AppMsg::DuplicateSelectedRow)),
                         Button::new().resource_overrides(btn_feedback_danger(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除", pal.text_pri)).on_click(context.message(AppMsg::DeleteSelectedRow)),
                         Button::new().resource_overrides(if self.show_more_buttons { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.show_more_buttons { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.show_more_buttons { "收起更多" } else { "更多 ▾" }, if self.show_more_buttons { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleMoreButtons)),
-                        Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if self.check_ran && self.check_issues.is_empty() { "公式检查 ✓" } else if self.check_ran { "公式检查 ⚠" } else { "公式检查" }, pal.sel_text)).on_click(context.message(AppMsg::RunFormulaCheck)),
+                        Button::new().resource_overrides(check_feedback).background(Brush::Solid(check_bg)).content(if check_ok { StackPanel::new().orientation(Orientation::Horizontal).spacing(0.0).children((btn_txt("公式检查 ", pal.text_pri), btn_txt("✓", pal.check_ok_text))) } else { StackPanel::new().orientation(Orientation::Horizontal).spacing(0.0).children((btn_txt(check_label, check_text),)) }).on_click(context.message(AppMsg::RunFormulaCheck)),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("本分部全部标为已核对", pal.text_pri)).on_click(context.message(AppMsg::VerifyCurrentDivision)),
                         Button::new().resource_overrides(if self.show_params { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.show_params { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(&format!("工程参数({})", self.doc.parameters.len()), if self.show_params { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleParamsPanel)),
                         // beta.35 操作与搜索合一行
@@ -14300,38 +14556,73 @@ impl Component for GcspApp {
                             }
                             // beta.33 默认只展开待核对组（含低置信或未全勾），全勾高置信组收起
                             let default_open = false;
-                            // beta.35 识别结果三段：可疑图层 → 低置信/待核对 → 已勾选
-                            let mut group_list: Vec<(String, (String, Vec<usize>))> =
-                                groups.into_iter().collect();
-                            let seg_of = |idxs: &[usize]| -> u8 {
+                            // beta.5 识别列表按材质分组呈现：墙段分
+                            // 砌体/混凝土剪力/待指认/已排除四段
+                            // （wall_bucket_basis 基于 is_concrete_
+                            // wall/图层/可疑层/已确认指认），柱/门窗
+                            // 殿后；段头计数为各段真实段数/已勾数。
+                            // 段内仍按类别+图层+尺寸子组（组键不变，
+                            // 整组勾选/展开/分页行为不变）。
+                            let assignments = self.effective_assignments();
+                            let section_of = |idxs: &[usize]| -> (u8, &'static str) {
                                 let first = &self.geo_candidates[idxs[0]];
-                                if first.kind == GeoKind::Wall
-                                    && (is_structural_reference_layer(&first.layer)
-                                        || is_suspicious_wall_layer(&first.layer))
-                                {
-                                    0
-                                } else if idxs.iter().any(|&i| {
-                                    self.geo_candidates[i].confidence < 0.6
-                                        || !self.geo_checked.get(i).copied().unwrap_or(false)
-                                }) {
-                                    1
+                                if first.kind == GeoKind::Wall {
+                                    let (order, label, _) =
+                                        wall_bucket_basis(first, &assignments);
+                                    (order, label)
                                 } else {
-                                    2
+                                    (4, "柱 / 门窗")
                                 }
                             };
-                            group_list.sort_by_key(|(_, (_, idxs))| seg_of(idxs));
+                            // 各段真实计数（总段数, 已勾数），逐候选统计
+                            let mut section_counts: BTreeMap<u8, (usize, usize)> =
+                                BTreeMap::new();
+                            for (ai, cand) in self.geo_candidates.iter().enumerate() {
+                                let order = if cand.kind == GeoKind::Wall {
+                                    wall_bucket_basis(cand, &assignments).0
+                                } else {
+                                    4
+                                };
+                                let e = section_counts.entry(order).or_insert((0, 0));
+                                e.0 += 1;
+                                if self.geo_checked.get(ai).copied().unwrap_or(false) {
+                                    e.1 += 1;
+                                }
+                            }
+                            let mut group_list: Vec<(String, (String, Vec<usize>))> =
+                                groups.into_iter().collect();
+                            group_list.sort_by(|a, b| {
+                                section_of(&a.1 .1)
+                                    .0
+                                    .cmp(&section_of(&b.1 .1).0)
+                                    .then_with(|| a.0.cmp(&b.0))
+                            });
                             let mut last_seg: Option<u8> = None;
                             for (key, (title, idxs)) in group_list {
-                                let seg = seg_of(&idxs);
+                                let (seg, seg_label) = section_of(&idxs);
                                 if last_seg != Some(seg) {
                                     last_seg = Some(seg);
+                                    let (seg_total, seg_checked) = section_counts
+                                        .get(&seg)
+                                        .copied()
+                                        .unwrap_or((0, 0));
                                     items.push(TextBlock::new()
-                                        .text(match seg {
-                                            0 => "— 可疑图层（默认未勾，确认再勾）—",
-                                            1 => "— 低置信 / 待核对 —",
-                                            _ => "— 已勾选 —",
+                                        .text(format!(
+                                            "— {seg_label}{} {seg_total} {}（已勾选 {seg_checked}）{} —",
+                                            if seg < 4 { "墙段" } else { "" },
+                                            if seg < 4 { "段" } else { "条" },
+                                            match seg {
+                                                2 => "，确认指认后再勾选算量",
+                                                3 => "，不按墙算量",
+                                                _ => "",
+                                            }
+                                        ))
+                                        .foreground(match seg {
+                                            2 => Brush::Solid(pal.warn),
+                                            3 | 4 => fg_mut.clone(),
+                                            _ => fg_acc.clone(),
                                         })
-                                        .foreground(fg_mut.clone()).font_size(11.5).into());
+                                        .font_size(11.5).into());
                                 }
                                 let g_checked = idxs.iter().filter(|&&i| self.geo_checked.get(i).copied().unwrap_or(false)).count();
                                 let low = idxs.iter().filter(|&&i| self.geo_candidates[i].confidence < 0.6).count();
@@ -14375,8 +14666,18 @@ impl Component for GcspApp {
                                             GeoKind::Door => format!("宽{:.2}m", cand.length_m),
                                             GeoKind::Window => format!("宽{:.2}m", cand.length_m),
                                         };
-                                        let detail: String = format!("{} · {:.0}% · {}",
-                                            size_txt, cand.confidence * 100.0, short_layer_name(&cand.layer));
+                                        // beta.5 墙段行显示材质判定依据
+                                        // （图层+墙厚现生成，见
+                                        // wall_bucket_basis）
+                                        let detail: String = if cand.kind == GeoKind::Wall {
+                                            format!("{} · {:.0}% · {} · 判定：{}",
+                                                size_txt, cand.confidence * 100.0,
+                                                short_layer_name(&cand.layer),
+                                                wall_bucket_basis(cand, &assignments).2)
+                                        } else {
+                                            format!("{} · {:.0}% · {}",
+                                                size_txt, cand.confidence * 100.0, short_layer_name(&cand.layer))
+                                        };
                                         items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                             Button::new().resource_overrides(if checked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
                                                 .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
@@ -14610,6 +14911,20 @@ impl Component for GcspApp {
                                                 format!(" / 图层[{}]", seg.layer)
                                             },
                                             row.formula
+                                        ))
+                                        .foreground(fg_mut.clone())
+                                        .font_size(11.0)
+                                        .text_wrapping(TextWrapping::Wrap)
+                                        .into(),
+                                );
+                                // beta.5 段卡显示材质判定依据（段记录
+                                // 无 basis 字段，图层+墙厚现生成）
+                                items.push(
+                                    TextBlock::new()
+                                        .text(seg_material_basis(
+                                            &seg.layer,
+                                            seg.thickness_m,
+                                            &self.effective_assignments(),
                                         ))
                                         .foreground(fg_mut.clone())
                                         .font_size(11.0)
@@ -15065,6 +15380,21 @@ impl Component for GcspApp {
                                     .text(format!("待确认：{} = {} {}
 来源：{}", p.name, fmt_qty(p.value, d), p.unit, p.label))
                                     .foreground(fg_pri.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
+                                // beta.5 右栏显示选中墙候选材质判定依据
+                                if let Some(c) = self
+                                    .geo_selected
+                                    .and_then(|i| self.geo_candidates.get(i))
+                                    .filter(|c| c.kind == GeoKind::Wall)
+                                {
+                                    let (_, bucket, basis) = wall_bucket_basis(
+                                        c,
+                                        &self.effective_assignments(),
+                                    );
+                                    items.push(TextBlock::new()
+                                        .text(format!("材质判定：{bucket}（依据：{basis}）"))
+                                        .foreground(fg_mut.clone()).font_size(11.0)
+                                        .text_wrapping(TextWrapping::Wrap).into());
+                                }
                                 items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                     Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("确认入表", pal.sel_text))
                                         .on_click(context.message(AppMsg::ConfirmPendingToTable)),
@@ -15551,40 +15881,46 @@ impl Component for GcspApp {
                                         .on_click(context.message(AppMsg::ToggleWizardPanel))
                                         .grid_column(2),
                                 )),
-                            // 目标分部独立状态条：已选浅蓝、未选琥珀
-                            // 提示（确认按钮同时禁用，见抽屉底部）
+                            // beta.5 目标分部去按钮化信息条：已选浅灰
+                            // 底 #F1F5F9 + 左 3px 蓝竖条 #2563EB +
+                            // #334155 字「将添加到：X」；未选琥珀
+                            // #FFFBEB + 左 3px 琥珀竖条 #F59E0B +
+                            // #B45309 字，确认按钮禁用（见抽屉底部
+                            // wizard_target_ok）。深色对应。纯信息
+                            // 展示，无点击。
                             {
                                 let target = self.target_division();
-                                round_card(
-                                    if target.is_some() {
-                                        pal.sel_bg
-                                    } else {
-                                        pal.amber_bg
-                                    },
-                                    if target.is_some() {
-                                        pal.sel_border
-                                    } else {
-                                        pal.amber_border
-                                    },
-                                    Thickness::new(8.0, 5.0, 8.0, 5.0),
-                                    6.0,
+                                Grid::new().children((
+                                    Border::new()
+                                        .background(Brush::Solid(if target.is_some() {
+                                            pal.info_bg
+                                        } else {
+                                            pal.amber_bg
+                                        }))
+                                        .border_brush(Brush::Solid(if target.is_some() {
+                                            pal.info_bar
+                                        } else {
+                                            pal.amber_border
+                                        }))
+                                        .border_thickness(Thickness::new(3.0, 0.0, 0.0, 0.0)),
                                     TextBlock::new()
                                         .text(match &target {
                                             Some(name) => {
-                                                format!("目标分部：{name}")
+                                                format!("将添加到：{name}")
                                             }
                                             None => {
                                                 "未选中目标分部：请先在计算书选中分部行".to_string()
                                             }
                                         })
                                         .foreground(Brush::Solid(if target.is_some() {
-                                            pal.sel_text
+                                            pal.info_text
                                         } else {
                                             pal.amber_text
                                         }))
                                         .font_size(12.0)
-                                        .text_wrapping(TextWrapping::Wrap),
-                                )
+                                        .text_wrapping(TextWrapping::Wrap)
+                                        .margin(Thickness::new(11.0, 5.0, 8.0, 5.0)),
+                                ))
                             },
                             spec_tabs,
                             StackPanel::new().spacing(3.0).children(kinds_btns),

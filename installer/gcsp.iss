@@ -1,5 +1,5 @@
 #ifndef AppVer
-  #define AppVer "1.3.0-beta.4"
+  #define AppVer "1.3.0-beta.5"
 #endif
 
 [Setup]

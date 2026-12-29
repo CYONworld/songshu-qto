@@ -134,9 +134,14 @@ pub enum WallMaterial {
     /// 砌体墙（默认，旧口径）：「砌体墙体积」进砌体工程分部
     #[default]
     Masonry,
-    /// 混凝土墙（剪力墙等）：「混凝土墙体积」进混凝土墙工程分部
+    /// 混凝土剪力墙（beta.5）：「混凝土剪力墙体积」进混凝土
+    /// 墙工程分部，与普通混凝土墙分行分组（cad
+    /// `WallMaterialClass::ShearWall` 映射至此）
+    ShearWall,
+    /// 混凝土墙：「混凝土墙体积」进混凝土墙工程分部
     Concrete,
-    /// 材质未知：单独分部、行名/备注标待核对
+    /// 材质未知/待指认：单独分部、行名/备注标待核对，
+    /// 不计入砌体/混凝土工程量（cad `Unassigned` 映射至此）
     Unknown,
 }
 
@@ -145,6 +150,7 @@ impl WallMaterial {
     pub fn label(&self) -> &'static str {
         match self {
             WallMaterial::Masonry => "砌体",
+            WallMaterial::ShearWall => "混凝土剪力墙",
             WallMaterial::Concrete => "混凝土",
             WallMaterial::Unknown => "材质待核对",
         }
@@ -154,9 +160,14 @@ impl WallMaterial {
     pub fn section_name(&self) -> &'static str {
         match self {
             WallMaterial::Masonry => "砌体工程",
-            WallMaterial::Concrete => "混凝土墙工程",
+            WallMaterial::ShearWall | WallMaterial::Concrete => "混凝土墙工程",
             WallMaterial::Unknown => "墙工程（材质待核对）",
         }
+    }
+
+    /// 是否混凝土类（剪力墙/混凝土墙）
+    pub fn is_concrete(&self) -> bool {
+        matches!(self, WallMaterial::ShearWall | WallMaterial::Concrete)
     }
 }
 
@@ -191,6 +202,16 @@ pub struct AutoWallInput {
     /// 旧数据默认砌体（既有口径不变）。
     #[serde(default)]
     pub material: WallMaterial,
+    /// 材质判定依据（beta.5，cad `material_basis` 透传）：进
+    /// 逐笔行备注与段记录，供审计材质为何如此判定。旧数据空串。
+    #[serde(default)]
+    pub material_basis: String,
+    /// 排除原因（beta.5，cad `exclusion_reason` 透传）：非空
+    /// 表示本段默认应排除（楼梯/孤立簇/S-参照重复等）；若仍
+    /// 被传入算量，core 按材质待核对单独成行并警告，不按
+    /// 砌体/混凝土计（防误勾双计）。旧数据为空串。
+    #[serde(default)]
+    pub exclusion_reason: String,
     /// 稳定段 ID（v1.3.0，如墙网 `W001`）：非空时本段进入
     /// 逐笔行模式——一段一行生成计算行（行名含段 ID/墙厚/长，
     /// 来源绑定段 ID），同材质同墙厚组保留组小计行；为空保持
@@ -272,6 +293,8 @@ impl AutoWallInput {
             opening_deduction_m3: 0.0,
             column_overlap_deduction_m3: 0.0,
             material: WallMaterial::Masonry,
+            material_basis: String::new(),
+            exclusion_reason: String::new(),
             segment_id: String::new(),
             segment_a: None,
             segment_b: None,
@@ -363,6 +386,17 @@ impl AutoWallInput {
     /// 标墙材质（混凝土/未知，见 [`WallMaterial`]）。
     pub fn with_material(mut self, material: WallMaterial) -> Self {
         self.material = material;
+        self
+    }
+
+    /// 挂材质判定依据与排除原因（beta.5，cad 透传）。
+    pub fn with_material_basis(
+        mut self,
+        material_basis: impl Into<String>,
+        exclusion_reason: impl Into<String>,
+    ) -> Self {
+        self.material_basis = material_basis.into();
+        self.exclusion_reason = exclusion_reason.into();
         self
     }
 
@@ -1671,8 +1705,15 @@ pub fn build_auto_takeoff(
         // 墙厚归并最近常用厚（≤30mm）分组，远离保留原厚；均待核对
         let norm = normalize_wall_thickness_mm(mm(t));
         push_thickness_note(&mut warnings, &mut thickness_notes_seen, &norm);
+        // beta.5：带排除原因的段若被传入，按材质待核对单独
+        // 分组（不按砌体/混凝土计，防误勾双计），警告见下
+        let effective_material = if w.exclusion_reason.trim().is_empty() {
+            w.material
+        } else {
+            WallMaterial::Unknown
+        };
         let g = wall_groups
-            .entry((w.material, norm.group_mm))
+            .entry((effective_material, norm.group_mm))
             .or_insert_with(|| WallGroup {
                 centerline_m: 0.0,
                 segments: 0,
@@ -1695,6 +1736,23 @@ pub fn build_auto_takeoff(
         push_unique(&mut g.layers, w.layer.trim());
         push_unique(&mut g.sources, w.source_label.trim());
         g.entries.push(w.clone());
+    }
+
+    // beta.5 排除段被传入算量的汇总警告（明示口径）
+    {
+        let excluded: Vec<&AutoWallInput> = input
+            .walls
+            .iter()
+            .filter(|w| !w.exclusion_reason.trim().is_empty())
+            .collect();
+        if !excluded.is_empty() {
+            warnings.push(format!(
+                "有 {} 段带排除原因的墙被传入算量（中心线长合计 {:.2}m，如「{}」），已按材质待核对单独成行、不计入砌体/混凝土工程量，请核对勾选后重算",
+                excluded.len(),
+                excluded.iter().map(|w| w.centerline_length_m).sum::<f64>(),
+                excluded[0].exclusion_reason.trim()
+            ));
+        }
     }
 
     // 待补参数 warnings（行备注同步标「待补参数」，默认值可用但不明示不行）
@@ -2010,8 +2068,10 @@ pub fn build_auto_takeoff(
     // 抹灰行先收集、材质循环后统一进独立「墙体抹灰工程」分部
     // （beta.31 C3），不混入任一墙体分部小计
     let mut plaster_body: Vec<CalcRow> = Vec::new();
+    let mut last_section: Option<&'static str> = None;
     for material in [
         WallMaterial::Masonry,
+        WallMaterial::ShearWall,
         WallMaterial::Concrete,
         WallMaterial::Unknown,
     ] {
@@ -2022,13 +2082,17 @@ pub fn build_auto_takeoff(
         if material_groups.is_empty() {
             continue;
         }
-        body.push(group_row(
-            1,
-            Specialty::Civil,
-            material.section_name(),
-            &mark_prefix,
-            &floor,
-        ));
+        // 剪力墙与混凝土墙同属混凝土墙工程分部，只出一个分组行
+        if last_section != Some(material.section_name()) {
+            body.push(group_row(
+                1,
+                Specialty::Civil,
+                material.section_name(),
+                &mark_prefix,
+                &floor,
+            ));
+            last_section = Some(material.section_name());
+        }
         for ((_, t_mm), g) in material_groups {
             let thickness_m = *t_mm as f64 / 1000.0;
             // 材质限定词：砌体为空（旧行名/标签格式不变），
@@ -2212,6 +2276,10 @@ pub fn build_auto_takeoff(
             };
             let (volume_row_name, material_txt) = match material {
                 WallMaterial::Masonry => (format!("{t_mm}厚 砌体墙"), String::new()),
+                WallMaterial::ShearWall => (
+                    format!("{t_mm}厚 混凝土剪力墙"),
+                    "；混凝土剪力墙按体积 m³ 结算，不计入砌体工程量".to_string(),
+                ),
                 WallMaterial::Concrete => (
                     format!("{t_mm}厚 混凝土墙"),
                     "；混凝土墙按体积 m³ 结算，不计入砌体工程量".to_string(),
@@ -2248,6 +2316,9 @@ pub fn build_auto_takeoff(
             row.item_feature = match material {
                 WallMaterial::Masonry => {
                     format!("{t_mm}厚墙按体积 m³ 结算，扣门窗洞口")
+                }
+                WallMaterial::ShearWall => {
+                    format!("混凝土剪力墙{t_mm}厚按体积 m³ 结算，扣门窗洞口；非砌体")
                 }
                 WallMaterial::Concrete => {
                     format!("混凝土墙{t_mm}厚按体积 m³ 结算，扣门窗洞口；非砌体")
@@ -2644,6 +2715,20 @@ pub fn build_auto_takeoff(
                             vec![e.source_label.trim().to_string()]
                         },
                     );
+                    let basis_txt = if e.material_basis.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "；材质判定：{}（依据：{}）",
+                            material.label(),
+                            e.material_basis.trim()
+                        )
+                    };
+                    let exclusion_txt = if e.exclusion_reason.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("；排除原因：{}（已按待核对计）", e.exclusion_reason.trim())
+                    };
                     let mut seg_row = CalcRow::item_from_measurement(
                         3,
                         Specialty::Civil,
@@ -2651,7 +2736,7 @@ pub fn build_auto_takeoff(
                         formula,
                         "m³",
                         format!(
-                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-洞口扣减-柱重叠扣减-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}；自动扣减合计 {auto_deduction:.4}m³（{auto_detail_txt}）{opening_status_txt}{manual_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
+                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-洞口扣减-柱重叠扣减-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}{basis_txt}{exclusion_txt}；自动扣减合计 {auto_deduction:.4}m³（{auto_detail_txt}）{opening_status_txt}{manual_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
                             e.centerline_length_m
                         ),
                         &seg_meas,
@@ -2718,6 +2803,9 @@ pub fn build_auto_takeoff(
                         // 时间戳由 app 编辑/确认时打戳，core 生成留空
                         updated_at: String::new(),
                         verified_at: String::new(),
+                        material_label: material.label().to_string(),
+                        material_basis: e.material_basis.clone(),
+                        exclusion_reason: e.exclusion_reason.clone(),
                     });
                     let seg_pending = !e.confirmed
                         || opening_needs_review
@@ -2945,6 +3033,9 @@ pub fn build_auto_takeoff(
                     WallMaterial::Masonry => {
                         format!("{t_mm}厚 墙面抹灰（{sides_txt}）")
                     }
+                    WallMaterial::ShearWall => {
+                        format!("{t_mm}厚 混凝土剪力墙抹灰（{sides_txt}）")
+                    }
                     WallMaterial::Concrete => {
                         format!("{t_mm}厚 混凝土墙抹灰（{sides_txt}）")
                     }
@@ -2954,6 +3045,7 @@ pub fn build_auto_takeoff(
                 };
                 let volume_kind_txt = match material {
                     WallMaterial::Masonry => "墙砌筑",
+                    WallMaterial::ShearWall => "混凝土剪力墙体积",
                     WallMaterial::Concrete => "混凝土墙体积",
                     WallMaterial::Unknown => "墙体积（材质待核对）",
                 };
@@ -3019,6 +3111,9 @@ pub fn build_auto_takeoff(
                 plaster.item_feature = match material {
                     WallMaterial::Masonry => {
                         "墙体抹灰按面积 m² 结算，扣门窗洞口；非墙体体积".into()
+                    }
+                    WallMaterial::ShearWall => {
+                        "混凝土剪力墙抹灰按面积 m² 结算，扣门窗洞口；非墙体体积".into()
                     }
                     WallMaterial::Concrete => {
                         "混凝土墙抹灰按面积 m² 结算，扣门窗洞口；非墙体体积".into()
@@ -3910,6 +4005,7 @@ fn source_text(layers: &[String], sources: &[String]) -> String {
 fn wall_material_qualifier(material: WallMaterial) -> &'static str {
     match material {
         WallMaterial::Masonry => "",
+        WallMaterial::ShearWall => "混凝土剪力",
         WallMaterial::Concrete => "混凝土",
         WallMaterial::Unknown => "材质待核对",
     }
@@ -5234,6 +5330,84 @@ mod tests {
                 .iter()
                 .any(|(l, v)| l.contains("（混凝土200厚）") && *v == 10.0)
         );
+    }
+
+    #[test]
+    fn beta5_shear_wall_group_and_excluded_not_masonry() {
+        // 砌体240 + 剪力200 + 混凝土250 + 带排除原因的「砌体」段：
+        // 剪力/混凝土同分部只出一个分组行、各自成行；排除段按
+        // 待核对计并警告；逐笔段记录带材质标签/依据
+        let mut input = gold_input();
+        input.door_windows = vec![];
+        input.rooms = vec![];
+        input.walls = vec![
+            AutoWallInput::new(10.0, 0.24),
+            AutoWallInput::new(10.0, 0.20)
+                .with_material(WallMaterial::ShearWall)
+                .with_material_basis("与S-结构参照墙轮廓重合98%→混凝土剪力墙", "")
+                .with_segment("W001", Some((0.0, 0.0)), Some((10000.0, 0.0))),
+            AutoWallInput::new(10.0, 0.25).with_material(WallMaterial::Concrete),
+            AutoWallInput::new(5.0, 0.24).with_material_basis(
+                "S-结构参照墙轮廓→混凝土剪力墙",
+                "S-结构参照与建筑墙重叠疑重复，默认不勾防双计",
+            ),
+        ];
+        let mut doc = ProjectDoc::default();
+        doc.rows.clear();
+        let out = apply_auto_takeoff(&mut doc, &input).unwrap();
+        let sections: Vec<&str> = doc
+            .rows
+            .iter()
+            .filter(|r| r.level == 1)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            sections.iter().filter(|n| **n == "混凝土墙工程").count(),
+            1,
+            "{sections:?}"
+        );
+        assert!(
+            doc.rows
+                .iter()
+                .any(|r| r.name.contains("200厚 混凝土剪力墙"))
+        );
+        assert!(doc.rows.iter().any(|r| r.name == "250厚 混凝土墙"));
+        // 排除段 240×5m 进待核对行，不并入砌体 240 组（10m）
+        let masonry = doc.rows.iter().find(|r| r.name == "240厚 砌体墙").unwrap();
+        assert!((eval_of(&doc, masonry) - 10.0 * 3.0 * 0.24).abs() < 1e-3);
+        let pending = doc
+            .rows
+            .iter()
+            .find(|r| r.name == "240厚 墙（材质待核对）")
+            .unwrap();
+        assert!((eval_of(&doc, pending) - 5.0 * 3.0 * 0.24).abs() < 1e-3);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("带排除原因") && w.contains("不计入砌体/混凝土")),
+            "{:?}",
+            out.warnings
+        );
+        // 逐笔段行备注与段记录带材质依据/标签
+        let seg_row = doc
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "逐笔行缺失: {:?}",
+                    doc.rows.iter().map(|r| &r.name).collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            seg_row.note.contains("材质判定：混凝土剪力墙"),
+            "{}",
+            seg_row.note
+        );
+        let seg = seg_row.seg.as_ref().expect("段记录");
+        assert_eq!(seg.material_label, "混凝土剪力墙");
+        assert!(seg.material_basis.contains("重合98%"));
+        assert!(seg.exclusion_reason.is_empty());
     }
 
     #[test]

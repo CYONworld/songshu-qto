@@ -24,13 +24,13 @@ pub mod wall_network;
 pub use underlay::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, UNDERLAY_LAYER_NAME, UnderlayImage};
 
 pub use geometry::{
-    GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, confidence_band, detect_geometry_candidates,
-    geo_group_key_title, nearest_geo_candidate, parse_door_window_spec,
+    GeoCandidate, GeoKind, WALL_MERGE_MAX_GAP_M, WallMaterialClass, confidence_band,
+    detect_geometry_candidates, geo_group_key_title, is_structural_reference_layer,
+    is_suspicious_wall_layer, nearest_geo_candidate, parse_door_window_spec,
 };
 pub use layer_assign::{
     AssignKind, LayerAssignment, SuspiciousWallReport, apply_suspicious_wall_defaults,
-    detect_geometry_candidates_assigned, is_structural_reference_layer, is_suspicious_wall_layer,
-    preselect_assignments,
+    detect_geometry_candidates_assigned, preselect_assignments,
 };
 pub use pdf::{
     PdfImportError, TwoPointCalibration, calibrate_from_pixel_distance, calibrate_two_point,
