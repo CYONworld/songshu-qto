@@ -10,6 +10,7 @@ pub mod params;
 pub mod rooms;
 pub mod storey_height;
 pub mod summary;
+pub mod table_layout;
 pub mod templates;
 
 pub use auto_takeoff::{
