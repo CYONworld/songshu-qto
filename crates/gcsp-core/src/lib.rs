@@ -1197,6 +1197,11 @@ impl OpeningDeductionCompleteness {
     }
 }
 
+/// 逐笔行生成规则版本：生成逐笔行时写入
+/// `WallSegmentRecord.rule_version`，规则口径变更时递增，
+/// 审计时可区分旧行按哪一版规则生成。
+pub const WALL_SEGMENT_RULE_VERSION: &str = "v1";
+
 /// 逐笔墙段记录（v1.3.0-beta.1）：随逐笔计算行落盘（`CalcRow.seg`），
 /// 保存重开后仍可按段端点精确定位到图纸对应墙段，并承载逐段人工
 /// 状态（人工扣减/逐段高度/已确认/人工拆分来源），重新生成时 app
@@ -1273,6 +1278,25 @@ pub struct WallSegmentRecord {
     /// 空=墙网原段。重新生成时 app 按此把原段展开为拆分叶段
     #[serde(default)]
     pub split_parent: String,
+    /// 生成本段逐笔行所用的规则版本（如 `v1`，见
+    /// [`WALL_SEGMENT_RULE_VERSION`]）；旧 .gcsp 无此字段默认空串
+    /// （规则版本未知，不臆造）。
+    #[serde(default)]
+    pub rule_version: String,
+    /// 生成时实际参数快照（如 `层高=5.5m 梁高=0.6m`，梁高仅在
+    /// 实际扣梁高时出现）：参数事后改动时仍可审计本行生成口径。
+    /// 旧 .gcsp 默认空串。
+    #[serde(default)]
+    pub param_snapshot: String,
+    /// 本段记录最近更新时间（文本时间戳，由 app 在编辑人工
+    /// 状态时打戳；core 生成时留空，core 无时钟依赖）。
+    /// 旧 .gcsp 默认空串。
+    #[serde(default)]
+    pub updated_at: String,
+    /// 本段人工核对确认时间（文本时间戳，由 app 在确认时
+    /// 打戳；未确认/旧 .gcsp 默认空串）。
+    #[serde(default)]
+    pub verified_at: String,
 }
 
 impl WallSegmentRecord {
@@ -2745,6 +2769,10 @@ mod tests {
             )],
             opening_deduction_completeness: OpeningDeductionCompleteness::Complete,
             split_parent: "W001".into(),
+            rule_version: "v1".into(),
+            param_snapshot: "层高=5.5m 梁高=0.6m".into(),
+            updated_at: "2026-12-29 21:00".into(),
+            verified_at: "2026-12-29 21:05".into(),
             ..Default::default()
         });
         let back: CalcRow = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
@@ -2761,6 +2789,11 @@ mod tests {
             seg.opening_deduction_completeness,
             OpeningDeductionCompleteness::Complete
         );
+        // 规则版本/参数快照/时间戳往返保留
+        assert_eq!(seg.rule_version, WALL_SEGMENT_RULE_VERSION);
+        assert_eq!(seg.param_snapshot, "层高=5.5m 梁高=0.6m");
+        assert_eq!(seg.updated_at, "2026-12-29 21:00");
+        assert_eq!(seg.verified_at, "2026-12-29 21:05");
         // 段记录旧 JSON 缺字段默认填充（旧 .gcsp 兼容）
         let seg: WallSegmentRecord = serde_json::from_str(r#"{"id":"W002"}"#).unwrap();
         assert!(!seg.has_geometry() && !seg.confirmed && seg.flags.is_empty());
@@ -2771,6 +2804,11 @@ mod tests {
             seg.opening_deduction_completeness,
             OpeningDeductionCompleteness::Unknown
         );
+        // 旧 .gcsp 无规则版本/参数快照/时间戳字段：默认空串可加载
+        assert_eq!(seg.rule_version, "");
+        assert_eq!(seg.param_snapshot, "");
+        assert_eq!(seg.updated_at, "");
+        assert_eq!(seg.verified_at, "");
     }
 
     #[test]

@@ -82,6 +82,14 @@ pub struct AuditRow {
     pub quantity: Option<f64>,
     pub error: Option<String>,
     pub note: String,
+    /// 逐笔行生成规则版本（段记录 rule_version）；无段行/旧数据为空串
+    pub rule_version: String,
+    /// 逐笔行生成时参数快照（如「层高=5.5m 梁高=0.6m」）；无段行为空串
+    pub param_snapshot: String,
+    /// 段记录最近更新时间；无段行/未打戳为空串
+    pub updated_at: String,
+    /// 段记录人工核对确认时间；无段行/未确认为空串
+    pub verified_at: String,
 }
 
 /// 审计表数据：逐明细行列出来源追溯与核对/覆盖/锁定状态，供第三方复核。
@@ -124,6 +132,26 @@ pub fn audit_rows(doc: &ProjectDoc) -> Vec<AuditRow> {
             quantity: ev.subtotal.as_ref().ok().copied(),
             error: ev.subtotal.as_ref().err().cloned(),
             note: row.note.clone(),
+            rule_version: row
+                .seg
+                .as_ref()
+                .map(|s| s.rule_version.clone())
+                .unwrap_or_default(),
+            param_snapshot: row
+                .seg
+                .as_ref()
+                .map(|s| s.param_snapshot.clone())
+                .unwrap_or_default(),
+            updated_at: row
+                .seg
+                .as_ref()
+                .map(|s| s.updated_at.clone())
+                .unwrap_or_default(),
+            verified_at: row
+                .seg
+                .as_ref()
+                .map(|s| s.verified_at.clone())
+                .unwrap_or_default(),
         });
     }
     out
@@ -1062,7 +1090,7 @@ fn export_impl(
             0,
             0,
             0,
-            14,
+            18,
             &format!("{} - 审计表", doc.project_name),
             &title_fmt,
         )
@@ -1084,9 +1112,14 @@ fn export_impl(
         "单位",
         "工程量",
         "备注",
+        "规则版本",
+        "参数快照",
+        "更新时间",
+        "核对时间",
     ];
     let audit_widths = [
         7.0, 11.0, 26.0, 9.0, 34.0, 15.0, 15.0, 11.0, 30.0, 10.0, 44.0, 10.0, 9.0, 15.0, 26.0,
+        11.0, 30.0, 17.0, 17.0,
     ];
     for (col, (h, w)) in audit_headers.iter().zip(audit_widths.iter()).enumerate() {
         ws_audit
@@ -1177,6 +1210,19 @@ fn export_impl(
         };
         ws_audit
             .write_with_format(a_row, 14, r.note.as_str(), &left_fmt)
+            .map_err(|e| e.to_string())?;
+        // 逐笔行审计留痕：规则版本/参数快照/更新/核对时间，无段行留空
+        ws_audit
+            .write_with_format(a_row, 15, r.rule_version.as_str(), &center_fmt)
+            .map_err(|e| e.to_string())?;
+        ws_audit
+            .write_with_format(a_row, 16, r.param_snapshot.as_str(), &source_fmt)
+            .map_err(|e| e.to_string())?;
+        ws_audit
+            .write_with_format(a_row, 17, r.updated_at.as_str(), &center_fmt)
+            .map_err(|e| e.to_string())?;
+        ws_audit
+            .write_with_format(a_row, 18, r.verified_at.as_str(), &center_fmt)
             .map_err(|e| e.to_string())?;
         a_row += 1;
     }
@@ -1604,6 +1650,11 @@ mod tests {
         assert_eq!(audit[0].review_status, ReviewStatus::Verified);
         assert!(!audit[0].manual_override && !audit[0].locked);
         assert_eq!(audit[0].quantity, Some(22.68));
+        // 无段行：规则版本/参数快照/更新/核对时间留空
+        assert_eq!(audit[0].rule_version, "");
+        assert_eq!(audit[0].param_snapshot, "");
+        assert_eq!(audit[0].updated_at, "");
+        assert_eq!(audit[0].verified_at, "");
         assert_eq!(audit[1].source_label, "");
         assert_eq!(audit[1].review_status, ReviewStatus::ManualOverride);
         assert!(audit[1].manual_override && audit[1].locked);
@@ -1784,6 +1835,16 @@ mod tests {
         // 理论量（3 位小数）：3.7×3×0.24-0.123=2.541；
         // 2.3×3×0.24-0.045=1.611；5.1×3×0.24-0.4536-0.07=3.148
         let expected: [(&str, f64); 3] = [("W001a", 2.541), ("W001b", 1.611), ("W002", 3.148)];
+        // app 编辑/确认打戳后，审计表带规则版本/参数快照/时间
+        if let Some(seg) = doc
+            .rows
+            .iter_mut()
+            .find(|r| r.name.starts_with("W001a"))
+            .and_then(|r| r.seg.as_mut())
+        {
+            seg.updated_at = "2026-12-29 21:00".into();
+            seg.verified_at = "2026-12-29 21:05".into();
+        }
         let evals = evaluate_tree(&doc);
         let audit = audit_rows(&doc);
         let bill = bill_of_quantities_rows(&doc);
@@ -1802,6 +1863,12 @@ mod tests {
             );
             let audit_row = audit.iter().find(|a| a.name.starts_with(id)).unwrap();
             assert_eq!(audit_row.quantity, Some(qty), "{id} 审计表量");
+            assert_eq!(audit_row.rule_version, "v1", "{id} 审计规则版本");
+            assert_eq!(audit_row.param_snapshot, "层高=3m", "{id} 审计参数快照");
+            if id == "W001a" {
+                assert_eq!(audit_row.updated_at, "2026-12-29 21:00");
+                assert_eq!(audit_row.verified_at, "2026-12-29 21:05");
+            }
             let bill_row = bill
                 .iter()
                 .find(|b| b.item_name.starts_with(id))
@@ -1837,6 +1904,23 @@ mod tests {
                     "{entry} 缺 {id} 量 {qty}：{nums:?}"
                 );
             }
+        }
+        // 审计表新四列（规则版本/参数快照/更新/核对时间）实际写出
+        let strings = xlsx_entry_text(&xlsx, "xl/sharedStrings.xml");
+        for expected in [
+            "规则版本",
+            "参数快照",
+            "更新时间",
+            "核对时间",
+            "v1",
+            "层高=3m",
+            "2026-12-29 21:00",
+            "2026-12-29 21:05",
+        ] {
+            assert!(
+                strings.contains(expected),
+                "审计表 sharedStrings 缺 {expected}"
+            );
         }
         // PDF：清单工程量与明细结果文本（UTF-16BE hex）含各段量
         let pdf = std::env::temp_dir().join("gcsp_export_segment_consistency_test.pdf");

@@ -1896,7 +1896,7 @@ pub(crate) fn load_pdf_document(
                     let mut note = format!(
                         "扫描 PDF 底图导入：共 {page_count} 页、无矢量路径，已提取最大图片\
                          （{width_px}×{height_px} 像素，第 {} 页）作为底图，bounds 为页面\
-                         CropBox/MediaBox 尺寸（pt）。无 OCR 自动识别；请先两点校准\
+                         CropBox/MediaBox 尺寸（pt）。文字可转 PNG/JPG 底图后 OCR；请先两点校准\
                          （点选已知实际长度的两点）确定比例，再用描长/描面积手动量测。\
                          校准前 scale=1.0（1pt=1 米）仅为占位，勿直接算量。",
                         cand.page_idx + 1

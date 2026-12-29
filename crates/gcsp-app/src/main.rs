@@ -272,6 +272,33 @@ fn seg_id_from_row(row: &CalcRow) -> Option<String> {
 
 /// 段记录一行摘要（fx 详情/右栏段卡/状态栏共用）：
 /// L 净长 / H 计算高度 / T 墙厚 / 标记 / 确认 / 人工扣减。
+
+/// 本地时间戳字符串（UTC+8，简单 civil 日期换算，不引重依赖）
+fn local_now_string() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 8 * 3600;
+    let (days, tod) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
 fn seg_summary_text(seg: &WallSegmentRecord) -> String {
     let h_txt = match seg.height_m {
         Some(h) => format!("H逐段高{h:.2}m"),
@@ -321,6 +348,12 @@ fn seg_canvas_label(seg: &WallSegmentRecord) -> String {
         seg.length_m,
         (seg.thickness_m * 1000.0).round() as i64
     )
+}
+fn seg_canvas_label_qty(seg: &WallSegmentRecord, qty: Option<f64>) -> String {
+    match qty {
+        Some(q) => format!("{} {:.3}M3", seg.id, q),
+        None => seg_canvas_label(seg),
+    }
 }
 
 /// 段编辑备注片段（可替换标记）：人工扣减/逐段高度变更时整段
@@ -1166,6 +1199,8 @@ enum AppMsg {
     ToggleSegConfirmed,
     /// 中点拆分本段为 a/b 两段
     SplitSegMidpoint,
+    ToggleSegEditExpanded,
+    ToggleSegCredExpanded,
 }
 
 fn msg_project_name(s: Rc<str>) -> AppMsg {
@@ -1888,18 +1923,18 @@ impl ThemePalette {
                 toolbar_bg: Color::argb(255, 28, 31, 38),
                 btn_bg: Color::argb(255, 42, 47, 57),
                 // 激活档=选中浅蓝的深色对应（深蓝底，非满色白字）
-                btn_active_bg: Color::argb(255, 30, 58, 95),
+                btn_active_bg: Color::argb(255, 37, 99, 235),
                 btn_hover_bg: Color::argb(255, 62, 72, 92),
                 btn_pressed_bg: Color::argb(255, 38, 84, 150),
-                sel_bg: Color::argb(255, 30, 58, 95), // #1E3A5F
+                sel_bg: Color::argb(255, 37, 99, 235), // #2563EB
                 sel_border: Color::argb(255, 96, 165, 250), // #60A5FA
-                sel_text: Color::argb(255, 147, 197, 253), // #93C5FD
-                sel_hover_bg: Color::argb(255, 39, 75, 115),
-                cta_bg: Color::argb(255, 30, 58, 95),
+                sel_text: Color::argb(255, 255, 255, 255),
+                sel_hover_bg: Color::argb(255, 59, 130, 246),
+                cta_bg: Color::argb(255, 37, 99, 235),
                 cta_border: Color::argb(255, 96, 165, 250),
-                cta_text: Color::argb(255, 191, 219, 254), // #BFDBFE
-                cta_hover_bg: Color::argb(255, 39, 75, 115),
-                cta_pressed_bg: Color::argb(255, 51, 95, 143),
+                cta_text: Color::argb(255, 255, 255, 255),
+                cta_hover_bg: Color::argb(255, 59, 130, 246),
+                cta_pressed_bg: Color::argb(255, 29, 78, 216),
                 danger_hover_bg: Color::argb(255, 69, 10, 10), // #450A0A
                 danger_pressed_bg: Color::argb(255, 127, 29, 29),
                 danger_text: Color::argb(255, 252, 165, 165), // #FCA5A5
@@ -1928,25 +1963,25 @@ impl ThemePalette {
             // 侧栏/工具栏 < 卡片面 < 表格偶行；分组行逐级变浅；
             // 文字色同步加深保对比，不灰蒙蒙。深色主题不动。
             Self {
-                canvas_bg: Color::argb(255, 203, 213, 228),
-                sidebar_bg: Color::argb(255, 216, 225, 238),
-                surface_bg: Color::argb(255, 232, 238, 246),
-                header_bg: Color::argb(255, 198, 211, 230),
-                toolbar_bg: Color::argb(255, 219, 228, 240),
-                btn_bg: Color::argb(255, 211, 222, 237),
+                canvas_bg: Color::argb(255, 238, 241, 245),
+                sidebar_bg: Color::argb(255, 243, 244, 246),
+                surface_bg: Color::argb(255, 255, 255, 255),
+                header_bg: Color::argb(255, 229, 231, 235),
+                toolbar_bg: Color::argb(255, 249, 250, 251),
+                btn_bg: Color::argb(255, 255, 255, 255),
                 // 激活档浅蓝底 #DBEAFE（与普通底拉开，不再同色）
-                btn_active_bg: Color::argb(255, 219, 234, 254),
-                btn_hover_bg: Color::argb(255, 178, 200, 232),
-                btn_pressed_bg: Color::argb(255, 125, 165, 224),
-                sel_bg: Color::argb(255, 219, 234, 254), // #DBEAFE
-                sel_border: Color::argb(255, 147, 197, 253), // #93C5FD
-                sel_text: Color::argb(255, 29, 78, 216), // #1D4ED8
-                sel_hover_bg: Color::argb(255, 191, 219, 254), // #BFDBFE
-                cta_bg: Color::argb(255, 219, 234, 254), // #DBEAFE
+                btn_active_bg: Color::argb(255, 37, 99, 235),
+                btn_hover_bg: Color::argb(255, 224, 231, 255),
+                btn_pressed_bg: Color::argb(255, 59, 130, 246),
+                sel_bg: Color::argb(255, 37, 99, 235), // #2563EB 持久选中
+                sel_border: Color::argb(255, 29, 78, 216), // #1D4ED8
+                sel_text: Color::argb(255, 255, 255, 255), // 白字 on #2563EB
+                sel_hover_bg: Color::argb(255, 29, 78, 216), // #1D4ED8
+                cta_bg: Color::argb(255, 37, 99, 235), // #2563EB
                 cta_border: Color::argb(255, 37, 99, 235), // #2563EB
-                cta_text: Color::argb(255, 30, 64, 175), // #1E40AF
-                cta_hover_bg: Color::argb(255, 191, 219, 254),
-                cta_pressed_bg: Color::argb(255, 147, 197, 253),
+                cta_text: Color::argb(255, 255, 255, 255),
+                cta_hover_bg: Color::argb(255, 29, 78, 216),
+                cta_pressed_bg: Color::argb(255, 30, 64, 175),
                 danger_hover_bg: Color::argb(255, 254, 226, 226), // #FEE2E2
                 danger_pressed_bg: Color::argb(255, 254, 202, 202),
                 danger_text: Color::argb(255, 220, 38, 38), // #DC2626
@@ -1954,18 +1989,18 @@ impl ThemePalette {
                 amber_border: Color::argb(255, 245, 158, 11),
                 amber_text: Color::argb(255, 146, 64, 14),
                 list_hover_bg: Color::argb(255, 243, 244, 246), // #F3F4F6 极淡灰
-                row_even: Color::argb(255, 238, 243, 249),
-                row_odd: Color::argb(255, 226, 234, 245),
-                row_sel: Color::argb(255, 188, 213, 250),
+                row_even: Color::argb(255, 255, 255, 255),
+                row_odd: Color::argb(255, 249, 250, 251),
+                row_sel: Color::argb(255, 219, 234, 254),
                 sel_bar: Color::argb(255, 29, 78, 216),
-                grp0_bg: Color::argb(255, 192, 206, 228),
-                grp1_bg: Color::argb(255, 207, 219, 237),
-                grp2_bg: Color::argb(255, 220, 230, 243),
-                grid_line: Color::argb(255, 178, 192, 214),
-                border: Color::argb(255, 156, 174, 200),
-                text_pri: Color::argb(255, 17, 28, 45),
-                text_mut: Color::argb(255, 62, 78, 102),
-                text_acc: Color::argb(255, 23, 52, 150),
+                grp0_bg: Color::argb(255, 209, 213, 219),
+                grp1_bg: Color::argb(255, 229, 231, 235),
+                grp2_bg: Color::argb(255, 243, 244, 246),
+                grid_line: Color::argb(255, 209, 213, 219),
+                border: Color::argb(255, 209, 213, 219), // #D1D5DB,
+                text_pri: Color::argb(255, 17, 24, 39),  // #111827,
+                text_mut: Color::argb(255, 75, 85, 99),
+                text_acc: Color::argb(255, 29, 78, 216),
                 text_qty: Color::argb(255, 23, 64, 190),
                 warn: Color::argb(255, 154, 64, 4),
             }
@@ -1981,7 +2016,7 @@ impl ThemePalette {
 /// 不影响点击功能）。全应用 Button::new().resource_overrides(btn_feedback(&pal)) 统一挂此覆盖，
 /// 表格行透明按钮单独用半透明版（见 instant_select_row）。
 fn btn_feedback(pal: &ThemePalette) -> ResourceOverrides {
-    btn_feedback_variant(pal.btn_hover_bg, pal.btn_pressed_bg, pal.sel_bar, None)
+    btn_feedback_variant(pal.btn_hover_bg, pal.btn_pressed_bg, pal.border, None, None)
 }
 
 /// 选中/激活档反馈：常态 1px 选中边（ButtonBorderBrush 资源键，
@@ -1989,11 +2024,14 @@ fn btn_feedback(pal: &ThemePalette) -> ResourceOverrides {
 /// border_brush 方法，描边只能经资源覆盖，与 hover 同机制），
 /// hover 略深一档浅蓝、按下再深，松开恢复选中底。
 fn btn_feedback_sel(pal: &ThemePalette) -> ResourceOverrides {
+    // beta.3 根修：常态底也写进 ButtonBackground 资源键，
+    // 选中底不被模板常态/hover/pressed 资源冲回背景色
     btn_feedback_variant(
         pal.sel_hover_bg,
-        pal.btn_pressed_bg,
+        pal.cta_pressed_bg,
         pal.sel_border,
         Some(pal.sel_border),
+        Some(pal.sel_bg),
     )
 }
 
@@ -2005,6 +2043,7 @@ fn btn_feedback_cta(pal: &ThemePalette) -> ResourceOverrides {
         pal.cta_pressed_bg,
         pal.cta_border,
         Some(pal.cta_border),
+        Some(pal.cta_bg),
     )
 }
 
@@ -2017,6 +2056,7 @@ fn btn_feedback_danger(pal: &ThemePalette) -> ResourceOverrides {
         pal.danger_pressed_bg,
         pal.danger_text,
         None,
+        None,
     )
 }
 
@@ -2026,7 +2066,13 @@ fn btn_feedback_list(pal: &ThemePalette, selected: bool) -> ResourceOverrides {
     if selected {
         btn_feedback_sel(pal)
     } else {
-        btn_feedback_variant(pal.list_hover_bg, pal.sel_bg, pal.sel_border, None)
+        btn_feedback_variant(
+            pal.list_hover_bg,
+            pal.btn_pressed_bg,
+            pal.sel_border,
+            None,
+            None,
+        )
     }
 }
 
@@ -2035,15 +2081,16 @@ fn btn_feedback_variant(
     pressed: Color,
     border_state: Color,
     border_normal: Option<Color>,
+    bg_normal: Option<Color>,
 ) -> ResourceOverrides {
     // 每帧 view 重建 180+ 按钮：按反馈色缓存 ResourceOverrides
     // （内部 Rc，克隆廉价），主题切换颜色变化自动重建
     thread_local! {
         static CACHE: std::cell::RefCell<
-            Vec<((Color, Color, Color, Option<Color>), ResourceOverrides)>,
+            Vec<((Color, Color, Color, Option<Color>, Option<Color>), ResourceOverrides)>,
         > = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let key = (hover, pressed, border_state, border_normal);
+    let key = (hover, pressed, border_state, border_normal, bg_normal);
     if let Some(hit) = CACHE.with(|c| {
         c.borrow()
             .iter()
@@ -2061,6 +2108,13 @@ fn btn_feedback_variant(
         .set("SubtleButtonBackgroundPressed", pressed);
     if let Some(b) = border_normal {
         built = built.set("ButtonBorderBrush", b);
+    }
+    if let Some(bg) = bg_normal {
+        // 常态底锁定：模板 Normal 态取资源键时也保持选中/普通底，
+        // 不恢复成与背景同色（beta.2 选中看不清根源之一）
+        built = built
+            .set("ButtonBackground", bg)
+            .set("SubtleButtonBackground", bg);
     }
     CACHE.with(|c| c.borrow_mut().push((key, built.clone())));
     built
@@ -2515,6 +2569,8 @@ struct GcspApp {
     seg_manual_type: u8,
     /// 人工扣减来源键草稿（如 GZ1/C1515，防双扣精确判定）
     seg_manual_source_input: String,
+    seg_edit_expanded: bool,
+    seg_cred_expanded: bool,
     seg_height_input: String,
     seg_edit_key: Option<(usize, String)>,
     /// 画布定位范围（闭合环/图层/全图），None=主体范围自动缩放
@@ -4017,6 +4073,12 @@ impl GcspApp {
         let row = &mut self.doc.rows[idx];
         if let Some(s) = &mut row.seg {
             s.confirmed = now;
+            s.updated_at = local_now_string();
+            s.verified_at = if now {
+                local_now_string()
+            } else {
+                String::new()
+            };
         }
         if !row.locked && !row.manual_override {
             row.review_status = if now {
@@ -4270,7 +4332,7 @@ impl GcspApp {
             self.cad_view_changed();
             self.rerender_cad_preview();
             self.status_text = format!(
-                "已在图纸中圈出{}（粗红线+中点标签{}；平移/缩放/切图幅保持高亮，点「清高亮」清除；右栏「选中」页可改人工扣减/高度/确认/拆分）",
+                "已在图纸中圈出{}（青绿粗线+铭牌{}；平移/缩放/切图幅保持高亮，点「清高亮」清除；右栏「选中」页可改人工扣减/高度/确认/拆分）",
                 seg_summary_text(&seg),
                 seg_canvas_label(&seg)
             );
@@ -5210,7 +5272,17 @@ impl GcspApp {
                     vec![HighlightSegment {
                         a: seg.a.unwrap(),
                         b: seg.b.unwrap(),
-                        label: seg_canvas_label(seg),
+                        label: seg_canvas_label_qty(
+                            seg,
+                            self.doc
+                                .rows
+                                .iter()
+                                .position(|r| {
+                                    r.seg.as_ref().map(|sg| sg.id.as_str()) == Some(seg.id.as_str())
+                                })
+                                .and_then(|i| self.cached_evals.get(i))
+                                .and_then(|e| e.expr_value.clone().ok()),
+                        ),
                     }]
                 }
                 _ => Vec::new(),
@@ -7283,6 +7355,27 @@ impl GcspApp {
                             .unwrap_or_default(),
                         opening_deduction_completeness: Default::default(),
                         split_parent: seg_split_parents.get(&sid).cloned().unwrap_or_default(),
+                        rule_version: harvested_segs
+                            .iter()
+                            .find(|sg| sg.id == sid)
+                            .map(|sg| sg.rule_version.clone())
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| "v1".into()),
+                        param_snapshot: harvested_segs
+                            .iter()
+                            .find(|sg| sg.id == sid)
+                            .map(|sg| sg.param_snapshot.clone())
+                            .unwrap_or_default(),
+                        updated_at: harvested_segs
+                            .iter()
+                            .find(|sg| sg.id == sid)
+                            .map(|sg| sg.updated_at.clone())
+                            .unwrap_or_default(),
+                        verified_at: harvested_segs
+                            .iter()
+                            .find(|sg| sg.id == sid)
+                            .map(|sg| sg.verified_at.clone())
+                            .unwrap_or_default(),
                     });
                     if w.confirmed && !row.locked && !row.manual_override {
                         row.review_status = ReviewStatus::Verified;
@@ -7820,6 +7913,8 @@ impl Component for GcspApp {
             seg_manual_m3_input: String::new(),
             seg_manual_note_input: String::new(),
             seg_manual_type: 2,
+            seg_edit_expanded: false,
+            seg_cred_expanded: false,
             seg_manual_source_input: String::new(),
             seg_height_input: String::new(),
             seg_edit_key: None,
@@ -9078,6 +9173,8 @@ impl Component for GcspApp {
             },
             AppMsg::ClearSegHeight => self.apply_seg_height(None),
             AppMsg::ToggleSegConfirmed => self.toggle_seg_confirmed(),
+            AppMsg::ToggleSegEditExpanded => self.seg_edit_expanded = !self.seg_edit_expanded,
+            AppMsg::ToggleSegCredExpanded => self.seg_cred_expanded = !self.seg_cred_expanded,
             AppMsg::SplitSegMidpoint => self.split_selected_segment(),
             AppMsg::OpenDraftDir => {
                 let dir = std::env::temp_dir().join("squirrel_qty");
@@ -12099,13 +12196,13 @@ impl Component for GcspApp {
             let items: Vec<View> = if self.show_new_menu {
                 vec![
                     TextBlock::new().text("新建：").foreground(fg_mut.clone()).font_size(12.0).vertical_alignment(VerticalAlignment::Center).into(),
-                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("自定义新建（选分部）", pal.text_acc)).on_click(context.message(AppMsg::ToggleNewProjBar)).into(),
+                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("自定义新建（选分部）", pal.sel_text)).on_click(context.message(AppMsg::ToggleNewProjBar)).into(),
                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("新建空白", pal.text_pri)).on_click(context.message(AppMsg::NewBlankProject)).into(),
                 ]
             } else {
                 vec![
                     TextBlock::new().text("打开：").foreground(fg_mut.clone()).font_size(12.0).vertical_alignment(VerticalAlignment::Center).into(),
-                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("打开工程 (.gcsp)", pal.text_acc)).on_click(context.message(AppMsg::PickOpenProject)).into(),
+                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("打开工程 (.gcsp)", pal.sel_text)).on_click(context.message(AppMsg::PickOpenProject)).into(),
                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("打开示例", pal.text_pri)).on_click(context.message(AppMsg::OpenSampleProject)).into(),
                 ]
             };
@@ -12117,7 +12214,7 @@ impl Component for GcspApp {
             let sel_cnt = self.new_proj_divs.iter().filter(|&&b| b).count();
             let div_btns: Vec<View> = DIVISION_OPTIONS.iter().enumerate().map(|(i, (label, _))| {
                 let checked = self.new_proj_divs[i];
-                Button::new().resource_overrides(if checked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if checked { pal.sel_bg } else { pal.btn_bg }))
+                Button::new().resource_overrides(if checked { btn_feedback_sel(&pal) } else { if checked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if checked { pal.sel_bg } else { pal.btn_bg }))
                     .content(btn_txt(&check_label(checked, label), if checked { pal.sel_text } else { pal.text_pri }))
                     .on_click(context.message(AppMsg::ToggleNewDiv(i))).into()
             }).collect();
@@ -12136,7 +12233,7 @@ impl Component for GcspApp {
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("装修", pal.text_pri)).on_click(context.message(AppMsg::ApplyNewPreset([false, false, false, false, false, false, true, true, false]))),
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("钢筋", pal.text_pri)).on_click(context.message(AppMsg::ApplyNewPreset([false, false, false, false, false, false, false, false, true]))),
                         )),
-                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("确认创建({sel_cnt}分部)"), pal.text_acc)).on_click(context.message(AppMsg::ConfirmCreateProject)).grid_column(4),
+                        Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("确认创建({sel_cnt}分部)"), pal.sel_text)).on_click(context.message(AppMsg::ConfirmCreateProject)).grid_column(4),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("取消", pal.text_pri)).on_click(context.message(AppMsg::ToggleNewProjBar)).grid_column(5),
                     )),
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children(div_btns),
@@ -12564,7 +12661,7 @@ impl Component for GcspApp {
                         .children((
                             Button::new().resource_overrides(btn_feedback(&pal))
                                 .background(Brush::Solid(pal.btn_active_bg))
-                                .content(btn_txt("创建手动量测图纸", pal.text_acc))
+                                .content(btn_txt_bold("创建手动量测图纸", pal.sel_text))
                                 .on_click(context.message(AppMsg::CreateManualSheet)),
                             Button::new().resource_overrides(btn_feedback(&pal))
                                 .background(Brush::Solid(pal.btn_bg))
@@ -12588,7 +12685,7 @@ impl Component for GcspApp {
                 let filter_btns: Vec<View> = [RowStatusFilter::All, RowStatusFilter::Pending, RowStatusFilter::ManualOverride, RowStatusFilter::Error]
                     .into_iter().map(|f| {
                         let active = self.row_status_filter == f;
-                        Button::new().resource_overrides(if active { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if active { pal.sel_bg } else { pal.btn_bg }))
+                        Button::new().resource_overrides(if active { btn_feedback_sel(&pal) } else { if active { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if active { pal.sel_bg } else { pal.btn_bg }))
                             .content(btn_txt(f.label(), if active { pal.sel_text } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::SetRowStatusFilter(f))).into()
                     }).collect();
@@ -12619,7 +12716,7 @@ impl Component for GcspApp {
                                         "{}{pname}={pval}{punit}",
                                         if exists { "✓" } else { "+" }
                                     ),
-                                    if exists { pal.text_acc } else { pal.text_pri },
+                                    if exists { pal.sel_text } else { pal.text_pri },
                                 ))
                                 .on_click(context.message(AppMsg::AddProjectParam(pi)))
                                 .into(),
@@ -12753,14 +12850,14 @@ impl Component for GcspApp {
                     pal.toolbar_bg, pal.border, Thickness::new(8.0, 5.0, 8.0, 5.0), 8.0,
                     StackPanel::new().spacing(4.0).children((
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
-                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("+明细", pal.text_acc)).on_click(context.message(AppMsg::AddItemRow)),
+                        Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("+明细", pal.sel_text)).on_click(context.message(AppMsg::AddItemRow)),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+分部", pal.text_pri)).on_click(context.message(AppMsg::AddGroupRow)),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("复制", pal.text_pri)).on_click(context.message(AppMsg::DuplicateSelectedRow)),
                         Button::new().resource_overrides(btn_feedback_danger(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除", pal.danger_text)).on_click(context.message(AppMsg::DeleteSelectedRow)),
-                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.show_more_buttons { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.show_more_buttons { "收起更多" } else { "更多 ▾" }, pal.text_pri)).on_click(context.message(AppMsg::ToggleMoreButtons)),
-                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if self.check_ran && self.check_issues.is_empty() { "公式检查 ✓" } else if self.check_ran { "公式检查 ⚠" } else { "公式检查" }, pal.text_acc)).on_click(context.message(AppMsg::RunFormulaCheck)),
+                        Button::new().resource_overrides(if self.show_more_buttons { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.show_more_buttons { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.show_more_buttons { "收起更多" } else { "更多 ▾" }, if self.show_more_buttons { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleMoreButtons)),
+                        Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(if self.check_ran && self.check_issues.is_empty() { "公式检查 ✓" } else if self.check_ran { "公式检查 ⚠" } else { "公式检查" }, pal.sel_text)).on_click(context.message(AppMsg::RunFormulaCheck)),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("本分部全部标为已核对", pal.text_pri)).on_click(context.message(AppMsg::VerifyCurrentDivision)),
-                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.show_params { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(&format!("工程参数({})", self.doc.parameters.len()), if self.show_params { pal.text_acc } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleParamsPanel)),
+                        Button::new().resource_overrides(if self.show_params { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.show_params { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(&format!("工程参数({})", self.doc.parameters.len()), if self.show_params { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleParamsPanel)),
                         // beta.35 操作与搜索合一行
                         themed_text_box(&pal).placeholder_text("搜索名称/公式/来源…").text(self.row_search.as_str())
                             .on_text_changed(context.callback(msg_row_search)).width(190.0),
@@ -12780,9 +12877,9 @@ impl Component for GcspApp {
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("[注释]", pal.text_acc)).on_click(context.message(AppMsg::AppendFormulaToken("[注释]"))),
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("()", pal.text_acc)).on_click(context.message(AppMsg::AppendFormulaToken("()"))),
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("保存为模板", pal.text_pri)).on_click(context.message(AppMsg::SaveCurrentFormulaAsTemplate)),
-                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.settings.show_ref_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_ref_col { "引用列✓" } else { "引用列" }, if self.settings.show_ref_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(0))),
-                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.settings.show_source_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_source_col { "来源列✓" } else { "来源列" }, if self.settings.show_source_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(1))),
-                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.settings.show_note_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_note_col { "备注列✓" } else { "备注列" }, if self.settings.show_note_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(2))),
+                            Button::new().resource_overrides(if self.settings.show_ref_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_ref_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_ref_col { "引用列✓" } else { "引用列" }, if self.settings.show_ref_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(0))),
+                            Button::new().resource_overrides(if self.settings.show_source_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_source_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_source_col { "来源列✓" } else { "来源列" }, if self.settings.show_source_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(1))),
+                            Button::new().resource_overrides(if self.settings.show_note_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_note_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_note_col { "备注列✓" } else { "备注列" }, if self.settings.show_note_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(2))),
                         )))
                     } else { <Grid as Into<View>>::into(Grid::new()) },
                     params_panel,
@@ -12793,7 +12890,7 @@ impl Component for GcspApp {
                 let sel_code = self.selected_row_idx.and_then(|i| evals.get(i)).map(|e| e.tree_code.as_str()).unwrap_or("--");
                 let has_source = sel_row_ref.is_some_and(|r| r.source_measurement_id.is_some() || r.seg.is_some());
                 let locate_btn: View = if has_source {
-                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("在图纸中定位", pal.text_acc)).on_click(context.message(AppMsg::LocateSelectedSource)).into()
+                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("在图纸中定位", pal.sel_text)).on_click(context.message(AppMsg::LocateSelectedSource)).into()
                 } else { TextBlock::new().text("").into() };
 
                 let sel_idx_for_status = self.selected_row_idx.unwrap_or(usize::MAX);
@@ -12807,12 +12904,12 @@ impl Component for GcspApp {
                         ];
                         for st in [ReviewStatus::Pending, ReviewStatus::Verified, ReviewStatus::ManualOverride, ReviewStatus::FormulaOnly] {
                             let active = r.review_status == st;
-                            btns.push(Button::new().resource_overrides(if active { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if active { pal.sel_bg } else { pal.btn_bg }))
+                            btns.push(Button::new().resource_overrides(if active { btn_feedback_sel(&pal) } else { if active { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if active { pal.sel_bg } else { pal.btn_bg }))
                                 .content(btn_txt_small(st.label(), if active { pal.sel_text } else { pal.text_pri }))
                                 .on_click(context.message(AppMsg::SetRowReviewStatus(sel_idx_for_status, st))).into());
                         }
-                        btns.push(Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if r.locked { pal.btn_active_bg } else { pal.btn_bg }))
-                            .content(btn_txt_small(if r.locked { "解锁" } else { "锁定" }, if r.locked { pal.text_acc } else { pal.text_pri }))
+                        btns.push(Button::new().resource_overrides(if r.locked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if r.locked { pal.btn_active_bg } else { pal.btn_bg }))
+                            .content(btn_txt_small(if r.locked { "解锁" } else { "锁定" }, if r.locked { pal.sel_text } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::ToggleRowLocked(sel_idx_for_status))).into());
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(btns).into()
                     }
@@ -12944,7 +13041,7 @@ impl Component for GcspApp {
                             .accepts_return(false)
                             .height(fx_h).min_height(fx_h).max_height(fx_h)
                             .on_text_changed(context.callback(msg_edit_formula)).grid_column(1),
-                        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).grid_column(2).children(( locate_btn, if fx_long { Button::new().resource_overrides(if self.fx_expanded { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.fx_expanded { pal.sel_bg } else { pal.btn_bg })).content(btn_txt(if self.fx_expanded { "⌃ 收起" } else { "⌄ 展开全文" }, if self.fx_expanded { pal.sel_text } else { pal.text_acc })).on_click(context.message(AppMsg::ToggleFxExpand)).into() } else { <Grid as Into<View>>::into(Grid::new()) }, )),
+                        StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).grid_column(2).children(( locate_btn, if fx_long { Button::new().resource_overrides(if self.fx_expanded { btn_feedback_sel(&pal) } else { if self.fx_expanded { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if self.fx_expanded { pal.sel_bg } else { pal.btn_bg })).content(btn_txt(if self.fx_expanded { "⌃ 收起" } else { "⌄ 展开全文" }, if self.fx_expanded { pal.sel_text } else { pal.text_acc })).on_click(context.message(AppMsg::ToggleFxExpand)).into() } else { <Grid as Into<View>>::into(Grid::new()) }, )),
                         TextBlock::new().text(self.fx_status_text()).foreground(if sel_row_ref.map(|r| r.manual_override).unwrap_or(false) { Brush::Solid(pal.warn) } else { fg_acc.clone() }).font_size(12.5).vertical_alignment(VerticalAlignment::Center).grid_column(3),
                     )),
                     code_row,
@@ -13563,7 +13660,7 @@ impl Component for GcspApp {
                             format!("检查结果：{errs} 个错误、{warns} 个警告")
                         }).foreground(if errs > 0 { Brush::Solid(pal.warn) } else { fg_acc.clone() })
                             .font_size(13.0).vertical_alignment(VerticalAlignment::Center),
-                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("重新检查", pal.text_acc))
+                        Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("重新检查", pal.sel_text))
                             .on_click(context.message(AppMsg::RunFormulaCheck)),
                     )).into(),
                 ];
@@ -13603,7 +13700,7 @@ impl Component for GcspApp {
                                         .content(btn_txt("导出 PDF 计算书", pal.text_pri)).on_click(context.message(AppMsg::PickExportPdf)),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt("导出诊断包", pal.text_pri)).on_click(context.message(AppMsg::ExportDiagnostics)),
-                                    Button::new().resource_overrides(if self.is_dirty { btn_feedback_cta(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.is_dirty { pal.cta_bg } else { pal.btn_bg })).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
+                                    Button::new().resource_overrides(if self.is_dirty { btn_feedback_cta(&pal) } else { if self.is_dirty { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if self.is_dirty { pal.cta_bg } else { pal.btn_bg })).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(if self.is_dirty { btn_txt_bold("保存工程 *", pal.cta_text) } else { btn_txt("保存工程", pal.text_pri) }).on_click(context.message(AppMsg::SaveProject)),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt("另存为 .gcsp", pal.text_pri)).on_click(context.message(AppMsg::PickSaveProject)),
@@ -13653,7 +13750,7 @@ impl Component for GcspApp {
                         items.push(TextBlock::new().text(format!("单位 {}（来源 {}，scale={}）{}；原始实体 {} 几何线 {} 闭合环 {} 图块 {} 文字 {} 忽略辅助层 {}", cad.unit_label, cad.unit_source.label(), cad.scale, if cad.unit_source==gcsp_cad::UnitSource::Inferred{" ⚠推断待确认"}else{""}, cad.raw_entity_count, dg.geometry_count, dg.closed_count, dg.block_count, dg.text_count, dg.ignored_layer_count)).foreground(fg_pri.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
                         for w in scale_sanity_warnings(cad) { items.push(TextBlock::new().text(format!("⚠ {w}")).foreground(Brush::Solid(pal.warn)).font_size(11.5).text_wrapping(TextWrapping::Wrap).into()); }
                         if let Some(w)=&diag_warn { items.push(TextBlock::new().text(w.as_str()).foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into()); }
-                        items.push(Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("导出诊断", pal.text_acc)).on_click(context.message(AppMsg::ExportDiagnostics)).into());
+                        items.push(Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("导出诊断", pal.sel_text)).on_click(context.message(AppMsg::ExportDiagnostics)).into());
                         round_card(pal.grp1_bg, pal.warn, Thickness::new(10.0,7.0,10.0,7.0), 8.0,
                             ScrollViewer::new().max_height(240.0).content(StackPanel::new().spacing(3.0).children(items))).into()
                     } else { <Grid as Into<View>>::into(Grid::new()) };
@@ -13733,7 +13830,7 @@ impl Component for GcspApp {
                             .on_click(context.message(AppMsg::ToggleDiagBanner)).into());
                         chips.push(Button::new().resource_overrides(btn_feedback(&pal))
                             .background(Brush::Solid(if self.cad_help_expanded { pal.btn_active_bg } else { pal.btn_bg }))
-                            .content(btn_txt("说明", if self.cad_help_expanded { pal.text_acc } else { pal.text_pri }))
+                            .content(btn_txt("说明", if self.cad_help_expanded { pal.sel_text } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::ToggleCadHelp)).into());
                         if !sel_tip.is_empty() || !hover_tip.is_empty() {
                             chips.push(TextBlock::new().text(format!("{sel_tip}{hover_tip}"))
@@ -13887,8 +13984,8 @@ impl Component for GcspApp {
                                     TextBlock::new().text("—").foreground(fg_mut.clone()).font_size(12.0).grid_column(1),
                                     TextBlock::new().text(format!("{whole_h}")).foreground(if confirmed { fg_pri.clone() } else { Brush::Solid(red) }).font_size(12.0).grid_column(2),
                                     TextBlock::new().text("1（默认）").foreground(fg_mut.clone()).font_size(12.0).grid_column(3),
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if confirmed { pal.btn_bg } else { pal.btn_active_bg }))
-                                        .content(btn_txt_small(if confirmed { "✓层高已确认" } else { "未确认层高，点此确认" }, if confirmed { pal.text_pri } else { pal.text_acc }))
+                                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(if confirmed { pal.btn_bg } else { pal.btn_active_bg }))
+                                        .content(btn_txt_small(if confirmed { "✓层高已确认" } else { "未确认层高，点此确认" }, if confirmed { pal.text_pri } else { pal.sel_text }))
                                         .on_click(context.message(AppMsg::ConfirmWholeStoreyHeight)).grid_column(4),
                                 )).into());
                         }
@@ -13907,7 +14004,7 @@ impl Component for GcspApp {
                             };
                             let name_btn = Button::new().resource_overrides(btn_feedback(&pal))
                                 .background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
-                                .content(btn_txt_small(&sc.name, if active { pal.text_acc } else { pal.text_pri }))
+                                .content(btn_txt_small(&sc.name, if active { pal.sel_text } else { pal.text_pri }))
                                 .on_click(context.message(AppMsg::SelectSheetScope(Some(i)))).grid_column(0);
                             if active {
                                 rows.push(Grid::new().columns([GridLength::Pixel(150.0), GridLength::Pixel(110.0), GridLength::Pixel(110.0), GridLength::Pixel(80.0), GridLength::Star(1.0)])
@@ -13954,8 +14051,8 @@ impl Component for GcspApp {
                                 .columns([GridLength::Auto, GridLength::Auto, GridLength::Pixel(84.0), GridLength::Auto, GridLength::Auto, GridLength::Pixel(110.0), GridLength::Auto])
                                 .column_spacing(5.0)
                                 .children((
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.calib_active { pal.btn_active_bg } else { pal.btn_bg }))
-                                        .content(btn_txt(if self.calib_active { "两点校准中(点两端)" } else { "两点校准" }, if self.calib_active { pal.text_acc } else { pal.text_pri }))
+                                    Button::new().resource_overrides(if self.calib_active { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.calib_active { pal.btn_active_bg } else { pal.btn_bg }))
+                                        .content(btn_txt(if self.calib_active { "两点校准中(点两端)" } else { "两点校准" }, if self.calib_active { pal.sel_text } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::ToggleCalib)).grid_column(0),
                                     TextBlock::new().text(match self.calib_raw_dist {
                                         Some(raw) => format!("两点 {raw:.2} 单位 ="),
@@ -13963,8 +14060,8 @@ impl Component for GcspApp {
                                     }).foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(1),
                                     themed_text_box(&pal).placeholder_text("米，如3.6").text(self.calib_meters_input.as_str())
                                         .on_text_changed(context.callback(msg_calib_meters)).grid_column(2),
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg))
-                                        .content(btn_txt("应用校准", pal.text_acc))
+                                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg))
+                                        .content(btn_txt_bold("应用校准", pal.sel_text))
                                         .on_click(context.message(AppMsg::ApplyCalib)).grid_column(3),
                                     TextBlock::new().text("或手动比例").foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center).grid_column(4),
                                     themed_text_box(&pal).placeholder_text("米/单位，如0.001").text(self.manual_scale_input.as_str())
@@ -14130,7 +14227,7 @@ impl Component for GcspApp {
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
                                 TextBlock::new().text(format!("图层指认（{} 条，点类别按钮循环修正）", self.layer_assignments.len()))
                                     .foreground(fg_acc.clone()).font_size(12.5).vertical_alignment(VerticalAlignment::Center),
-                                Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("确认指认", pal.text_acc))
+                                Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("确认指认", pal.sel_text))
                                     .on_click(context.message(AppMsg::ConfirmLayerAssign)),
                                 Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("关闭", pal.text_pri))
                                     .on_click(context.message(AppMsg::CloseLayerAssign)),
@@ -14141,9 +14238,9 @@ impl Component for GcspApp {
                         ];
                         for (ai, a) in self.layer_assignments.iter().take(120).enumerate() {
                             items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                                Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg))
+                                Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg))
                                     .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
-                                    .content(btn_txt_small(a.kind.label(), pal.text_acc))
+                                    .content(btn_txt_small(a.kind.label(), pal.sel_text))
                                     .on_click(context.message(AppMsg::CycleAssignKind(ai))),
                                 TextBlock::new()
                                     .text(format!("{}[{}]{}", if a.is_block { "图块 " } else { "图层 " }, a.name, if a.confirmed { "（已确认）" } else { "" }))
@@ -14247,8 +14344,8 @@ impl Component for GcspApp {
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                         .content(btn_txt_small(if open { "▾" } else { "▸" }, pal.text_pri))
                                         .on_click(context.message(AppMsg::ToggleGeoGroup(key.clone()))),
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
-                                        .content(btn_txt_small(tri, if g_checked > 0 { pal.text_acc } else { pal.text_pri }))
+                                    Button::new().resource_overrides(if g_checked > 0 { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                        .content(btn_txt_small(tri, if g_checked > 0 { pal.sel_text } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetGeoGroupChecked(key.clone()))),
                                     TextBlock::new().text(format!("{}{susp_tag} 共{} 已勾{} 置信{:.0}-{:.0}%{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
                                         if low > 0 { format!("（低置信{low}）") } else { String::new() }))
@@ -14269,13 +14366,13 @@ impl Component for GcspApp {
                                         let detail: String = format!("{} · {:.0}% · {}",
                                             size_txt, cand.confidence * 100.0, short_layer_name(&cand.layer));
                                         items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
+                                            Button::new().resource_overrides(if checked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
                                                 .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                                 .content(btn_txt_small(if checked { "✓" } else { "○" }, if checked { pal.sel_text } else { pal.text_pri }))
                                                 .on_click(context.message(AppMsg::ToggleGeoChecked(ai))),
-                                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.geo_selected == Some(ai) { pal.btn_active_bg } else { pal.btn_bg }))
+                                            Button::new().resource_overrides(if self.geo_selected == Some(ai) { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.geo_selected == Some(ai) { pal.btn_active_bg } else { pal.btn_bg }))
                                                 .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
-                                                .content(btn_txt_small(&format!("定位#{}", ai + 1), if self.geo_selected == Some(ai) { pal.text_acc } else { pal.text_pri }))
+                                                .content(btn_txt_small(&format!("定位#{}", ai + 1), if self.geo_selected == Some(ai) { pal.sel_text } else { pal.text_pri }))
                                                 .on_click(context.message(AppMsg::LocateGeoCandidate(ai))),
                                             TextBlock::new().text(detail)
                                                 .foreground(if checked { fg_pri.clone() } else { fg_mut.clone() })
@@ -14293,7 +14390,7 @@ impl Component for GcspApp {
                         if !self.geo_candidates.is_empty() {
                             items.push(Button::new().resource_overrides(btn_feedback(&pal)).horizontal_alignment(HorizontalAlignment::Stretch)
                                 .background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
-                                .content(btn_txt(&format!("确认按类型生成计算行（{n_checked} 条）"), pal.text_acc))
+                                .content(btn_txt(&format!("确认按类型生成计算行（{n_checked} 条）"), pal.sel_text))
                                 .on_click(context.message(AppMsg::ConfirmGenerateGeoRows)).into());
                             items.push(TextBlock::new()
                                 .text(format!(
@@ -14352,8 +14449,8 @@ impl Component for GcspApp {
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                         .content(btn_txt_small(if open { "▾" } else { "▸" }, pal.text_pri))
                                         .on_click(context.message(AppMsg::ToggleRebarGroup(key.clone()))),
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
-                                        .content(btn_txt_small(tri, if g_checked > 0 { pal.text_acc } else { pal.text_pri }))
+                                    Button::new().resource_overrides(if g_checked > 0 { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                                        .content(btn_txt_small(tri, if g_checked > 0 { pal.sel_text } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetRebarGroupChecked(key.clone()))),
                                     TextBlock::new().text(format!("{} 共{} 已勾{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked))
                                         .foreground(fg_acc.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
@@ -14378,13 +14475,13 @@ impl Component for GcspApp {
                                         detail.push(format!("置信度 {:.0}%", rebar_confidence_pct(ann.confidence)));
                                         detail.push(short_layer_name(&ann.layer).to_string());
                                         items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
+                                            Button::new().resource_overrides(if checked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if checked { pal.btn_active_bg } else { pal.btn_bg }))
                                                 .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                                 .content(btn_txt_small(if checked { "✓" } else { "○" }, if checked { pal.sel_text } else { pal.text_pri }))
                                                 .on_click(context.message(AppMsg::ToggleRebarChecked(ai))),
-                                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.rebar_selected == Some(ai) { pal.btn_active_bg } else { pal.btn_bg }))
+                                            Button::new().resource_overrides(if self.rebar_selected == Some(ai) { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.rebar_selected == Some(ai) { pal.btn_active_bg } else { pal.btn_bg }))
                                                 .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
-                                                .content(btn_txt_small(&format!("定位#{}", ai + 1), if self.rebar_selected == Some(ai) { pal.text_acc } else { pal.text_pri }))
+                                                .content(btn_txt_small(&format!("定位#{}", ai + 1), if self.rebar_selected == Some(ai) { pal.sel_text } else { pal.text_pri }))
                                                 .on_click(context.message(AppMsg::LocateRebarAnnotation(ai))),
                                             TextBlock::new().text(detail.join(" · "))
                                                 .foreground(if checked { fg_pri.clone() } else { fg_mut.clone() })
@@ -14402,7 +14499,7 @@ impl Component for GcspApp {
                         if !self.rebar_annotations.is_empty() {
                             items.push(Button::new().resource_overrides(btn_feedback(&pal)).horizontal_alignment(HorizontalAlignment::Stretch)
                                 .background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
-                                .content(btn_txt(&format!("确认生成钢筋行（{n_checked} 条）"), pal.text_acc))
+                                .content(btn_txt(&format!("确认生成钢筋行（{n_checked} 条）"), pal.sel_text))
                                 .on_click(context.message(AppMsg::ConfirmGenerateRebarRows)).into());
                             items.push(TextBlock::new()
                                 .text("生成公式中单根长度/构件长度为占位 1m，必须人工确认修改；重复生成自动替换旧 [平法识别] 行")
@@ -14439,10 +14536,9 @@ impl Component for GcspApp {
                     // 核对：L/H/T/来源/算式/标记 + 人工扣减/逐段
                     // 高度/确认/中点拆分；未关联段几何明示。
                     if self.cad_side_tab == CadSideTab::Selected {
-                        let seg_row = self
-                            .selected_row_idx
-                            .and_then(|i| self.doc.rows.get(i))
-                            .filter(|r| r.seg.is_some());
+                        let seg_row = self.selected_row_idx.and_then(|i| {
+                            self.doc.rows.get(i).filter(|r| r.seg.is_some()).map(|r| (i, r))
+                        });
                         let mut items: Vec<View> = vec![
                             TextBlock::new()
                                 .text("② 逐笔墙段")
@@ -14451,8 +14547,29 @@ impl Component for GcspApp {
                                 .into(),
                         ];
                         match seg_row {
-                            Some(row) => {
+                            Some((seg_idx, row)) => {
                                 let seg = row.seg.as_ref().unwrap();
+                                // beta.3 段卡头：标题+状态灯→大号结果→L/H/T三列小卡→算式
+                                let seg_qty = self.cached_evals.get(seg_idx)
+                                    .and_then(|e| e.expr_value.clone().ok())
+                                    .map(|v| format!("{v:.3} {}", row.unit))
+                                    .unwrap_or_else(|| "—".into());
+                                items.push(TextBlock::new()
+                                    .text(format!("{} {} {}", if seg.confirmed { "🟢" } else { "🔴" }, seg.id, if seg.confirmed { "已确认" } else { "待核对" }))
+                                    .foreground(fg_pri.clone()).font_size(13.0).into());
+                                items.push(TextBlock::new().text(seg_qty)
+                                    .foreground(Brush::Solid(pal.text_qty)).font_size(20.0).into());
+                                {
+                                    let h_txt = seg.height_m.map(|h| format!("{h:.2}m逐段")).unwrap_or_else(|| "组净高".into());
+                                    let cards: Vec<View> = [
+                                        format!("L 净长\n{:.2}m", seg.length_m),
+                                        format!("H 高度\n{h_txt}"),
+                                        format!("T 墙厚\n{}mm", (seg.thickness_m*1000.0).round() as i64),
+                                    ].into_iter().map(|t| round_card(pal.grp2_bg, pal.border, Thickness::uniform(6.0), 6.0,
+                                        TextBlock::new().text(t).foreground(fg_pri.clone()).font_size(11.5)).into()).collect();
+                                    items.push(Grid::new().columns([GridLength::Star(1.0),GridLength::Star(1.0),GridLength::Star(1.0)])
+                                        .column_spacing(4.0).children(cards).into());
+                                }
                                 items.push(
                                     TextBlock::new()
                                         .text(seg_summary_text(seg))
@@ -14527,6 +14644,45 @@ impl Component for GcspApp {
                                             .into(),
                                     );
                                 }
+                                // beta.3 洞口扣减显式条
+                                {
+                                    let openings: Vec<_> = seg.auto_deductions.iter()
+                                        .filter(|d| d.source_key.contains("opening") || d.source_keys.iter().any(|k| !k.is_empty()))
+                                        .collect();
+                                    let open_total: f64 = seg.auto_deductions.iter()
+                                        .filter(|d| d.source_key.contains("opening")).map(|d| d.amount_m3).sum();
+                                    if open_total <= 1e-9 {
+                                        items.push(round_card(pal.grp2_bg, pal.border, Thickness::new(8.0,5.0,8.0,5.0), 6.0,
+                                            TextBlock::new().text("✓ 无挂载门窗洞口，自动扣减 0.000 m³（本段未挂载洞口；若图上有门窗未识别，请人工扣减并注明）")
+                                            .foreground(fg_pri.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap)).into());
+                                    } else {
+                                        let detail = openings.iter().map(|d| format!("{} −{:.3}m³", if d.source_keys.is_empty() { seg.id.clone() } else { d.source_keys.join("/") }, d.amount_m3)).collect::<Vec<_>>().join("；");
+                                        items.push(TextBlock::new().text(format!("洞口扣减 {open_total:.3}m³：{detail}"))
+                                            .foreground(fg_pri.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
+                                    }
+                                }
+                                // beta.3 同段关联行（同 seg.id 非当前行，如抹灰）
+                                {
+                                    let related: Vec<(usize,String)> = self.doc.rows.iter().enumerate()
+                                        .filter(|(i,r)| *i != seg_idx && r.seg.as_ref().map(|sg| sg.id.as_str()) == Some(seg.id.as_str()))
+                                        .map(|(i,r)| (i, r.name.clone())).collect();
+                                    if !related.is_empty() {
+                                        items.push(TextBlock::new().text("同段关联行（点击跳转）").foreground(fg_acc.clone()).font_size(11.5).into());
+                                        for (ri, rname) in related {
+                                            items.push(Button::new().resource_overrides(btn_feedback(&pal))
+                                                .background(Brush::Solid(pal.btn_bg))
+                                                .content(btn_txt_small(&rname, pal.text_acc))
+                                                .on_click(context.message(AppMsg::SelectRow(ri))).into());
+                                        }
+                                    }
+                                }
+                                // beta.3 调整此段折叠：已有人工扣减/逐段高自动展开
+                                let seg_edit_open = self.seg_edit_expanded || seg.manual_deduction_m3 > 1e-9 || seg.height_m.is_some();
+                                items.push(Button::new().resource_overrides(if seg_edit_open { btn_feedback_sel(&pal) } else { btn_feedback(&pal) })
+                                    .background(Brush::Solid(if seg_edit_open { pal.sel_bg } else { pal.btn_bg }))
+                                    .content(btn_txt_small(if seg_edit_open { "▾ 调整此段" } else { "▸ 调整此段" }, if seg_edit_open { pal.sel_text } else { pal.text_pri }))
+                                    .on_click(context.message(AppMsg::ToggleSegEditExpanded)).into());
+                                if seg_edit_open {
                                 // 人工扣减：类型选择 + 宽×高×墙厚 或 直接 m³ + 说明
                                 items.push(
                                     TextBlock::new()
@@ -14796,6 +14952,7 @@ impl Component for GcspApp {
                                         ))
                                         .into(),
                                 );
+                                }
                                 items.push(
                                     StackPanel::new()
                                         .orientation(Orientation::Horizontal)
@@ -14841,6 +14998,19 @@ impl Component for GcspApp {
                                         ))
                                         .into(),
                                 );
+                                items.push(Button::new().resource_overrides(btn_feedback(&pal))
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .content(btn_txt_small(if self.seg_cred_expanded { "▾ 数据凭证" } else { "▸ 数据凭证" }, pal.text_pri))
+                                    .on_click(context.message(AppMsg::ToggleSegCredExpanded)).into());
+                                if self.seg_cred_expanded {
+                                    items.push(TextBlock::new().text(format!(
+                                        "规则版本：{}\n参数快照：{}\n更新：{}\n核实：{}",
+                                        if seg.rule_version.is_empty() { "（旧数据未记录）" } else { &seg.rule_version },
+                                        if seg.param_snapshot.is_empty() { "（旧数据未记录）" } else { &seg.param_snapshot },
+                                        if seg.updated_at.is_empty() { "—" } else { &seg.updated_at },
+                                        if seg.verified_at.is_empty() { "—" } else { &seg.verified_at },
+                                    )).foreground(fg_mut.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
+                                }
                                 items.push(
                                     TextBlock::new()
                                         .text("改动即时进公式并落段记录：Ctrl+S 保存、Ctrl+Z 逐步撤销；重新生成按段ID回填")
@@ -14884,7 +15054,7 @@ impl Component for GcspApp {
 来源：{}", p.name, fmt_qty(p.value, d), p.unit, p.label))
                                     .foreground(fg_pri.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).into());
                                 items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("确认入表", pal.text_acc))
+                                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("确认入表", pal.sel_text))
                                         .on_click(context.message(AppMsg::ConfirmPendingToTable)),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("清除", pal.text_pri))
                                         .on_click(context.message(AppMsg::ClearPendingMeasure)),
@@ -14954,7 +15124,7 @@ impl Component for GcspApp {
                             let active = self.active_drawing_idx == Some(di);
                             items.push(Button::new().resource_overrides(btn_feedback(&pal)).horizontal_alignment(HorizontalAlignment::Stretch)
                                 .background(Brush::Solid(if active { pal.btn_active_bg } else { pal.btn_bg }))
-                                .content(btn_txt_small(&format!("[{}] {}", drw.id, drw.meta_label()), if active { pal.text_acc } else { pal.text_pri }))
+                                .content(btn_txt_small(&format!("[{}] {}", drw.id, drw.meta_label()), if active { pal.sel_text } else { pal.text_pri }))
                                 .on_click(context.message(AppMsg::SelectSavedDrawing(di))).into());
                             if active {
                                 items.push(Grid::new().columns([GridLength::Pixel(44.0), GridLength::Star(1.0)]).column_spacing(4.0).children((
@@ -14984,10 +15154,10 @@ impl Component for GcspApp {
                     }
                     if self.cad_side_tab == CadSideTab::Layers {
                         layer_list_items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if self.show_mapping { pal.btn_active_bg } else { pal.btn_bg }))
-                                .content(btn_txt_small(&format!("映射模板（{} 条）▸", self.doc.mappings.len()), if self.show_mapping { pal.text_acc } else { pal.text_pri }))
+                            Button::new().resource_overrides(if self.show_mapping { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.show_mapping { pal.btn_active_bg } else { pal.btn_bg }))
+                                .content(btn_txt_small(&format!("映射模板（{} 条）▸", self.doc.mappings.len()), if self.show_mapping { pal.sel_text } else { pal.text_pri }))
                                 .on_click(context.message(AppMsg::ToggleMappingPanel)),
-                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("按映射批量生成", pal.text_acc))
+                            Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("按映射批量生成", pal.sel_text))
                                 .on_click(context.message(AppMsg::ApplyMappings)),
                         )).into());
                     }
@@ -15018,7 +15188,7 @@ impl Component for GcspApp {
                                 .foreground(fg_pri.clone()).font_size(11.0).text_wrapping(TextWrapping::Wrap).into());
                         }
                         items.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("确认应用待确认新值", pal.text_acc))
+                            Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt_small("确认应用待确认新值", pal.sel_text))
                                 .on_click(context.message(AppMsg::ApplyHeldDiff)),
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("关闭报告(保留旧值)", pal.text_pri))
                                 .on_click(context.message(AppMsg::DismissDiffReport)),
@@ -15069,7 +15239,7 @@ impl Component for GcspApp {
                         ];
                         let mut row2: Vec<View> = Vec::new();
                         if is_q && len_m > 1e-4 && !cat.is_wall() {
-                            row2.push(Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("+长度({}m)", fmt_qty(len_m, d)), pal.text_acc)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).into());
+                            row2.push(Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt(&format!("+长度({}m)", fmt_qty(len_m, d)), pal.sel_text)).on_click(context.message(AppMsg::ImportCadLayerLength(lname.clone()))).into());
                         }
                         if is_q {
                             row2.push(Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt_small("存映射", pal.text_pri)).on_click(context.message(AppMsg::SaveLayerAsMapping(lname.clone()))).into());
@@ -15101,7 +15271,7 @@ impl Component for GcspApp {
                                     .map(|(l, i)| l == lname && *i == ri).unwrap_or(false);
                                 lc.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
                                     TextBlock::new().text(format!("{}{} #{}: {}m² (周{:.2}m)", if is_sel { "▶" } else { "" }, cat.label(), gno, fmt_qty(a, d), p)).foreground(if is_sel { fg_acc.clone() } else { fg_pri.clone() }).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(if is_sel { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("定位", pal.text_pri)).on_click(context.message(AppMsg::FocusCadRegion(lname.clone(), ri))),
+                                    Button::new().resource_overrides(if is_sel { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if is_sel { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt("定位", if is_sel { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::FocusCadRegion(lname.clone(), ri))),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+面积", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, false))),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+房间地面/踢脚/墙面", pal.text_pri)).on_click(context.message(AppMsg::ImportCadClosedRegion(lname.clone(), ri, true))),
                                 )).into());
@@ -15124,7 +15294,7 @@ impl Component for GcspApp {
                                     } else {
                                         format!("图块 [{}] × {}", bc.name, bc.count)
                                     }).foreground(fg_mut.clone()).font_size(11.5).vertical_alignment(VerticalAlignment::Center),
-                                    Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("+计数入表", pal.text_acc)).on_click(context.message(AppMsg::ImportCadBlockCount(lname.clone(), bname))),
+                                    Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("+计数入表", pal.sel_text)).on_click(context.message(AppMsg::ImportCadBlockCount(lname.clone(), bname))),
                                 )).into());
                             }
                         }
@@ -15149,8 +15319,8 @@ impl Component for GcspApp {
                                     StackPanel::new().spacing(5.0).children((
                                         TextBlock::new().text("暂无识别结果：先指认图层，再几何识别/钢筋平法识别，勾选核对后确认生成").foreground(fg_mut.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap),
                                         StackPanel::new().orientation(Orientation::Horizontal).spacing(5.0).children((
-                                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.text_acc)).on_click(context.message(AppMsg::ScanGeometry)),
-                                            Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.text_acc)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
+                                            Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("几何识别", pal.sel_text)).on_click(context.message(AppMsg::ScanGeometry)),
+                                            Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("钢筋平法识别", pal.sel_text)).on_click(context.message(AppMsg::ScanRebarAnnotations)),
                                         )),
                                     ))).into()]
                             } else {
@@ -15195,7 +15365,7 @@ impl Component for GcspApp {
                             TextBlock::new().text("图纸算量起步向导").foreground(fg_pri.clone()).font_size(18.0),
                             TextBlock::new().text("① 导入 DWG / DXF / 矢量 PDF 图纸（扫描 PDF 走手动量测：两点校准+描面积，或转 PNG/JPG 作底图 OCR 识别文字；或点击下方加载内置示例）\n② 确认图纸单位/比例（PDF 需两点校准或手动比例）并查看导入诊断\n③ 只对可计量图层/闭合环/图块执行取量入表（文字与标注默认排除）\n④ 图纸与来源引用自动随 .gcsp 保存，在计算书点「在图纸中定位」可随时高亮复核").foreground(fg_mut.clone()).font_size(13.0),
                             StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((
-                                Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("导入 DWG / DXF / PDF 图纸", pal.text_acc)).on_click(context.message(AppMsg::PickImportCad)),
+                                Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("导入 DWG / DXF / PDF 图纸", pal.sel_text)).on_click(context.message(AppMsg::PickImportCad)),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("批量导入(多选)", pal.text_pri)).on_click(context.message(AppMsg::PickImportCadBatch)),
                                 Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0)).content(btn_txt("加载示例图纸体验", pal.text_pri)).on_click(context.message(AppMsg::LoadDemoCad)),
                             )),
@@ -16269,7 +16439,7 @@ impl Component for GcspApp {
                         Button::new()
                             .resource_overrides(btn_feedback(&pal))
                             .background(Brush::Solid(pal.btn_active_bg))
-                            .content(btn_txt_small("按映射批量生成", pal.text_acc))
+                            .content(btn_txt_small("按映射批量生成", pal.sel_text))
                             .on_click(context.message(AppMsg::ApplyMappings)),
                         Button::new()
                             .resource_overrides(btn_feedback(&pal))

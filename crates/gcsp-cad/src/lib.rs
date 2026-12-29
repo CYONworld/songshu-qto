@@ -1967,7 +1967,7 @@ pub fn load_cad_file(path: &Path) -> Result<CadDocument, String> {
         return pdf::load_pdf_document(path, &display_name, &sha).map_err(|e| e.to_string());
     }
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
-        // 图片图纸：内嵌为底图（像素坐标系），两点校准后描量测，无 OCR
+        // 图片图纸：内嵌为底图（像素坐标系），两点校准后描量测，文字走 OCR 通道
         return underlay::load_image_document(path, &display_name, &sha);
     }
     let (dxf_path, note) = if ext == "dwg" {
@@ -3419,7 +3419,24 @@ fn render_cad_pixmap(
             );
         }
     }
-    // v1.3.0-beta.1 逐笔墙段高亮（最上层）：粗线圈段+端点+中点标签
+    // beta.3 聚焦压暗：有逐笔段高亮且非拖拽预览时，非目标图元
+    // 压到约 28% 亮度（半透明深色罩），目标段随后高对比描粗；
+    // 预览（fast_preview）不压暗，走轻量变换避免卡顿
+    if !opts.highlight_segments.is_empty() && !opts.fast_preview {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.push_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, width as f32, height as f32).unwrap());
+        if let Some(path) = pb.finish() {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba8(10, 14, 20, 184));
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
     draw_highlight_segments(&mut pixmap, opts, &to_s, width, height);
     Ok(pixmap)
 }
@@ -3582,8 +3599,8 @@ fn draw_highlight_segments(
         pb.line_to(p2.0, p2.1);
         if let Some(path) = pb.finish() {
             for (w, rgba) in [
-                (10.0f32, (239u8, 68u8, 68u8, 90u8)),
-                (4.6, (220, 38, 38, 255)),
+                (11.0f32, (45u8, 212u8, 191u8, 100u8)),
+                (5.0, (20, 184, 166, 255)),
             ] {
                 let mut paint = tiny_skia::Paint::default();
                 paint.set_color(tiny_skia::Color::from_rgba8(rgba.0, rgba.1, rgba.2, rgba.3));
@@ -3606,7 +3623,7 @@ fn draw_highlight_segments(
             pb.push_circle(x, y, 6.0);
             if let Some(path) = pb.finish() {
                 let mut fill = tiny_skia::Paint::default();
-                fill.set_color(tiny_skia::Color::from_rgba8(220, 38, 38, 255));
+                fill.set_color(tiny_skia::Color::from_rgba8(20, 184, 166, 255));
                 fill.anti_alias = true;
                 pixmap.fill_path(
                     &path,
@@ -3712,7 +3729,7 @@ fn draw_segment_label(
     }
     if let Some(path) = pb.finish() {
         let mut fill = tiny_skia::Paint::default();
-        fill.set_color(tiny_skia::Color::from_rgba8(185, 28, 28, 242));
+        fill.set_color(tiny_skia::Color::from_rgba8(13, 148, 136, 242));
         fill.anti_alias = true;
         pixmap.fill_path(
             &path,
@@ -5411,7 +5428,7 @@ mod tests {
     }
 
     #[test]
-    fn highlight_segment_draws_red_line_and_label() {
+    fn highlight_segment_draws_teal_line_and_label() {
         // v1.3.0-beta.1 段高亮：段中点附近应出现高亮红像素，
         // 无高亮时同位置不应有该红（与底图/图元色区分）
         let doc = build_demo_drawing();
@@ -5431,12 +5448,12 @@ mod tests {
         let red_count = |pm: &tiny_skia::Pixmap| {
             pm.data()
                 .chunks_exact(4)
-                .filter(|px| px[0] > 180 && px[1] < 90 && px[2] < 90)
+                .filter(|px| px[0] < 90 && px[1] > 140 && px[2] > 110) // 青绿高亮
                 .count()
         };
         assert!(
             red_count(&hi) > red_count(&plain) + 500,
-            "highlight red {} vs plain {}",
+            "highlight teal {} vs plain {}",
             red_count(&hi),
             red_count(&plain)
         );

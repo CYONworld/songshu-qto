@@ -108,8 +108,8 @@ use crate::rooms::{
 use crate::{
     AutoDeductionDetail, AutoDeductionKind, CalcRow, ManualDeductionKind,
     ManualDeductionOverlapCheck, MeasureKind, MeasurementRecord, OpeningDeductionCompleteness,
-    ProjectDoc, ReviewStatus, RowKind, SUMMARY_DETAIL_MARK, Specialty, WallSegmentRecord,
-    check_manual_deduction_overlap, is_summary_detail_row,
+    ProjectDoc, ReviewStatus, RowKind, SUMMARY_DETAIL_MARK, Specialty, WALL_SEGMENT_RULE_VERSION,
+    WallSegmentRecord, check_manual_deduction_overlap, is_summary_detail_row,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -2713,6 +2713,11 @@ pub fn build_auto_takeoff(
                         auto_deductions: auto_details.clone(),
                         opening_deduction_completeness: opening_status,
                         split_parent: e.split_parent.clone(),
+                        rule_version: WALL_SEGMENT_RULE_VERSION.to_string(),
+                        param_snapshot: segment_param_snapshot(p, beam_h),
+                        // 时间戳由 app 编辑/确认时打戳，core 生成留空
+                        updated_at: String::new(),
+                        verified_at: String::new(),
                     });
                     let seg_pending = !e.confirmed
                         || opening_needs_review
@@ -3842,6 +3847,21 @@ fn push_thickness_note(
 fn fmt_deduction(v: f64) -> String {
     let s = format!("{v:.6}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// 逐笔行参数快照（审计留痕）：生成时实际层高，及实际扣的
+/// 梁高（`beam_h` 为本组有效梁高，砌体且参数有效时 >0；
+/// 未扣梁高/混凝土墙不写梁高，不臆造）。如 `层高=5.5m 梁高=0.6m`。
+fn segment_param_snapshot(p: &AutoTakeoffParams, beam_h: f64) -> String {
+    if beam_h > 0.0 {
+        format!(
+            "层高={}m 梁高={}m",
+            fmt_num(p.storey_height_m),
+            fmt_num(beam_h)
+        )
+    } else {
+        format!("层高={}m", fmt_num(p.storey_height_m))
+    }
 }
 
 fn fmt_num(v: f64) -> String {
@@ -5667,6 +5687,42 @@ mod tests {
         let grouped = build_auto_takeoff(&gold_input(), &[]).unwrap();
         assert!((grouped.wall_volume_m3 - 23.3136).abs() < 1e-6);
         assert!(!grouped.rows.iter().any(|r| r.name.contains("组小计")));
+    }
+
+    #[test]
+    fn segment_record_rule_version_and_param_snapshot() {
+        // 逐笔行段记录带规则版本 v1 与实际参数快照（层高/梁高），
+        // 时间戳生成时留空（app 编辑/确认时打戳）
+        let mk = |beam: Option<f64>| AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_m: 5.5,
+                storey_height_confirmed: true,
+                beam_height_m: beam,
+                include_wall_plaster: false,
+                ..AutoTakeoffParams::default()
+            },
+            walls: vec![
+                AutoWallInput::new(4.0, 0.24)
+                    .with_segment("W001", Some((0.0, 0.0)), Some((4000.0, 0.0)))
+                    .with_opening_deduction_complete(true),
+            ],
+            ..AutoTakeoffInput::default()
+        };
+        let out = build_auto_takeoff(&mk(Some(0.6)), &[]).unwrap();
+        let seg = out
+            .rows
+            .iter()
+            .find_map(|r| r.seg.clone())
+            .expect("逐笔行应带段记录");
+        assert_eq!(seg.rule_version, "v1");
+        assert_eq!(seg.param_snapshot, "层高=5.5m 梁高=0.6m");
+        assert_eq!(seg.updated_at, "");
+        assert_eq!(seg.verified_at, "");
+        // 未扣梁高时快照只写实际层高，不臆造梁高
+        let out = build_auto_takeoff(&mk(None), &[]).unwrap();
+        let seg = out.rows.iter().find_map(|r| r.seg.clone()).unwrap();
+        assert_eq!(seg.rule_version, "v1");
+        assert_eq!(seg.param_snapshot, "层高=5.5m");
     }
 
     #[test]
