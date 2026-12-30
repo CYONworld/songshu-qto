@@ -664,17 +664,23 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts, sheet_id: Option<&str>) -> Vec<
     };
     layout.table(&bill_cols, &bill_rows);
 
-    // ---- 二、计算式明细（名称/公式/结果/来源追溯/状态） ----
+    // ---- 二、计算式明细（名称/部位/公式/结果/来源/状态，
+    // beta.9 部位独立列在名称后，与计算书/Excel 列序一致） ----
     layout.section_title("二、计算式明细");
     let detail_cols = [
         Col {
             title: "项目名称",
-            width: 108.0,
+            width: 92.0,
+            align: Align::Left,
+        },
+        Col {
+            title: "部位",
+            width: 64.0,
             align: Align::Left,
         },
         Col {
             title: "计算公式",
-            width: 168.28,
+            width: 140.28,
             align: Align::Left,
         },
         Col {
@@ -684,7 +690,7 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts, sheet_id: Option<&str>) -> Vec<
         },
         Col {
             title: "来源追溯",
-            width: 107.0,
+            width: 87.0,
             align: Align::Left,
         },
         Col {
@@ -739,10 +745,6 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts, sheet_id: Option<&str>) -> Vec<
                         sheet_display_name(doc, &doc.effective_sheet_id(row))
                     ));
                 }
-                // 部位（beta.7）：名称格内第二行列示，不新增列挤压版式
-                if !row.location.trim().is_empty() {
-                    name.push_str(&format!("\n部位：{}", row.location.trim()));
-                }
                 if !row.note.trim().is_empty() {
                     name.push_str(&format!("\n备注：{}", row.note.trim()));
                 }
@@ -796,6 +798,7 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts, sheet_id: Option<&str>) -> Vec<
                 };
                 PdfRow::Cells(vec![
                     cell(name),
+                    cell(row.location.trim().to_string()),
                     cell(formula),
                     cell_colored(result, result_color),
                     cell(source),

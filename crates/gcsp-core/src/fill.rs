@@ -8,8 +8,11 @@
 //! 把列序映射过来，`None` 即禁止填充。
 //!
 //! 填充语义（与电子表格拖拽填充同习惯，但公式列绝不改写）：
-//! - 单种子：原样复制到每一行（末尾有数字也不递增）。
-//! - 两行种子、文本列（部位/名称/备注）：两行中最后一个数字
+//! - 单种子、文本列（部位/名称/备注）：最后一个数字段默认
+//!   逐级 +1 递增（beta.9 用户实测：`1区` 下拉 9 行应得
+//!   `2区`…`9区`，与 Excel 一致，保前导零位宽）；无数字
+//!   纯文本原样复制。
+//! - 两行种子、文本列：两行中最后一个数字
 //!   段（整数或小数）按差值递增，如 `1区`/`2区` → `3区`/`4区`、
 //!   `A01`/`A02` → `A03`/`A04`（保留前导零位宽）；无数字段、
 //!   或两行数字段前后缀不一致时交替复制两行种子，不臆造规律。
@@ -24,10 +27,10 @@
 /// 可拖拽填充的计算书列（11 列显示序中的子集，见模块头）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FillColumn {
-    /// 部位（pos 1）
-    Location,
-    /// 项目名称（pos 2）
+    /// 项目名称（pos 1，beta.9 列序名称在部位前）
     Name,
+    /// 部位（pos 2）
+    Location,
     /// 计算公式（pos 3）：原样复制，数字不递增
     Formula,
     /// 件数（pos 4）：原样复制，数字不递增
@@ -51,13 +54,14 @@ impl FillColumn {
         }
     }
 
-    /// 11 列显示序（编号/部位/项目名称/计算公式/件数/单位/
-    /// 工程量/引用/来源/状态/备注）→ 可填充列；编号(0)/工程量(6)/
-    /// 引用(7)/来源(8)/状态(9) 及越界 pos 返回 `None`（禁止填充）。
+    /// 11 列显示序（编号/项目名称/部位/计算公式/件数/单位/
+    /// 工程量/引用/来源/状态/备注，beta.9 名称与部位互换）→
+    /// 可填充列；编号(0)/工程量(6)/引用(7)/来源(8)/状态(9)
+    /// 及越界 pos 返回 `None`（禁止填充）。
     pub fn from_table_pos(pos: usize) -> Option<Self> {
         match pos {
-            1 => Some(FillColumn::Location),
-            2 => Some(FillColumn::Name),
+            1 => Some(FillColumn::Name),
+            2 => Some(FillColumn::Location),
             3 => Some(FillColumn::Formula),
             4 => Some(FillColumn::Count),
             5 => Some(FillColumn::Unit),
@@ -87,15 +91,24 @@ impl FillColumn {
     }
 }
 
-/// 文本列填充：单种子复制、两行种子数字递增（无数字交替复制）、
-/// 三行以上循环复制。公式/件数/单位列请用 [`fill_values_for`]，
-/// 不要直接用本函数（会改写公式中的数字）。
+/// 文本列填充：单种子末尾数字段默认 +1 递增（无数字复制）、
+/// 两行种子按差递增（无数字交替复制）、三行以上循环复制。
+/// 公式/件数/单位列请用 [`fill_values_for`]，不要直接用
+/// 本函数（会改写公式中的数字）。
 pub fn fill_values(seeds: &[String], count: usize) -> Vec<String> {
     if count == 0 {
         return Vec::new();
     }
     if seeds.is_empty() {
         return vec![String::new(); count];
+    }
+    if seeds.len() == 1 {
+        // beta.9 单种子递增：以种子为首行、步长 +1 生成后续行
+        // （1区→2区3区…）；无数字段返回 None 走原样复制。
+        // 小数种子同理 +1（1.5层→2.5层），与 Excel 一致。
+        if let Some(values) = single_seed_incremented(&seeds[0], count) {
+            return values;
+        }
     }
     if seeds.len() == 2 {
         if let Some(values) = incremented_values(&seeds[0], &seeds[1], count) {
@@ -121,6 +134,44 @@ pub fn fill_values_for(column: FillColumn, seeds: &[String], count: usize) -> Ve
 
 fn cycle_values(seeds: &[String], count: usize) -> Vec<String> {
     (0..count).map(|i| seeds[i % seeds.len()].clone()).collect()
+}
+
+/// 单种子数字递增（beta.9）：最后一个数字段逐级 +1，
+/// 整数保前导零位宽（A01→A02…A09→A10 位宽自然增长），
+/// 小数保小数位（1.5→2.5）。无数字段返回 None（原样复制）。
+fn single_seed_incremented(seed: &str, count: usize) -> Option<Vec<String>> {
+    let (prefix, num, suffix) = last_number_span(seed)?;
+    if let Ok(a) = num.parse::<i64>() {
+        let width = if num.len() > 1 && num.starts_with('0') {
+            num.len()
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let v = a.checked_add(i as i64 + 1)?;
+            let digits = if width > 0 && v >= 0 {
+                format!("{v:0width$}")
+            } else {
+                v.to_string()
+            };
+            out.push(format!("{prefix}{digits}{suffix}"));
+        }
+        return Some(out);
+    }
+    let a: f64 = num.parse().ok()?;
+    if !a.is_finite() {
+        return None;
+    }
+    let decimals = decimal_places(num);
+    Some(
+        (0..count)
+            .map(|i| {
+                let v = a + (i as f64 + 1.0);
+                format!("{prefix}{v:.decimals$}{suffix}")
+            })
+            .collect(),
+    )
 }
 
 /// 两行种子数字递增：取两行各自最后一个数字段（整数或小数），
@@ -213,10 +264,39 @@ mod tests {
     }
 
     #[test]
-    fn single_seed_copies_verbatim() {
+    fn single_seed_increments_by_one() {
+        // 纯文本无数字：原样复制
         assert_eq!(fill_values(&seeds(&["一层"]), 3), ["一层", "一层", "一层"]);
-        // 单种子末尾有数字也不递增（规格：单种子文本复制）
-        assert_eq!(fill_values(&seeds(&["1区"]), 2), ["1区", "1区"]);
+        assert_eq!(fill_values(&seeds(&["东区"]), 2), ["东区", "东区"]);
+        // beta.9 用户实测规格：1区 下拉 8 行得 2区…9区（连种子共 9 行 1区到 9区）
+        assert_eq!(
+            fill_values(&seeds(&["1区"]), 8),
+            ["2区", "3区", "4区", "5区", "6区", "7区", "8区", "9区"]
+        );
+        // 名称/备注文本列单种子同样递增（与 Excel 一致）
+        assert_eq!(fill_values(&seeds(&["墙1"]), 2), ["墙2", "墙3"]);
+        assert_eq!(fill_values(&seeds(&["签证9"]), 2), ["签证10", "签证11"]);
+        // 保前导零位宽，溢出位宽自然增长
+        assert_eq!(fill_values(&seeds(&["A01"]), 3), ["A02", "A03", "A04"]);
+        assert_eq!(fill_values(&seeds(&["A09"]), 2), ["A10", "A11"]);
+        assert_eq!(fill_values(&seeds(&["A099"]), 1), ["A100"]);
+        // 只递增最后一个数字段
+        assert_eq!(fill_values(&seeds(&["1#楼2区"]), 2), ["1#楼3区", "1#楼4区"]);
+        // 小数 +1 保小数位
+        assert_eq!(fill_values(&seeds(&["1.5层"]), 2), ["2.5层", "3.5层"]);
+        // 经 fill_values_for 的文本列单种子递增、公式/件数/单位不递增
+        assert_eq!(
+            fill_values_for(FillColumn::Location, &seeds(&["1区"]), 3),
+            ["2区", "3区", "4区"]
+        );
+        assert_eq!(
+            fill_values_for(FillColumn::Name, &seeds(&["砌体墙1"]), 2),
+            ["砌体墙2", "砌体墙3"]
+        );
+        assert_eq!(
+            fill_values_for(FillColumn::Note, &seeds(&["备注1"]), 1),
+            ["备注2"]
+        );
     }
 
     #[test]
@@ -305,14 +385,14 @@ mod tests {
 
     #[test]
     fn fillable_columns_whitelist() {
-        // 11 列序：编号/部位/名称/公式/件数/单位/工程量/引用/来源/状态/备注
+        // 11 列序（beta.9）：编号/名称/部位/公式/件数/单位/工程量/引用/来源/状态/备注
         let fillable: Vec<bool> = (0..11).map(FillColumn::is_fillable_pos).collect();
         assert_eq!(
             fillable,
             [
                 false, // 编号禁止
-                true,  // 部位
                 true,  // 项目名称
+                true,  // 部位
                 true,  // 计算公式
                 true,  // 件数
                 true,  // 单位
@@ -323,7 +403,8 @@ mod tests {
                 true,  // 备注
             ]
         );
-        assert_eq!(FillColumn::from_table_pos(1), Some(FillColumn::Location));
+        assert_eq!(FillColumn::from_table_pos(1), Some(FillColumn::Name));
+        assert_eq!(FillColumn::from_table_pos(2), Some(FillColumn::Location));
         assert_eq!(FillColumn::from_table_pos(10), Some(FillColumn::Note));
         assert_eq!(FillColumn::from_table_pos(11), None);
         assert!(FillColumn::Location.is_fillable());

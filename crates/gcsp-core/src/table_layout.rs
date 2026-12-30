@@ -1,7 +1,7 @@
 //! 计算书十一列列宽单一口径（v1.2.1 从 gcsp-app 移入 core 以便单测；
-//! beta.7 由十列改十一列，新增「部位」列）。
+//! beta.7 由十列改十一列新增「部位」列；beta.9 名称与部位互换）。
 //!
-//! 显示列序（11 列）：编号/部位/项目名称/计算公式/件数/单位/
+//! 显示列序（11 列）：编号/项目名称/部位/计算公式/件数/单位/
 //! 工程量/引用/来源/状态/备注。拖拽 id 即列序 pos，
 //! [`COL_POS_MIN_W`]/[`COL_POS_MAX_W`] 下标即 pos；
 //! [`COL_DRAG_MIN_W`]/[`COL_DRAG_MAX_W`] 是 settings 下标序
@@ -24,15 +24,19 @@
 /// beta.7 十一列后此数组仍为 settings 六列口径，不随显示列序变。
 pub const COL_DRAG_MIN_W: [f64; 6] = [56.0, 110.0, 220.0, 86.0, 78.0, 64.0];
 pub const COL_DRAG_MAX_W: [f64; 6] = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];
-/// 十一列拖宽钳制（显示列序：编号/部位/名称/公式/件数/单位/
-/// 工程量/引用代码/来源/状态/备注），拖拽 id 即列序 pos。
-/// 十一列右界全部可拖（旧版只到引用代码，来源到备注无拖拽线）。
-/// 部位列（pos 1）默认宽 [`LOCATION_COL_DEFAULT_W`]。
+/// 十一列拖宽钳制（显示列序：编号/名称/部位/公式/件数/单位/
+/// 工程量/引用代码/来源/状态/备注，beta.9 名称 pos1/部位 pos2），
+/// 拖拽 id 即列序 pos。十一列右界全部可拖（旧版只到引用代码，
+/// 来源到备注无拖拽线）。部位列（pos 2）默认宽
+/// [`LOCATION_COL_DEFAULT_W`]。钳制随字段走不随位置走：名称
+/// 110–360、部位 64–320 与互换前一致，旧列宽设置按字段名
+/// 存储（settings col_widths[1]=名称、location_col_width=部位），
+/// 互换列序不需迁移、宽度不串列。
 pub const COL_POS_MIN_W: [f64; 11] = [
-    56.0, 64.0, 110.0, 220.0, 44.0, 86.0, 78.0, 64.0, 70.0, 64.0, 80.0,
+    56.0, 110.0, 64.0, 220.0, 44.0, 86.0, 78.0, 64.0, 70.0, 64.0, 80.0,
 ];
 pub const COL_POS_MAX_W: [f64; 11] = [
-    140.0, 320.0, 360.0, 1400.0, 120.0, 140.0, 180.0, 140.0, 320.0, 180.0, 420.0,
+    140.0, 360.0, 320.0, 1400.0, 120.0, 140.0, 180.0, 140.0, 320.0, 180.0, 420.0,
 ];
 /// 部位列默认宽（beta.7，settings 未拖过时）。
 pub const LOCATION_COL_DEFAULT_W: f64 = 110.0;
@@ -49,7 +53,7 @@ pub const TABLE_SCROLL_RESERVE: f64 = 18.0;
 pub const NOTE_COL_MIN_W: f64 = 80.0;
 pub const NOTE_COL_MAX_W: f64 = 420.0;
 
-/// 计算书十一列实际显示宽（单一口径）：编号/部位/名称/公式/件数/
+/// 计算书十一列实际显示宽（单一口径）：编号/名称/部位/公式/件数/
 /// 单位/工程量/引用代码/来源/状态/备注。公式列（pos 3）默认 =
 /// 剩余宽（下限 220），拖过公式/件数后列界后固化为显式宽；
 /// 隐藏列（部位/引用/来源/备注）宽 0，其列界与相邻列重合，
@@ -92,14 +96,16 @@ pub fn table_col_widths(
     };
     let mut w = [
         cw[0].clamp(COL_DRAG_MIN_W[0], COL_DRAG_MAX_W[0]),
+        // beta.9 pos1=项目名称（settings cw[1] 按字段存，旧宽不迁移）
+        cw[1].clamp(COL_DRAG_MIN_W[1], COL_DRAG_MAX_W[1]),
+        // pos2=部位（settings location_col_width 按字段存）
         if !show_location {
             0.0
         } else if location_w_setting > 0.0 {
-            location_w_setting.clamp(COL_POS_MIN_W[1], COL_POS_MAX_W[1])
+            location_w_setting.clamp(COL_POS_MIN_W[2], COL_POS_MAX_W[2])
         } else {
             LOCATION_COL_DEFAULT_W
         },
-        cw[1].clamp(COL_DRAG_MIN_W[1], COL_DRAG_MAX_W[1]),
         0.0, // 公式列：显式宽或剩余宽，下方填
         if count_w_setting > 0.0 {
             count_w_setting.clamp(COL_POS_MIN_W[4], COL_POS_MAX_W[4])
@@ -210,12 +216,12 @@ mod tests {
 
     #[test]
     fn eleven_columns_location_default_110() {
-        // beta.7 列序：编号/部位/名称/公式/件数/单位/工程量/引用/来源/状态/备注
+        // beta.9 列序：编号/名称/部位/公式/件数/单位/工程量/引用/来源/状态/备注
         let w = widths(1400.0, true, true, true, 0.0);
         assert_eq!(w.len(), 11);
         assert_eq!(w[0], 72.0, "编号");
-        assert_eq!(w[1], LOCATION_COL_DEFAULT_W, "部位默认 110");
-        assert_eq!(w[2], 220.0, "项目名称");
+        assert_eq!(w[1], 220.0, "项目名称（旧 settings 宽按字段保留）");
+        assert_eq!(w[2], LOCATION_COL_DEFAULT_W, "部位默认 110");
         assert!(w[3] >= 220.0, "公式剩余宽");
         assert_eq!(w[4], 64.0, "件数");
         assert_eq!(w[5], 86.0, "单位");
@@ -226,16 +232,16 @@ mod tests {
         assert_eq!(w[10], 160.0, "备注");
         // 拖过的部位宽钳制在 pos 钳制内
         assert_eq!(
-            widths_loc(1400.0, true, true, true, 0.0, true, 200.0)[1],
+            widths_loc(1400.0, true, true, true, 0.0, true, 200.0)[2],
             200.0
         );
         assert_eq!(
-            widths_loc(1400.0, true, true, true, 0.0, true, 10.0)[1],
-            COL_POS_MIN_W[1]
+            widths_loc(1400.0, true, true, true, 0.0, true, 10.0)[2],
+            COL_POS_MIN_W[2]
         );
         assert_eq!(
-            widths_loc(1400.0, true, true, true, 0.0, true, 9999.0)[1],
-            COL_POS_MAX_W[1]
+            widths_loc(1400.0, true, true, true, 0.0, true, 9999.0)[2],
+            COL_POS_MAX_W[2]
         );
     }
 
@@ -245,9 +251,10 @@ mod tests {
         // 重合、公式列吸收剩余宽，总宽口径不变
         let shown = widths_loc(1400.0, true, true, true, 0.0, true, 0.0);
         let hidden = widths_loc(1400.0, true, true, true, 0.0, false, 0.0);
-        assert_eq!(hidden[1], 0.0);
+        assert_eq!(hidden[2], 0.0);
+        assert_eq!(hidden[1], 220.0, "隐藏部位不影响名称宽");
         let b = table_col_boundaries(&hidden);
-        assert_eq!(b[1], b[0], "隐藏部位列界与编号重合，命中跳过");
+        assert_eq!(b[2], b[1], "隐藏部位列界与名称右界重合，命中跳过");
         assert!(
             (hidden[3] - shown[3] - LOCATION_COL_DEFAULT_W).abs() < 1e-9,
             "公式列吸收部位宽"

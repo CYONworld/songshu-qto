@@ -37,13 +37,20 @@ pub struct CalcSheet {
     pub folder_id: String,
 }
 
-/// 计算表文件夹（只组织表，不直接含行）。
+/// 计算表文件夹（组织表与子文件夹，不直接含行）。
+/// beta.9 可嵌套：`parent_id` 为空 = 顶层（旧文件无此字段
+/// serde default 空串，全部顶层，量不变）；同级顺序即
+/// `folders`/`sheets` Vec 相对序，随工程文件持久化，
+/// 上移/下移只与同级相邻项在 Vec 中交换位置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CalcFolder {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// 父文件夹 id，空 = 顶层（beta.9 嵌套）
+    #[serde(default)]
+    pub parent_id: String,
 }
 
 /// 在已有 id 集合中分配 `prefix-N` 新 id：N 取已有同前缀数字
@@ -228,6 +235,34 @@ impl ProjectDoc {
                 folders.push(f);
             }
         }
+        // beta.9 父文件夹规范化：未知/指向自身清回顶层；
+        // 文件损坏成环时逐个断环（清当前节点 parent），
+        // 保证树渲染 DFS 必终止、不丢文件夹
+        for f in &mut folders {
+            f.parent_id = f.parent_id.trim().to_string();
+            if f.parent_id == f.id || !folder_ids.contains(&f.parent_id) {
+                f.parent_id.clear();
+            }
+        }
+        for i in 0..folders.len() {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut cur = folders[i].id.clone();
+            loop {
+                if !seen.insert(cur.clone()) {
+                    folders[i].parent_id.clear();
+                    break;
+                }
+                let parent = folders
+                    .iter()
+                    .find(|f| f.id == cur)
+                    .map(|f| f.parent_id.clone())
+                    .unwrap_or_default();
+                if parent.is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+        }
         self.folders = folders;
 
         if self.sheets.is_empty() {
@@ -298,9 +333,15 @@ impl ProjectDoc {
         id
     }
 
-    /// 新增文件夹，返回新文件夹 id（`folder-N` 不冲突）。
-    /// name 为空时自动命名「文件夹N」。
+    /// 新增顶层文件夹，返回新文件夹 id（见 [`Self::add_folder_in`]）。
     pub fn add_folder(&mut self, name: &str) -> String {
+        self.add_folder_in(name, "")
+    }
+
+    /// 新增文件夹（beta.9 可嵌套）：parent_id 为父文件夹，
+    /// 空/未知按顶层。返回新 id（`folder-N` 不冲突）；
+    /// name 为空自动命名「文件夹N」。新文件夹排同级末尾。
+    pub fn add_folder_in(&mut self, name: &str, parent_id: &str) -> String {
         self.ensure_sheets();
         let taken: HashSet<String> = self.folders.iter().map(|f| f.id.clone()).collect();
         let id = next_id("folder-", &taken);
@@ -310,11 +351,134 @@ impl ProjectDoc {
         } else {
             name.trim().to_string()
         };
+        let parent_id = parent_id.trim();
+        let parent_id = if self.folders.iter().any(|f| f.id == parent_id) {
+            parent_id.to_string()
+        } else {
+            String::new()
+        };
         self.folders.push(CalcFolder {
             id: id.clone(),
             name,
+            parent_id,
         });
         id
+    }
+
+    /// 某文件夹的全部后代文件夹 id（不含自身，DFS 序；
+    /// 防环移入判定用，ensure 后无环必终止）。
+    pub fn folder_descendant_ids(&self, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack: Vec<String> = vec![id.trim().to_string()];
+        while let Some(cur) = stack.pop() {
+            for f in self.folders.iter().filter(|f| f.parent_id == cur) {
+                if !out.contains(&f.id) {
+                    out.push(f.id.clone());
+                    stack.push(f.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// 把文件夹移入另一文件夹（parent_id 空 = 移回顶层）。
+    /// 防环：目标为自身或自身后代时拒绝（false 不改动）；
+    /// id/目标未知同样 false。
+    pub fn move_folder_to_parent(&mut self, id: &str, parent_id: &str) -> bool {
+        self.ensure_sheets();
+        let id = id.trim();
+        let parent_id = parent_id.trim();
+        if !self.folders.iter().any(|f| f.id == id) {
+            return false;
+        }
+        if !parent_id.is_empty() {
+            if parent_id == id || !self.folders.iter().any(|f| f.id == parent_id) {
+                return false;
+            }
+            if self
+                .folder_descendant_ids(id)
+                .iter()
+                .any(|d| d == parent_id)
+            {
+                return false; // 移入自身子级成环，拒绝
+            }
+        }
+        match self.folders.iter_mut().find(|f| f.id == id) {
+            Some(f) => {
+                f.parent_id = parent_id.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 同级上移/下移计算表（delta -1/+1）：与同文件夹内
+    /// 相邻表在 sheets Vec 中交换相对序（持久化即 Vec 序）。
+    /// 已在同级首/尾或 id 未知返回 false 不改动。
+    pub fn move_sheet_sibling(&mut self, id: &str, delta: i32) -> bool {
+        self.ensure_sheets();
+        let Some(pos) = self.sheets.iter().position(|s| s.id == id.trim()) else {
+            return false;
+        };
+        let folder = self.sheets[pos].folder_id.clone();
+        let siblings: Vec<usize> = self
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.folder_id == folder)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(k) = siblings.iter().position(|&i| i == pos) else {
+            return false;
+        };
+        let target = k as i32 + delta.signum();
+        if delta == 0 || target < 0 || target as usize >= siblings.len() {
+            return false;
+        }
+        self.sheets.swap(pos, siblings[target as usize]);
+        true
+    }
+
+    /// 同级上移/下移文件夹（delta -1/+1）：与同父级相邻
+    /// 文件夹交换相对序。已在首/尾或 id 未知 false。
+    pub fn move_folder_sibling(&mut self, id: &str, delta: i32) -> bool {
+        self.ensure_sheets();
+        let Some(pos) = self.folders.iter().position(|f| f.id == id.trim()) else {
+            return false;
+        };
+        let parent = self.folders[pos].parent_id.clone();
+        let siblings: Vec<usize> = self
+            .folders
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.parent_id == parent)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(k) = siblings.iter().position(|&i| i == pos) else {
+            return false;
+        };
+        let target = k as i32 + delta.signum();
+        if delta == 0 || target < 0 || target as usize >= siblings.len() {
+            return false;
+        }
+        self.folders.swap(pos, siblings[target as usize]);
+        true
+    }
+
+    /// 某父级下子文件夹（parent_id 空 = 顶层），同级 Vec 序。
+    pub fn child_folders(&self, parent_id: &str) -> Vec<&CalcFolder> {
+        self.folders
+            .iter()
+            .filter(|f| f.parent_id == parent_id.trim())
+            .collect()
+    }
+
+    /// 某文件夹下计算表（folder_id 空 = 顶层表），同级 Vec 序。
+    pub fn sheets_in_folder(&self, folder_id: &str) -> Vec<&CalcSheet> {
+        self.sheets
+            .iter()
+            .filter(|s| s.folder_id == folder_id.trim())
+            .collect()
     }
 
     /// 重命名计算表；id 未知或新名为空返回 false 不改动。
@@ -438,19 +602,29 @@ impl ProjectDoc {
         true
     }
 
-    /// 删除文件夹；其中计算表回顶层（folder_id 清空），行不动。
-    /// id 未知返回 false。
+    /// 删除文件夹；其中计算表与子文件夹上移一层到被删
+    /// 文件夹的父级（顶层文件夹则回顶层），表/行/子级
+    /// 一律不丢。id 未知返回 false。
     pub fn delete_folder(&mut self, id: &str) -> bool {
         self.ensure_sheets();
-        let id = id.trim();
-        let before = self.folders.len();
-        self.folders.retain(|f| f.id != id);
-        if self.folders.len() == before {
+        let id = id.trim().to_string();
+        let Some(parent) = self
+            .folders
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.parent_id.clone())
+        else {
             return false;
+        };
+        self.folders.retain(|f| f.id != id);
+        for f in &mut self.folders {
+            if f.parent_id == id {
+                f.parent_id = parent.clone();
+            }
         }
         for s in &mut self.sheets {
             if s.folder_id == id {
-                s.folder_id.clear();
+                s.folder_id = parent.clone();
             }
         }
         true
@@ -923,5 +1097,135 @@ mod tests {
         // CalcSheet 旧 JSON 缺 folder_id 默认空
         let s: CalcSheet = serde_json::from_str(r#"{"id":"sheet-1","name":"计算表1"}"#).unwrap();
         assert_eq!(s.folder_id, "");
+    }
+    #[test]
+    fn nested_folders_cycle_guard_delete_reparent_and_sort() {
+        // beta.9 嵌套：项目 > 主体 > 土建 > 表；防环/删上移/排序
+        let mut doc = two_sheet_doc();
+        let s2 = doc.sheets[1].id.clone();
+        let top = doc.add_folder("主体工程");
+        let mid = doc.add_folder_in("土建", &top);
+        let leaf = doc.add_folder_in("砌体", &mid);
+        assert_eq!(doc.child_folders("").len(), 1);
+        assert_eq!(doc.child_folders(&top)[0].id, mid);
+        assert!(doc.move_sheet_to_folder(&s2, &leaf));
+        assert_eq!(doc.sheets_in_folder(&leaf)[0].id, s2);
+        // 后代集合与防环：移入自身/子级拒绝且不改动
+        let desc = doc.folder_descendant_ids(&top);
+        assert!(desc.contains(&mid) && desc.contains(&leaf));
+        assert!(!doc.move_folder_to_parent(&top, &top), "移入自身拒绝");
+        assert!(!doc.move_folder_to_parent(&top, &leaf), "移入子级成环拒绝");
+        assert!(!doc.move_folder_to_parent(&top, "folder-99"));
+        assert_eq!(
+            doc.folders.iter().find(|f| f.id == top).unwrap().parent_id,
+            "",
+            "拒绝后不改动"
+        );
+        // 合法移入与移回顶层
+        let other = doc.add_folder("安装工程");
+        assert!(doc.move_folder_to_parent(&leaf, &other));
+        assert!(doc.move_folder_to_parent(&leaf, &mid));
+        // 删中间文件夹：子文件夹与其中表上移一层，不丢
+        let rows_before = doc.rows.len();
+        assert!(doc.delete_folder(&mid));
+        assert_eq!(
+            doc.folders.iter().find(|f| f.id == leaf).unwrap().parent_id,
+            top,
+            "子文件夹上移到被删者父级"
+        );
+        assert_eq!(doc.rows.len(), rows_before, "删文件夹行不动");
+        assert!(doc.delete_folder(&leaf));
+        assert_eq!(
+            doc.sheets.iter().find(|s| s.id == s2).unwrap().folder_id,
+            top,
+            "表中表上移到被删者父级而非丢表"
+        );
+        // 同级排序：文件夹上移/下移、表上移/下移，边界拒绝
+        let _f_a = doc.add_folder("A夹");
+        let f_b = doc.add_folder("B夹");
+        let order = |d: &ProjectDoc| {
+            d.child_folders("")
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&doc), ["主体工程", "安装工程", "A夹", "B夹"]);
+        assert!(doc.move_folder_sibling(&f_b, -1));
+        assert_eq!(order(&doc), ["主体工程", "安装工程", "B夹", "A夹"]);
+        assert!(doc.move_folder_sibling(&f_b, 1));
+        assert_eq!(order(&doc), ["主体工程", "安装工程", "A夹", "B夹"]);
+        assert!(!doc.move_folder_sibling(&f_b, 1), "同级末尾下移拒绝");
+        assert!(!doc.move_folder_sibling(&top, -1), "同级首位上移拒绝");
+        let s3 = doc.add_sheet("第三表", "");
+        let s4 = doc.add_sheet("第四表", "");
+        let sheet_order = |d: &ProjectDoc| {
+            d.sheets_in_folder("")
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+        };
+        // s2 在主体工程夹内，不参与顶层排序
+        assert_eq!(sheet_order(&doc), ["计算表1", "第三表", "第四表"]);
+        assert!(doc.move_sheet_sibling(&s4, -1));
+        assert_eq!(sheet_order(&doc), ["计算表1", "第四表", "第三表"]);
+        assert!(!doc.move_sheet_sibling(&s3, 1));
+        assert!(doc.move_sheet_sibling(&s3, -1));
+        // 排序随 Vec 序 serde 持久化往返不变
+        let back = ProjectDoc::from_json_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(order(&back), order(&doc));
+        assert_eq!(sheet_order(&back), sheet_order(&doc));
+        assert_eq!(back.folders, doc.folders);
+    }
+
+    #[test]
+    fn folder_parent_old_json_and_cycle_sanitize() {
+        // 旧文件文件夹无 parent_id：默认顶层
+        let f: CalcFolder = serde_json::from_str(r#"{"id":"folder-1","name":"主体"}"#).unwrap();
+        assert_eq!(f.parent_id, "");
+        // 损坏文件成环/未知父级：ensure 断环回顶层，不丢文件夹
+        let mut doc = two_sheet_doc();
+        doc.folders = vec![
+            CalcFolder {
+                id: "folder-1".into(),
+                name: "甲".into(),
+                parent_id: "folder-2".into(),
+            },
+            CalcFolder {
+                id: "folder-2".into(),
+                name: "乙".into(),
+                parent_id: "folder-1".into(),
+            },
+            CalcFolder {
+                id: "folder-3".into(),
+                name: "丙".into(),
+                parent_id: "folder-99".into(),
+            },
+        ];
+        doc.ensure_sheets();
+        assert_eq!(doc.folders.len(), 3, "不丢文件夹");
+        // 无环：每个文件夹祖先链必到顶层
+        for f in &doc.folders {
+            let mut cur = f.parent_id.clone();
+            let mut hops = 0;
+            while !cur.is_empty() {
+                hops += 1;
+                assert!(hops <= 3, "祖先链成环未断");
+                cur = doc
+                    .folders
+                    .iter()
+                    .find(|x| x.id == cur)
+                    .map(|x| x.parent_id.clone())
+                    .unwrap_or_default();
+            }
+        }
+        assert_eq!(
+            doc.folders
+                .iter()
+                .find(|f| f.id == "folder-3")
+                .unwrap()
+                .parent_id,
+            "",
+            "未知父级回顶层"
+        );
     }
 }

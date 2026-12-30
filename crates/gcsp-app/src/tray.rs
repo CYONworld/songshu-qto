@@ -500,7 +500,7 @@ pub fn load_settings() -> AppSettings {
         .ok()
         .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
         .unwrap_or_default();
-    cfg.left_width = cfg.left_width.clamp(160.0, 480.0);
+    cfg.left_width = cfg.left_width.clamp(216.0, 480.0); // beta.9 左栏工具栏最小宽
     cfg.right_width = cfg.right_width.clamp(200.0, 480.0);
     cfg.left_tree_pct = cfg.left_tree_pct.clamp(22.0, 82.0);
     cfg.detail_height = cfg.detail_height.clamp(86.0, 380.0);
@@ -780,7 +780,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
             let (mut nlw, mut nrw, mut npct, ndh) = (lw, rw, pct, dh);
             match mode {
-                1 => nlw = (lx - pad - 4.0).clamp(160.0, 480.0),
+                1 => nlw = (lx - pad - 4.0).clamp(216.0, 480.0), // beta.9 最小宽防工具栏裁切
                 2 => nrw = (cw - pad - 4.0 - lx).clamp(200.0, 480.0),
                 3 => {
                     let mid_h = (bot_start - top_end).max(100.0);

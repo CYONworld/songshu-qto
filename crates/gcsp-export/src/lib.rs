@@ -933,12 +933,13 @@ fn write_detail_sheet(
         .map_err(|e| e.to_string())?;
     ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
 
-    // beta.7 明细表加「部位」列（编号后，与计算书 11 列序一致）；
-    // 「人工覆盖」列改「标志」，同时标人工覆盖/不计入总量
+    // beta.7 明细表加「部位」列；beta.9 与计算书列序一致
+    // 编号/项目名称/部位（名称在部位前）；「人工覆盖」列
+    // 改「标志」，同时标人工覆盖/不计入总量
     let headers = [
         "编号",
-        "部位",
         "项目名称",
+        "部位",
         "计算公式（含注释）",
         "单位",
         "工程量(公式)",
@@ -949,7 +950,7 @@ fn write_detail_sheet(
         "核对状态",
     ];
     let widths = [
-        11.0, 16.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 18.0, 16.0,
+        11.0, 28.0, 16.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 18.0, 16.0,
     ];
     for (col, (h, w)) in headers.iter().zip(widths.iter()).enumerate() {
         ws_detail
@@ -1011,16 +1012,16 @@ fn write_detail_sheet(
             } else {
                 "XJ[0][小计]".into()
             };
-            // 明细表 11 列：编号/部位/名称/公式/单位/工程量/引用/
-            // 备注/来源/标志/状态（beta.7 部位列插入后整体后移）
+            // 明细表 11 列：编号/名称/部位/公式/单位/工程量/引用/
+            // 备注/来源/标志/状态（beta.9 名称在部位前）
             ws_detail
                 .write_with_format(excel_row, 0, ev.tree_code.as_str(), gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
-                .write_with_format(excel_row, 1, row.location.as_str(), gfmt)
+                .write_with_format(excel_row, 1, &format!("{indent}{}", row.name), gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
-                .write_with_format(excel_row, 2, &format!("{indent}{}", row.name), gfmt)
+                .write_with_format(excel_row, 2, row.location.as_str(), gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
                 .write_with_format(excel_row, 3, &xj_text, gfmt)
@@ -1069,10 +1070,10 @@ fn write_detail_sheet(
             .write_with_format(excel_row, 0, ev.tree_code.as_str(), &left_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 1, row.location.as_str(), &left_fmt)
+            .write_with_format(excel_row, 1, &format!("{indent}{}", row.name), &left_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 2, &format!("{indent}{}", row.name), &left_fmt)
+            .write_with_format(excel_row, 2, row.location.as_str(), &left_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
             .write_with_format(excel_row, 3, row.formula.as_str(), &left_fmt)
@@ -2432,7 +2433,8 @@ mod tests {
                 .map(|c| format!("{:04X}", c as u32))
                 .collect::<String>()
         };
-        assert!(pdf_text.contains(&hex("部位：A区")), "PDF 缺部位");
+        assert!(pdf_text.contains(&hex("部位")), "PDF 缺部位列头");
+        assert!(pdf_text.contains(&hex("A区")), "PDF 缺部位值");
         assert!(pdf_text.contains(&hex("（不计入总量）")), "PDF 缺不计标记");
         assert!(pdf_text.contains(&hex("10.000 m³")), "PDF 不计行量保留显示");
 

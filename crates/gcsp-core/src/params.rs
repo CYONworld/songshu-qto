@@ -245,6 +245,40 @@ pub fn default_parameters() -> Vec<ProjectParameter> {
     ]
 }
 
+/// 常量表导出 CSV（beta.9 左栏底部「导出常量」）：内置常量
+/// （钢筋 Φ 理论重量等）+ 工程参数（用户常量）一表，
+/// 列：常量名,值,单位,来源,说明。含逗号/引号/换行的字段
+/// 按 CSV 规则加引号转义；Excel 打开中文需 UTF-8 BOM，
+/// 由调用方写文件时加，本函数只产文本。
+pub fn constants_csv(builtin: &[(&str, f64, &str)], params: &[ProjectParameter]) -> String {
+    fn esc(field: &str) -> String {
+        if field.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", field.replace('"', "\"\""))
+        } else {
+            field.to_string()
+        }
+    }
+    let mut out = String::from("常量名,值,单位,来源,说明\n");
+    for (name, value, unit) in builtin {
+        out.push_str(&format!(
+            "{},{},{},内置常量,\n",
+            esc(name),
+            value,
+            esc(unit)
+        ));
+    }
+    for p in params {
+        out.push_str(&format!(
+            "{},{},{},工程参数,{}\n",
+            esc(p.name.trim()),
+            p.value,
+            esc(p.unit.trim()),
+            esc(p.note.trim())
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +319,20 @@ mod tests {
         let vars = parameter_vars(&params);
         assert!(!vars.contains_key("墙厚"));
         assert_eq!(vars["层高"], 3.3);
+    }
+    #[test]
+    fn constants_csv_builtin_and_params_escaped() {
+        let csv = constants_csv(
+            &[("Φ20", 2.466, "kg/m")],
+            &[
+                ProjectParameter::new("层高", 3.0, "m").with_note("标准层,含梁"),
+                ProjectParameter::new("系数", 1.033, "-"),
+            ],
+        );
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "常量名,值,单位,来源,说明");
+        assert_eq!(lines[1], "Φ20,2.466,kg/m,内置常量,");
+        assert_eq!(lines[2], "层高,3,m,工程参数,\"标准层,含梁\"");
+        assert_eq!(lines[3], "系数,1.033,-,工程参数,");
     }
 }

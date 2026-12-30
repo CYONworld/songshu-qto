@@ -119,8 +119,8 @@ const TABLE_PAGE_SIZE: usize = 80;
 /// 十一列列名（显示列序），状态提示/填充说明共用。
 const TABLE_COL_NAMES: [&str; 11] = [
     "编号",
-    "部位",
     "项目名称",
+    "部位",
     "计算公式",
     "件数",
     "单位",
@@ -141,8 +141,9 @@ fn fill_column_of(pos: u8) -> Option<FillColumn> {
 /// 填充白名单读：只读目标单列字段（公式原样、引用不调）。
 fn fill_cell_value(row: &CalcRow, pos: u8) -> String {
     match pos {
-        1 => row.location.clone(),
-        2 => row.name.clone(),
+        // beta.9 pos1=项目名称 pos2=部位
+        1 => row.name.clone(),
+        2 => row.location.clone(),
         3 => row.formula.clone(),
         4 => row.count_expr.clone(),
         5 => row.unit.clone(),
@@ -156,8 +157,8 @@ fn fill_cell_value(row: &CalcRow, pos: u8) -> String {
 /// manual_override 一并清，否则 effective 状态仍显手动覆盖）。
 fn fill_cell_write(row: &mut CalcRow, pos: u8, value: String) {
     match pos {
-        1 => row.location = value,
-        2 => row.name = value,
+        1 => row.name = value,
+        2 => row.location = value,
         3 => row.formula = value,
         4 => row.count_expr = value,
         5 => row.unit = value,
@@ -1153,15 +1154,31 @@ enum AppMsg {
     FocusTreeBranch(Option<usize>),
     /// beta.8 多计算表：None=全部工程总表，Some(id)=切换当前表
     SelectCalcSheet(Option<String>),
+    /// beta.9 左树选中文件夹（双击原地改名）
+    SelectCalcFolder(String),
+    /// beta.9 左树展开/折叠（key: root / folder:id / sheet:id）
+    ToggleTreeNode(String),
+    /// beta.9 同级上移(-1)/下移(+1)选中文件夹或当前表
+    TreeMoveSibling(i32),
     AddCalcSheet,
     AddCalcFolder,
     DuplicateCalcSheet,
     DeleteCalcSheet,
-    EditSheetNameDraft(String),
-    RenameCalcSheet,
-    /// beta.8 当前表移入下一文件夹（循环，含顶层）
-    MoveCalcSheetFolder,
+    /// beta.9 原地重命名：开始/草稿/确认(Enter)/取消(Esc)
+    BeginTreeRename,
+    EditTreeRenameDraft(String),
+    CommitTreeRename,
+    CancelTreeRename,
+    /// beta.9 选中节点移入下一位置（循环含顶层，防环）
+    MoveTreeNodeInto,
     DeleteCalcFolder,
+    /// beta.9 关闭公式检查结果面板（按钮结果色保留）
+    DismissCheckPanel,
+    /// beta.9 常量区：选中用户常量(参数下标)/新建/删除/导出CSV
+    SelectConst(Option<usize>),
+    NewConst,
+    DeleteConst,
+    ExportConsts,
     ToggleFocusOnly,
     LocateSelectedSource,
 
@@ -2151,6 +2168,10 @@ struct ThemePalette {
     danger_hover_bg: Color,
     danger_pressed_bg: Color,
     danger_text: Color,
+    /// beta.9 柔和边框：危险 hover 边/保存未保存强调边
+    /// （降饱和，不再用实红/实蓝粗框）
+    danger_border: Color,
+    emphasis_border: Color,
     /// 琥珀提示条（未选中目标分部/双扣提醒；浅色
     /// #FFFBEB 底 + #F59E0B 边 + #B45309 字，公式检查
     /// 警告档同色）
@@ -2201,11 +2222,12 @@ impl ThemePalette {
                 btn_active_bg: Color::argb(255, 30, 58, 95),
                 btn_hover_bg: Color::argb(255, 55, 65, 81),
                 btn_pressed_bg: Color::argb(255, 75, 85, 99),
+                // beta.9 精细化：选中边降饱和、hover/pressed 平滑阶梯
                 sel_bg: Color::argb(255, 30, 58, 95), // #1E3A5F 深蓝底（非实心）
-                sel_border: Color::argb(255, 96, 165, 250), // #60A5FA
+                sel_border: Color::argb(255, 59, 130, 246), // #3B82F6
                 sel_text: Color::argb(255, 191, 219, 254), // #BFDBFE
-                sel_hover_bg: Color::argb(255, 30, 64, 175), // #1E40AF
-                sel_pressed_bg: Color::argb(255, 37, 99, 235), // #2563EB
+                sel_hover_bg: Color::argb(255, 35, 72, 118), // 平滑加深
+                sel_pressed_bg: Color::argb(255, 42, 90, 148),
                 cta_bg: Color::argb(255, 37, 99, 235),
                 cta_border: Color::argb(255, 96, 165, 250),
                 cta_text: Color::argb(255, 255, 255, 255),
@@ -2214,11 +2236,13 @@ impl ThemePalette {
                 danger_hover_bg: Color::argb(255, 69, 10, 10), // #450A0A
                 danger_pressed_bg: Color::argb(255, 127, 29, 29),
                 danger_text: Color::argb(255, 252, 165, 165), // #FCA5A5
+                danger_border: Color::argb(255, 153, 27, 27),
+                emphasis_border: Color::argb(255, 96, 165, 250),
                 amber_bg: Color::argb(255, 69, 26, 3),
-                amber_border: Color::argb(255, 245, 158, 11),
+                amber_border: Color::argb(255, 180, 83, 9), // beta.9 降饱和
                 amber_text: Color::argb(255, 252, 211, 77),
                 check_err_bg: Color::argb(255, 69, 10, 10), // #450A0A
-                check_err_border: Color::argb(255, 239, 68, 68), // #EF4444
+                check_err_border: Color::argb(255, 185, 28, 28), // beta.9 柔和
                 check_err_text: Color::argb(255, 252, 165, 165), // #FCA5A5
                 check_warn_hover_bg: Color::argb(255, 120, 53, 15), // #78350F
                 check_ok_text: Color::argb(255, 74, 222, 128), // #4ADE80
@@ -2254,27 +2278,32 @@ impl ThemePalette {
                 toolbar_bg: Color::argb(255, 255, 255, 255), // #FFFFFF,
                 btn_bg: Color::argb(255, 255, 255, 255),
                 // 激活档浅蓝底 #DBEAFE（与普通底拉开，不再同色）
-                btn_active_bg: Color::argb(255, 232, 240, 254), // #E8F0FE 选中档,
+                btn_active_bg: Color::argb(255, 239, 246, 255), // #EFF6FF beta.9 选中底更淡,
                 btn_hover_bg: Color::argb(255, 233, 236, 239),  // #E9ECEF,
                 btn_pressed_bg: Color::argb(255, 216, 222, 230), // #D8DEE6,
-                sel_bg: Color::argb(255, 232, 240, 254),        // #E8F0FE 选中档常态
-                sel_border: Color::argb(255, 147, 197, 253),    // #93C5FD
-                sel_text: Color::argb(255, 29, 78, 216),        // #1D4ED8
-                sel_hover_bg: Color::argb(255, 219, 234, 254),  // #DBEAFE
-                sel_pressed_bg: Color::argb(255, 191, 219, 254), // #BFDBFE
-                cta_bg: Color::argb(255, 37, 99, 235),          // #2563EB
-                cta_border: Color::argb(255, 37, 99, 235),      // #2563EB
+                // beta.9 精细化（方案A基调不变）：选中底更淡
+                // #EFF6FF、边框降饱和浅一号 #BFDBFE、hover/
+                // pressed 平滑阶梯，不再浅蓝底+粗蓝边
+                sel_bg: Color::argb(255, 239, 246, 255), // #EFF6FF
+                sel_border: Color::argb(255, 191, 219, 254), // #BFDBFE
+                sel_text: Color::argb(255, 29, 78, 216), // #1D4ED8
+                sel_hover_bg: Color::argb(255, 224, 237, 254), // 平滑加深
+                sel_pressed_bg: Color::argb(255, 207, 227, 253),
+                cta_bg: Color::argb(255, 37, 99, 235), // #2563EB
+                cta_border: Color::argb(255, 37, 99, 235), // #2563EB
                 cta_text: Color::argb(255, 255, 255, 255),
                 cta_hover_bg: Color::argb(255, 29, 78, 216),
                 cta_pressed_bg: Color::argb(255, 30, 64, 175),
                 danger_hover_bg: Color::argb(255, 254, 226, 226), // #FEE2E2
                 danger_pressed_bg: Color::argb(255, 254, 202, 202), // #FECACA,
                 danger_text: Color::argb(255, 220, 38, 38),       // #DC2626
+                danger_border: Color::argb(255, 252, 165, 165),   // #FCA5A5 柔和
+                emphasis_border: Color::argb(255, 147, 197, 253), // #93C5FD
                 amber_bg: Color::argb(255, 255, 251, 235),        // #FFFBEB
-                amber_border: Color::argb(255, 245, 158, 11),     // #F59E0B
+                amber_border: Color::argb(255, 252, 211, 77),     // #FCD34D beta.9 不黄边粗框
                 amber_text: Color::argb(255, 180, 83, 9),         // #B45309
                 check_err_bg: Color::argb(255, 254, 242, 242),    // #FEF2F2
-                check_err_border: Color::argb(255, 239, 68, 68),  // #EF4444
+                check_err_border: Color::argb(255, 252, 165, 165), // #FCA5A5 beta.9 柔和
                 check_err_text: Color::argb(255, 220, 38, 38),    // #DC2626
                 check_warn_hover_bg: Color::argb(255, 254, 243, 199), // #FEF3C7
                 check_ok_text: Color::argb(255, 22, 163, 74),     // #16A34A
@@ -2284,7 +2313,7 @@ impl ThemePalette {
                 list_hover_bg: Color::argb(255, 233, 236, 239),   // #E9ECEF
                 row_even: Color::argb(255, 255, 255, 255),
                 row_odd: Color::argb(255, 250, 250, 251), // #FAFAFB,
-                row_sel: Color::argb(255, 232, 240, 254), // #E8F0FE,
+                row_sel: Color::argb(255, 239, 246, 255), // #EFF6FF beta.9 整行淡底,
                 sel_bar: Color::argb(255, 37, 99, 235),   // #2563EB,
                 grp0_bg: Color::argb(255, 237, 242, 247), // #EDF2F7,
                 grp1_bg: Color::argb(255, 245, 247, 250), // #F5F7FA,
@@ -2331,10 +2360,12 @@ fn btn_feedback_sel(pal: &ThemePalette) -> ResourceOverrides {
 /// 主 CTA 档反馈：常态/hover/按下恒 1px CTA 描边
 /// （浅色 #2563EB），hover/按下底色逐级加深浅蓝。
 fn btn_feedback_cta(pal: &ThemePalette) -> ResourceOverrides {
+    // beta.9 主 CTA 边框与底同色（常态 cta_border=cta_bg，
+    // hover/pressed 边随底加深），不出现双线描边
     btn_feedback_variant(
         pal.cta_hover_bg,
         pal.cta_pressed_bg,
-        pal.cta_border,
+        pal.cta_hover_bg,
         Some(pal.cta_border),
         Some(pal.cta_bg),
     )
@@ -2344,24 +2375,25 @@ fn btn_feedback_cta(pal: &ThemePalette) -> ResourceOverrides {
 /// 红字由内容 TextBlock danger_text 保证（资源前景色盖不住
 /// 已显式设色的内容文字）。
 fn btn_feedback_danger(pal: &ThemePalette) -> ResourceOverrides {
+    // beta.9 hover 边柔和浅红，不再实红粗框
     btn_feedback_variant(
         pal.danger_hover_bg,
         pal.danger_pressed_bg,
-        pal.danger_text,
+        pal.danger_border,
         None,
         None,
     )
 }
 
-/// beta.5 保存有未保存修改档：浅蓝强调底（sel_bg #E8F0FE）
-/// + 1px 实蓝边（cta_border #2563EB）+ sel_text 字，与导出
-/// Excel 实心蓝 CTA 错开；深色对应深蓝底/亮蓝边/浅蓝字。
+/// 保存有未保存修改档（beta.9 精细化）：淡蓝底 sel_bg
+/// + 1px emphasis_border（浅 #93C5FD）+ sel_text 字 + ●，
+/// 与导出 Excel 实心蓝 CTA 错开，不再实蓝粗边。
 fn btn_feedback_save_dirty(pal: &ThemePalette) -> ResourceOverrides {
     btn_feedback_variant(
         pal.sel_hover_bg,
         pal.sel_pressed_bg,
-        pal.cta_border,
-        Some(pal.cta_border),
+        pal.emphasis_border,
+        Some(pal.emphasis_border),
         Some(pal.sel_bg),
     )
 }
@@ -2393,7 +2425,7 @@ fn btn_feedback_list(pal: &ThemePalette, selected: bool) -> ResourceOverrides {
         btn_feedback_variant(
             pal.list_hover_bg,
             pal.sel_pressed_bg,
-            pal.sel_border,
+            pal.border,
             None,
             None,
         )
@@ -2424,6 +2456,9 @@ fn btn_feedback_variant(
         return hit;
     }
     let mut built = ResourceOverrides::new()
+        // beta.9 圆角统一 6（ControlCornerRadius 资源键；
+        // 模板若未取此键则保持系统默认，不影响功能，真机未验证）
+        .set("ControlCornerRadius", CornerRadius::uniform(6.0))
         .set("ButtonBackgroundPointerOver", hover)
         .set("ButtonBackgroundPressed", pressed)
         .set("ButtonBorderBrushPointerOver", border_state)
@@ -2747,6 +2782,127 @@ fn status_cell_view(
     }
 }
 
+/// beta.9 左树节点行（项目根/文件夹/计算表/分部共用）：
+/// 展开/折叠三角 + 缩进 + 左侧连接线感竖线 + 选中整行
+/// 淡底（row_sel）+ 3px 选中条。三角与标签是两个独立
+/// 透明按钮（点三角只折叠、点标签只选中/双击改名）。
+fn tree_node_row(
+    pal: &ThemePalette,
+    indent: f64,
+    selected: bool,
+    triangle: Option<(bool, Callback<()>)>,
+    label: String,
+    bold: bool,
+    on_click: Callback<()>,
+) -> View {
+    let hover = ResourceOverrides::new()
+        .set(
+            "ButtonBackgroundPointerOver",
+            Color::argb(36, pal.sel_bar.r, pal.sel_bar.g, pal.sel_bar.b),
+        )
+        .set(
+            "ButtonBackgroundPressed",
+            Color::argb(72, pal.sel_bar.r, pal.sel_bar.g, pal.sel_bar.b),
+        );
+    let mut layers: Vec<View> = vec![
+        Border::new()
+            .background(Brush::Solid(if selected {
+                pal.row_sel
+            } else {
+                pal.surface_bg
+            }))
+            .into(),
+    ];
+    if indent > 12.0 {
+        // 缩进连接线感：父级位置一条淡竖线
+        layers.push(
+            Border::new()
+                .background(Brush::Solid(pal.grid_line))
+                .width(1.0)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .margin(Thickness::new(indent - 10.0, 0.0, 0.0, 0.0))
+                .into(),
+        );
+    }
+    if selected {
+        layers.push(
+            Border::new()
+                .background(Brush::Solid(pal.sel_bar))
+                .width(3.0)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .into(),
+        );
+    }
+    let tri_view: View = match triangle {
+        Some((expanded, cb)) => Button::new()
+            .resource_overrides(hover.clone())
+            .padding(Thickness::uniform(0.0))
+            .min_height(0.0)
+            .background(Brush::Solid(Color::transparent()))
+            .content(btn_txt_small(
+                if expanded { "▼" } else { "▶" },
+                pal.text_mut,
+            ))
+            .on_click(cb)
+            .grid_column(1)
+            .into(),
+        None => Grid::new().grid_column(1).into(),
+    };
+    let label_tb = TextBlock::new()
+        .text(label)
+        .foreground(Brush::Solid(if selected {
+            pal.sel_text
+        } else {
+            pal.text_pri
+        }))
+        .font_size(12.0)
+        .text_wrapping(TextWrapping::NoWrap)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .max_lines(1)
+        .vertical_alignment(VerticalAlignment::Center);
+    let label_tb = if bold || selected {
+        label_tb.font_weight(FontWeight::BOLD)
+    } else {
+        label_tb
+    };
+    layers.push(
+        Grid::new()
+            .columns([
+                GridLength::Pixel(indent),
+                GridLength::Pixel(18.0),
+                GridLength::Star(1.0),
+            ])
+            .children((
+                Grid::new().grid_column(0),
+                tri_view,
+                Button::new()
+                    .resource_overrides(hover)
+                    .padding(Thickness::new(2.0, 0.0, 4.0, 0.0))
+                    .min_height(0.0)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .horizontal_content_alignment(HorizontalAlignment::Left)
+                    .background(Brush::Solid(Color::transparent()))
+                    .content(label_tb)
+                    .on_click(on_click)
+                    .grid_column(2),
+            ))
+            .into(),
+    );
+    layers.push(
+        Border::new()
+            .background(Brush::Solid(pal.grid_line))
+            .height(1.0)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .into(),
+    );
+    Grid::new()
+        .height(28.0)
+        .min_height(28.0)
+        .max_height(28.0)
+        .children(layers)
+        .into()
+}
+
 fn instant_select_row(
     bg: Color,
     is_sel: bool,
@@ -3025,8 +3181,18 @@ struct GcspApp {
     /// beta.8 全部工程总表视图（true 显示所有计算表行汇总；
     /// false 只显示当前表 doc.active_sheet_id）
     show_all_sheets: bool,
-    /// beta.8 当前表重命名草稿（切表时同步表名）
-    sheet_name_draft: String,
+    /// beta.9 左树选中文件夹（None=选中当前表/全部总表）
+    selected_folder_id: Option<String>,
+    /// beta.9 左树折叠节点 key 集（root/folder:id/sheet:id）
+    tree_collapsed: HashSet<String>,
+    /// beta.9 原地重命名 (是否文件夹, id, 草稿)，None=未编辑
+    tree_rename: Option<(bool, String, String)>,
+    /// beta.9 左树双击检测 (节点key, 上次点击时刻)
+    tree_last_click: Option<(String, Instant)>,
+    /// beta.9 公式检查结果面板已关闭（结果色保留在按钮）
+    check_panel_hidden: bool,
+    /// beta.9 常量区选中的用户常量（doc.parameters 下标）
+    selected_const_idx: Option<usize>,
     cell_sel: Option<(usize, u8)>,
     /// beta.7 Shift+点同列另一格设的第二种子行（两行种子，
     /// core fill_values_for：文本列数字递增、公式/件数/单位
@@ -3344,6 +3510,52 @@ impl GcspApp {
         self.edit_session = None;
     }
 
+    /// beta.9 左树双击检测（Button 无 DoubleTapped 事件）：
+    /// 同一节点 450ms 内第二次点击判双击（同画布中键先例）。
+    fn tree_double_click(&mut self, key: &str) -> bool {
+        let now = Instant::now();
+        let double = self
+            .tree_last_click
+            .as_ref()
+            .is_some_and(|(k, t)| k == key && now.duration_since(*t) < Duration::from_millis(450));
+        self.tree_last_click = if double {
+            None
+        } else {
+            Some((key.to_string(), now))
+        };
+        double
+    }
+
+    /// beta.9 提交左树原地重命名（有则提交）：空名/未改名
+    /// 直接退出不记撤销；改名成功记一步撤销。选其他节点/
+    /// 新建/删除等操作前先调用，避免编辑框残留。
+    fn commit_tree_rename_if_any(&mut self) {
+        let Some((is_folder, id, draft)) = self.tree_rename.take() else {
+            return;
+        };
+        let new_name = draft.trim().to_string();
+        let old_name = if is_folder {
+            self.doc.folder_name(&id).to_string()
+        } else {
+            self.doc.sheet_name(&id).to_string()
+        };
+        if new_name.is_empty() || new_name == old_name {
+            return;
+        }
+        self.push_undo();
+        let ok = if is_folder {
+            self.doc.rename_folder(&id, &new_name)
+        } else {
+            self.doc.rename_sheet(&id, &new_name)
+        };
+        if ok {
+            self.status_text = format!(
+                "{}已重命名：{new_name}",
+                if is_folder { "文件夹" } else { "计算表" }
+            );
+        }
+    }
+
     /// beta.22 单元格开始编辑时记一次撤销快照：同一 (行,字段) 连续
     /// 打字不重复记；撤销回到编辑前，重做栈在新编辑时清空，
     /// 不会覆盖新录内容。字段:0名称1公式2件数3代码4备注5编码
@@ -3356,8 +3568,9 @@ impl GcspApp {
             return;
         };
         let cell_pos = match field {
-            9 => Some(1u8),
-            0 => Some(2),
+            // beta.9 部位 field9→pos2、名称 field0→pos1
+            9 => Some(2u8),
+            0 => Some(1),
             1 => Some(3),
             2 => Some(4),
             7 => Some(5),
@@ -3928,6 +4141,7 @@ impl GcspApp {
     fn run_formula_check(&mut self) {
         self.check_issues = check_project(&self.doc);
         self.check_ran = true;
+        self.check_panel_hidden = false;
         let errs = self.check_issues.iter().filter(|i| i.is_error()).count();
         let warns = self.check_issues.len() - errs;
         self.status_text = if self.check_issues.is_empty() {
@@ -4973,7 +5187,7 @@ impl GcspApp {
         let left = if self.sidebar_collapsed {
             0.0
         } else {
-            self.settings.left_width.clamp(160.0, 360.0) + 8.0
+            self.settings.left_width.clamp(216.0, 360.0) + 8.0
         };
         let right = 0.0;
         let table_w: f64 = self.settings.col_widths.iter().sum::<f64>() + 150.0 + 92.0 + 24.0;
@@ -5001,7 +5215,7 @@ impl GcspApp {
         if self.sidebar_collapsed {
             0.0
         } else {
-            self.settings.left_width.clamp(160.0, 360.0)
+            self.settings.left_width.clamp(216.0, 360.0)
         }
     }
 
@@ -5125,14 +5339,14 @@ impl GcspApp {
             .clamp(COL_POS_MIN_W[pos], COL_POS_MAX_W[pos])
             .round();
         if pos < 3 {
-            if pos == 1 {
-                // 部位列独立 settings 宽
+            if pos == 2 {
+                // beta.9 pos2=部位列独立 settings 宽（按字段存）
                 if (desired - self.settings.location_col_width).abs() >= 0.5 {
                     self.settings.location_col_width = desired;
                 }
                 return;
             }
-            // pos 0=编号→settings[0]，pos 2=名称→settings[1]
+            // pos 0=编号→settings[0]，pos 1=名称→settings[1]
             let si = if pos == 0 { 0 } else { 1 };
             let eff = self.eff_col_widths()[si];
             let cur = self.settings.col_widths[si];
@@ -5161,8 +5375,8 @@ impl GcspApp {
             for i in [0usize, 1, 3, 4, 5] {
                 self.settings.col_widths[i] = eff[i].round();
             }
-            if self.settings.location_col_width <= 0.0 && widths[1] > 0.0 {
-                self.settings.location_col_width = widths[1].round();
+            if self.settings.location_col_width <= 0.0 && widths[2] > 0.0 {
+                self.settings.location_col_width = widths[2].round();
             }
             self.settings.formula_col_width = widths[3].round();
         }
@@ -8607,7 +8821,12 @@ impl Component for GcspApp {
             col_drag: None,
             col_hover: None,
             show_all_sheets: false,
-            sheet_name_draft: String::new(),
+            selected_folder_id: None,
+            tree_collapsed: HashSet::new(),
+            tree_rename: None,
+            tree_last_click: None,
+            check_panel_hidden: false,
+            selected_const_idx: None,
             cell_sel: None,
             cell_seed2: None,
             fill_drag: None,
@@ -9435,8 +9654,14 @@ impl Component for GcspApp {
                     self.focus_only = !self.focus_only;
                 }
             }
-            // beta.8 多计算表左树
+            // beta.9 左树（业内参考图）：项目根 > 文件夹(可嵌套)
+            // > 计算表 > 分部；顶部小工具栏新建/排序，底部操作条
+            // 重命名(原地编辑)/复制/删除/移入/导出。双击表名/
+            // 文件夹名原地编辑：windows-reactor Button 无
+            // DoubleTapped（仅 Border 有），用时间戳双击检测
+            // （同画布中键双击先例），Enter/✓确认 Esc/✕取消。
             AppMsg::SelectCalcSheet(opt_id) => {
+                self.commit_tree_rename_if_any();
                 self.doc.ensure_sheets();
                 self.focus_group_idx = None;
                 self.focus_only = false;
@@ -9446,70 +9671,153 @@ impl Component for GcspApp {
                 match opt_id {
                     None => {
                         self.show_all_sheets = true;
+                        self.selected_folder_id = None;
                         self.status_text = "全部工程总表：汇总所有计算表（不计行不进总量）".into();
                     }
                     Some(id) => {
                         if self.doc.sheets.iter().any(|sh| sh.id == id) {
+                            let double = self.tree_double_click(&format!("sheet:{id}"));
                             self.doc.active_sheet_id = id.clone();
                             self.show_all_sheets = false;
-                            self.sheet_name_draft = self.doc.sheet_name(&id).to_string();
+                            self.selected_folder_id = None;
                             let first = self.doc.sheet_row_indices(&id).first().copied();
                             self.selected_row_idx = first;
                             if let Some(i) = first {
                                 self.load_row_into_draft(i);
                             }
-                            self.status_text = format!(
-                                "当前计算表：{}（自动生成/新增行进本表）",
-                                self.sheet_name_draft
-                            );
+                            if double {
+                                self.tree_rename =
+                                    Some((false, id.clone(), self.doc.sheet_name(&id).to_string()));
+                                self.status_text =
+                                    "重命名计算表：改名后 Enter 确认，Esc 取消".into();
+                            } else {
+                                self.status_text = format!(
+                                    "当前计算表：{}（自动生成/新增行进本表，双击改名）",
+                                    self.doc.sheet_name(&id)
+                                );
+                            }
                         }
                     }
                 }
                 self.tab = WorkspaceTab::TreeTable;
                 self.recalc_cache();
             }
+            AppMsg::SelectCalcFolder(id) => {
+                self.commit_tree_rename_if_any();
+                self.doc.ensure_sheets();
+                if self.doc.folders.iter().any(|f| f.id == id) {
+                    let double = self.tree_double_click(&format!("folder:{id}"));
+                    self.selected_folder_id = Some(id.clone());
+                    if double {
+                        self.tree_rename =
+                            Some((true, id.clone(), self.doc.folder_name(&id).to_string()));
+                        self.status_text = "重命名文件夹：改名后 Enter 确认，Esc 取消".into();
+                    } else {
+                        self.status_text = format!(
+                            "已选文件夹「{}」：新建表/文件夹建在其下，底部可重命名/移入/删除（双击改名）",
+                            self.doc.folder_name(&id)
+                        );
+                    }
+                }
+                self.tab = WorkspaceTab::TreeTable;
+            }
+            AppMsg::ToggleTreeNode(key) => {
+                if !self.tree_collapsed.remove(&key) {
+                    self.tree_collapsed.insert(key);
+                }
+            }
+            AppMsg::TreeMoveSibling(delta) => {
+                // 上移/下移同级顺序（Vec 序持久化）：选中文件夹
+                // 动文件夹，否则动当前表
+                self.doc.ensure_sheets();
+                let snapshot = self.doc.clone();
+                let moved = if let Some(fid) = self.selected_folder_id.clone() {
+                    let name = self.doc.folder_name(&fid).to_string();
+                    let ok = self.doc.move_folder_sibling(&fid, delta);
+                    if ok {
+                        self.status_text = format!(
+                            "文件夹「{name}」已{}",
+                            if delta < 0 { "上移" } else { "下移" }
+                        );
+                    }
+                    ok
+                } else {
+                    let id = self.doc.active_sheet_id.clone();
+                    let name = self.doc.sheet_name(&id).to_string();
+                    let ok = self.doc.move_sheet_sibling(&id, delta);
+                    if ok {
+                        self.status_text = format!(
+                            "计算表「{name}」已{}",
+                            if delta < 0 { "上移" } else { "下移" }
+                        );
+                    }
+                    ok
+                };
+                if moved {
+                    self.undo_stack.push(snapshot);
+                    if self.undo_stack.len() > 100 {
+                        self.undo_stack.remove(0);
+                    }
+                    self.redo_stack.clear();
+                }
+                if !moved {
+                    self.status_text = "已在同级首/尾，不能再移".into();
+                } else {
+                    self.is_dirty = true;
+                    self.recalc_cache();
+                }
+            }
             AppMsg::AddCalcSheet => {
+                self.commit_tree_rename_if_any();
                 self.push_undo();
-                let folder = self
-                    .doc
-                    .sheets
-                    .iter()
-                    .find(|sh| sh.id == self.doc.active_sheet_id)
-                    .map(|sh| sh.folder_id.clone())
-                    .unwrap_or_default();
+                // 选中文件夹时新表建在其下，否则与当前表同文件夹
+                let folder = match &self.selected_folder_id {
+                    Some(fid) => fid.clone(),
+                    None => self
+                        .doc
+                        .sheets
+                        .iter()
+                        .find(|sh| sh.id == self.doc.active_sheet_id)
+                        .map(|sh| sh.folder_id.clone())
+                        .unwrap_or_default(),
+                };
                 let id = self.doc.add_sheet("", &folder);
                 let mut grp = CalcRow::group(0, Specialty::Civil, "新建分部");
                 grp.sheet_id = id.clone();
                 self.doc.rows.push(grp);
                 self.doc.active_sheet_id = id.clone();
                 self.show_all_sheets = false;
+                self.selected_folder_id = None;
                 self.focus_group_idx = None;
-                self.sheet_name_draft = self.doc.sheet_name(&id).to_string();
                 self.selected_row_idx = Some(self.doc.rows.len() - 1);
-                self.status_text =
-                    format!("已新建计算表：{}（Ctrl+Z 可撤销）", self.sheet_name_draft);
+                self.tree_rename = Some((false, id.clone(), self.doc.sheet_name(&id).to_string()));
+                self.status_text = "已新建计算表：原地改名后 Enter 确认（Ctrl+Z 可撤销）".into();
                 self.recalc_cache();
             }
             AppMsg::AddCalcFolder => {
+                self.commit_tree_rename_if_any();
                 self.push_undo();
-                let id = self.doc.add_folder("");
-                self.status_text = format!(
-                    "已新建文件夹：{}（点「移入文件夹」把当前表移入）",
-                    self.doc.folder_name(&id)
-                );
+                // 选中文件夹时新建子文件夹（嵌套），否则顶层
+                let parent = self.selected_folder_id.clone().unwrap_or_default();
+                let id = self.doc.add_folder_in("", &parent);
+                self.selected_folder_id = Some(id.clone());
+                self.tree_collapsed.remove(&parent);
+                self.tree_rename = Some((true, id.clone(), self.doc.folder_name(&id).to_string()));
+                self.status_text = "已新建文件夹：原地改名后 Enter 确认（Ctrl+Z 可撤销）".into();
                 self.recalc_cache();
             }
             AppMsg::DuplicateCalcSheet => {
+                self.commit_tree_rename_if_any();
                 self.push_undo();
                 match self.doc.duplicate_sheet(&self.doc.active_sheet_id.clone()) {
                     Some(id) => {
                         self.doc.active_sheet_id = id.clone();
                         self.show_all_sheets = false;
-                        self.sheet_name_draft = self.doc.sheet_name(&id).to_string();
+                        self.selected_folder_id = None;
                         self.selected_row_idx = self.doc.sheet_row_indices(&id).first().copied();
                         self.status_text = format!(
                             "已复制整表：{}（引用代码已改唯一名，Ctrl+Z 可撤销）",
-                            self.sheet_name_draft
+                            self.doc.sheet_name(&id)
                         );
                     }
                     None => self.status_text = "复制计算表失败".into(),
@@ -9517,6 +9825,7 @@ impl Component for GcspApp {
                 self.recalc_cache();
             }
             AppMsg::DeleteCalcSheet => {
+                self.commit_tree_rename_if_any();
                 if self.doc.sheets.len() <= 1 {
                     self.status_text = "只剩一张计算表，不能删除".into();
                 } else {
@@ -9527,10 +9836,6 @@ impl Component for GcspApp {
                         .to_string();
                     if self.doc.delete_sheet(&self.doc.active_sheet_id.clone()) {
                         self.show_all_sheets = false;
-                        self.sheet_name_draft = self
-                            .doc
-                            .sheet_name(&self.doc.active_sheet_id.clone())
-                            .to_string();
                         self.selected_row_idx = self
                             .doc
                             .sheet_row_indices(&self.doc.active_sheet_id.clone())
@@ -9541,65 +9846,142 @@ impl Component for GcspApp {
                     self.recalc_cache();
                 }
             }
-            AppMsg::EditSheetNameDraft(t) => self.sheet_name_draft = t,
-            AppMsg::RenameCalcSheet => {
-                self.push_undo();
-                if self.doc.rename_sheet(
-                    &self.doc.active_sheet_id.clone(),
-                    &self.sheet_name_draft.clone(),
-                ) {
-                    self.status_text = format!("计算表已重命名：{}", self.sheet_name_draft);
+            AppMsg::BeginTreeRename => {
+                self.doc.ensure_sheets();
+                self.tree_rename = if let Some(fid) = &self.selected_folder_id {
+                    Some((true, fid.clone(), self.doc.folder_name(fid).to_string()))
                 } else {
-                    self.status_text = "重命名失败：表名不能为空".into();
-                }
-                self.recalc_cache();
+                    let id = self.doc.active_sheet_id.clone();
+                    Some((false, id.clone(), self.doc.sheet_name(&id).to_string()))
+                };
+                self.status_text = "原地重命名：改名后 Enter 确认，Esc 取消".into();
             }
-            AppMsg::MoveCalcSheetFolder => {
-                self.push_undo();
-                let cur = self
-                    .doc
-                    .sheets
-                    .iter()
-                    .find(|sh| sh.id == self.doc.active_sheet_id)
-                    .map(|sh| sh.folder_id.clone())
-                    .unwrap_or_default();
-                // 循环：顶层 -> 各文件夹 -> 顶层
+            AppMsg::EditTreeRenameDraft(t) => {
+                if let Some((_, _, draft)) = &mut self.tree_rename {
+                    *draft = t;
+                }
+            }
+            AppMsg::CommitTreeRename => {
+                if self.tree_rename.is_some() {
+                    self.commit_tree_rename_if_any();
+                    self.recalc_cache();
+                }
+            }
+            AppMsg::CancelTreeRename => {
+                self.tree_rename = None;
+                self.status_text = "已取消重命名".into();
+            }
+            AppMsg::MoveTreeNodeInto => {
+                // 移入循环：顶层 -> 各文件夹(DFS序) -> 顶层；
+                // 文件夹移入时跳过自身与后代（core 防环兜底）
+                self.commit_tree_rename_if_any();
+                self.doc.ensure_sheets();
                 let mut targets = vec![String::new()];
-                targets.extend(self.doc.folders.iter().map(|f| f.id.clone()));
-                let pos = targets.iter().position(|t| *t == cur).unwrap_or(0);
-                let next = targets[(pos + 1) % targets.len()].clone();
-                if self
+                let mut stack: Vec<String> = self
                     .doc
-                    .move_sheet_to_folder(&self.doc.active_sheet_id.clone(), &next)
-                {
-                    self.status_text = if next.is_empty() {
-                        "当前表已移到顶层".into()
+                    .child_folders("")
+                    .iter()
+                    .map(|f| f.id.clone())
+                    .collect();
+                stack.reverse();
+                while let Some(fid) = stack.pop() {
+                    targets.push(fid.clone());
+                    let mut kids: Vec<String> = self
+                        .doc
+                        .child_folders(&fid)
+                        .iter()
+                        .map(|f| f.id.clone())
+                        .collect();
+                    kids.reverse();
+                    stack.extend(kids);
+                }
+                if let Some(fid) = self.selected_folder_id.clone() {
+                    let banned: Vec<String> = std::iter::once(fid.clone())
+                        .chain(self.doc.folder_descendant_ids(&fid))
+                        .collect();
+                    targets.retain(|t| !banned.contains(t));
+                    let cur = self
+                        .doc
+                        .folders
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(|f| f.parent_id.clone())
+                        .unwrap_or_default();
+                    let pos = targets.iter().position(|t| *t == cur).unwrap_or(0);
+                    let next = targets[(pos + 1) % targets.len()].clone();
+                    self.push_undo();
+                    if self.doc.move_folder_to_parent(&fid, &next) {
+                        self.status_text = if next.is_empty() {
+                            format!(
+                                "文件夹「{}」已移到顶层（再点「移入」继续循环）",
+                                self.doc.folder_name(&fid)
+                            )
+                        } else {
+                            format!(
+                                "文件夹「{}」已移入「{}」（再点「移入」继续循环）",
+                                self.doc.folder_name(&fid),
+                                self.doc.folder_name(&next)
+                            )
+                        };
                     } else {
-                        format!("当前表已移入文件夹：{}", self.doc.folder_name(&next))
-                    };
+                        self.status_text = "移入被拒绝（不能移入自身子级）".into();
+                    }
+                } else {
+                    let cur = self
+                        .doc
+                        .sheets
+                        .iter()
+                        .find(|sh| sh.id == self.doc.active_sheet_id)
+                        .map(|sh| sh.folder_id.clone())
+                        .unwrap_or_default();
+                    let pos = targets.iter().position(|t| *t == cur).unwrap_or(0);
+                    let next = targets[(pos + 1) % targets.len()].clone();
+                    self.push_undo();
+                    if self
+                        .doc
+                        .move_sheet_to_folder(&self.doc.active_sheet_id.clone(), &next)
+                    {
+                        self.status_text = if next.is_empty() {
+                            "当前表已移到顶层（再点「移入」继续循环）".into()
+                        } else {
+                            format!(
+                                "当前表已移入文件夹「{}」（再点「移入」继续循环）",
+                                self.doc.folder_name(&next)
+                            )
+                        };
+                    }
                 }
                 self.recalc_cache();
             }
             AppMsg::DeleteCalcFolder => {
-                let cur = self
-                    .doc
-                    .sheets
-                    .iter()
-                    .find(|sh| sh.id == self.doc.active_sheet_id)
-                    .map(|sh| sh.folder_id.clone())
-                    .unwrap_or_default();
-                if cur.is_empty() {
-                    self.status_text = "当前表不在文件夹中".into();
+                self.commit_tree_rename_if_any();
+                // 选中文件夹优先删它，否则删当前表所在文件夹；
+                // 子表/子文件夹上移一层不丢（core delete_folder）
+                let target = match &self.selected_folder_id {
+                    Some(fid) => fid.clone(),
+                    None => self
+                        .doc
+                        .sheets
+                        .iter()
+                        .find(|sh| sh.id == self.doc.active_sheet_id)
+                        .map(|sh| sh.folder_id.clone())
+                        .unwrap_or_default(),
+                };
+                if target.is_empty() {
+                    self.status_text = "未选中文件夹（当前表也不在文件夹中）".into();
                 } else {
                     self.push_undo();
-                    let name = self.doc.folder_name(&cur).to_string();
-                    if self.doc.delete_folder(&cur) {
-                        self.status_text =
-                            format!("已删除文件夹「{name}」，其中计算表回到顶层（Ctrl+Z 可撤销）");
+                    let name = self.doc.folder_name(&target).to_string();
+                    if self.doc.delete_folder(&target) {
+                        self.selected_folder_id = None;
+                        self.status_text = format!(
+                            "已删除文件夹「{name}」，子表/子文件夹上移一层不丢（Ctrl+Z 可撤销）"
+                        );
                     }
                     self.recalc_cache();
                 }
             }
+
             AppMsg::LocateSelectedSource => {
                 if let Some(idx) = self.selected_row_idx {
                     if !self.locate_row_source_in_drawing(idx) {
@@ -9607,6 +9989,58 @@ impl Component for GcspApp {
                             "当前行无图纸来源（仅公式/手动行），无法在图纸中定位".into();
                     }
                 }
+            }
+            AppMsg::DismissCheckPanel => {
+                self.check_panel_hidden = true;
+            }
+            AppMsg::SelectConst(idx) => {
+                self.selected_const_idx = idx;
+                if let Some(i) = idx {
+                    if let Some(param) = self.doc.parameters.get(i) {
+                        self.status_text = format!(
+                            "已选常量「{}」={}{}（公式中引用其名称联动，底部「删除常量」可删）",
+                            param.name, param.value, param.unit
+                        );
+                    }
+                }
+            }
+            AppMsg::NewConst => {
+                // 新建用户常量 = 新增自定义工程参数并展开参数区改名/改值
+                self.add_project_param(None);
+                self.selected_const_idx = self.doc.parameters.len().checked_sub(1);
+            }
+            AppMsg::DeleteConst => match self.selected_const_idx {
+                Some(i) if i < self.doc.parameters.len() => {
+                    self.delete_project_param(i);
+                    self.selected_const_idx = None;
+                }
+                _ => {
+                    self.status_text =
+                        "先在左栏底部常量区点选一个用户常量再删除（内置 Φ 常量不可删）".into()
+                }
+            },
+            AppMsg::ExportConsts => {
+                let csv = gcsp_core::constants_csv(&builtin_constants(), &self.doc.parameters);
+                let proj = self.doc.project_name.clone();
+                context.spawn_background(move |_| {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("导出常量表")
+                        .add_filter("CSV 表格", &["csv"])
+                        .set_file_name(format!("{proj}-常量表.csv"))
+                        .save_file();
+                    match picked {
+                        Some(path) => {
+                            // UTF-8 BOM：Excel 打开中文不乱码
+                            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+                            bytes.extend_from_slice(csv.as_bytes());
+                            match std::fs::write(&path, bytes) {
+                                Ok(_) => AppMsg::XlsxExported(Ok(path)),
+                                Err(e) => AppMsg::XlsxExported(Err(format!("导出常量失败: {e}"))),
+                            }
+                        }
+                        None => AppMsg::XlsxExported(Err("已取消导出".into())),
+                    }
+                });
             }
             AppMsg::ToggleParamsPanel => {
                 self.show_params = !self.show_params;
@@ -10272,7 +10706,7 @@ impl Component for GcspApp {
                             .count();
                         self.table_page = vis_before / TABLE_PAGE_SIZE;
                     }
-                    let seed_note = "；Shift+点同列另一格可设两行种子（文本列数字递增）";
+                    let seed_note = "；名称/部位/备注末尾数字默认逐级+1递增（1区→2区…），Shift+点同列另一格可设两行种子按差递增";
                     self.status_text = format!(
                         "已选「{}」格：拖右下角蓝方块向下填充{}；编号/引用/工程量/来源/状态不可填充",
                         TABLE_COL_NAMES[pos as usize], seed_note
@@ -11884,15 +12318,10 @@ impl Component for GcspApp {
                         self.status_text = format!("行「{}」已锁定，先解锁再改状态", row.name);
                     } else if row.kind == RowKind::Item {
                         row.review_status = st;
-                        if st == ReviewStatus::ManualOverride {
-                            row.manual_override = true;
-                        }
-                        if st == ReviewStatus::Verified || st == ReviewStatus::Pending {
-                            // 人工确认/重置后不再视为手动覆盖（公式仍保留）
-                            if st == ReviewStatus::Verified {
-                                row.manual_override = false;
-                            }
-                        }
+                        // beta.9 只有手动覆盖档置 manual_override，
+                        // 其余状态一律清（旧版待核对不清，有效状态
+                        // 仍显手动覆盖、fx 双高亮）
+                        row.manual_override = st == ReviewStatus::ManualOverride;
                         self.is_dirty = true;
                         self.status_text =
                             format!("行「{}」状态已设为「{}」", row.name, st.label());
@@ -13148,9 +13577,24 @@ impl Component for GcspApp {
                                     pal.btn_bg
                                 }))
                                 .content(if self.is_dirty {
-                                    btn_txt_bold("● 保存", pal.sel_text)
+                                    // beta.9 圆点与文字垂直居中对齐
+                                    <StackPanel as Into<View>>::into(
+                                        StackPanel::new()
+                                            .orientation(Orientation::Horizontal)
+                                            .spacing(5.0)
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .children((
+                                                Border::new()
+                                                    .background(Brush::Solid(pal.sel_text))
+                                                    .width(7.0)
+                                                    .height(7.0)
+                                                    .corner_radius(CornerRadius::uniform(3.5))
+                                                    .vertical_alignment(VerticalAlignment::Center),
+                                                btn_txt_bold("保存", pal.sel_text),
+                                            )),
+                                    )
                                 } else {
-                                    btn_txt("保存", pal.text_pri)
+                                    <TextBlock as Into<View>>::into(btn_txt("保存", pal.text_pri))
                                 })
                                 .on_click(context.message(AppMsg::SaveProject)),
                             Button::new()
@@ -13467,169 +13911,188 @@ impl Component for GcspApp {
                     .into(),
                 );
             }
-            // beta.8 多计算表左树：全部总表 / 文件夹 / 计算表 / 当前表分部
-            tree_nav_btns.push(
-                instant_select_row(
-                    if self.show_all_sheets {
-                        pal.row_sel
-                    } else {
-                        pal.surface_bg
-                    },
-                    self.show_all_sheets,
-                    pal.sel_bar,
-                    pal.grid_line,
-                    28.0,
-                    Grid::new().children((TextBlock::new()
-                        .text("全部工程总表")
-                        .foreground(fg_acc.clone())
-                        .font_size(12.5)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
-                    context.message(AppMsg::SelectCalcSheet(None)),
-                )
-                .into(),
-            );
-            // 文件夹及其下计算表，再顶层计算表
-            let mut sheet_entries: Vec<(String, String, f64)> = Vec::new();
-            for folder in &self.doc.folders {
-                sheet_entries.push((String::new(), format!("📁 {}", folder.name), 10.0));
-                for sh in self
-                    .doc
-                    .sheets
-                    .iter()
-                    .filter(|sh| sh.folder_id == folder.id)
-                {
-                    sheet_entries.push((sh.id.clone(), sh.name.clone(), 26.0));
-                }
-            }
-            for sh in self.doc.sheets.iter().filter(|sh| sh.folder_id.is_empty()) {
-                sheet_entries.push((sh.id.clone(), sh.name.clone(), 10.0));
-            }
-            for (sid, label, indent) in sheet_entries {
-                if sid.is_empty() {
-                    tree_nav_btns.push(
-                        TextBlock::new()
-                            .text(label)
-                            .foreground(fg_mut.clone())
-                            .font_size(12.0)
-                            .margin(Thickness::new(indent, 4.0, 6.0, 2.0))
-                            .into(),
-                    );
-                    continue;
-                }
-                let is_cur = !self.show_all_sheets && sid == self.doc.active_sheet_id;
-                let cnt = self.doc.sheet_item_count(&sid);
-                tree_nav_btns.push(
-                    instant_select_row(
-                        if is_cur { pal.row_sel } else { pal.surface_bg },
-                        is_cur,
-                        pal.sel_bar,
-                        pal.grid_line,
-                        28.0,
-                        Grid::new().children((TextBlock::new()
-                            .text(format!("▦ {label}（{cnt}项）"))
-                            .foreground(fg_pri.clone())
-                            .font_size(12.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(indent, 0.0, 6.0, 0.0)),)),
-                        context.message(AppMsg::SelectCalcSheet(Some(sid))),
+            // beta.9 左树：项目根 > 文件夹(可嵌套) > 计算表 >
+            // 分部（当前表）。顶部小工具栏/底部操作条在 sidebar
+            // 组装处（tree_toolbar/tree_bottom），树内只放节点行，
+            // 无一排挤裁切按钮、无独立重命名输入框。
+            // 原地重命名行预建（至多一行，Enter/✓确认 Esc/✕取消；
+            // TextBox 无按键事件，Border on_key_up 收冒泡按键，
+            // 同 calc_view Esc 先例，真机未验证）
+            let mut rename_view: Option<View> = self.tree_rename.as_ref().map(|(_, _, draft)| {
+                let sender = context.sender();
+                Border::new()
+                    .background(Brush::Solid(pal.row_sel))
+                    .on_key_up(RoutedCallback::new(move |info: KeyEventInfo| {
+                        if info.key == VirtualKey::ENTER {
+                            let _ = sender.send(AppMsg::CommitTreeRename);
+                            true
+                        } else if info.key == VirtualKey::ESCAPE {
+                            let _ = sender.send(AppMsg::CancelTreeRename);
+                            true
+                        } else {
+                            false
+                        }
+                    }))
+                    .content(
+                        Grid::new()
+                            .columns([
+                                GridLength::Star(1.0),
+                                GridLength::Pixel(30.0),
+                                GridLength::Pixel(30.0),
+                            ])
+                            .column_spacing(3.0)
+                            .margin(Thickness::new(24.0, 2.0, 4.0, 2.0))
+                            .children((
+                                themed_text_box(&pal)
+                                    .text(draft.as_str())
+                                    .on_text_changed(context.callback(|t: Rc<str>| {
+                                        AppMsg::EditTreeRenameDraft(t.to_string())
+                                    }))
+                                    .grid_column(0),
+                                Button::new()
+                                    .resource_overrides(btn_feedback_sel(&pal))
+                                    .background(Brush::Solid(pal.sel_bg))
+                                    .padding(Thickness::uniform(0.0))
+                                    .content(btn_txt_small("✓", pal.sel_text))
+                                    .on_click(context.message(AppMsg::CommitTreeRename))
+                                    .grid_column(1),
+                                Button::new()
+                                    .resource_overrides(btn_feedback(&pal))
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .padding(Thickness::uniform(0.0))
+                                    .content(btn_txt_small("✕", pal.text_pri))
+                                    .on_click(context.message(AppMsg::CancelTreeRename))
+                                    .grid_column(2),
+                            )),
                     )
-                    .into(),
-                );
-            }
-            // 计算表操作（当前表）
-            let sheet_ops: Vec<View> = [
-                ("新建表", AppMsg::AddCalcSheet),
-                ("复制表", AppMsg::DuplicateCalcSheet),
-                ("删除表", AppMsg::DeleteCalcSheet),
-                ("新建文件夹", AppMsg::AddCalcFolder),
-                ("移入文件夹", AppMsg::MoveCalcSheetFolder),
-                ("删除文件夹", AppMsg::DeleteCalcFolder),
-                ("导出当前表", AppMsg::PickExportXlsx(true)),
-                ("当前表PDF", AppMsg::PickExportPdf(true)),
-            ]
-            .into_iter()
-            .map(|(label, msg)| {
-                Button::new()
-                    .resource_overrides(btn_feedback(&pal))
-                    .background(Brush::Solid(pal.btn_bg))
-                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                    .content(btn_txt_small(label, pal.text_pri))
-                    .on_click(context.message(msg))
                     .into()
-            })
-            .collect();
-            tree_nav_btns.push(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(4.0)
-                    .margin(Thickness::new(8.0, 4.0, 8.0, 2.0))
-                    .children(sheet_ops)
-                    .into(),
-            );
-            tree_nav_btns.push(
-                Grid::new()
-                    .columns([GridLength::Star(1.0), GridLength::Auto])
-                    .margin(Thickness::new(8.0, 2.0, 8.0, 4.0))
-                    .children((
-                        themed_text_box(&pal)
-                            .placeholder_text("当前表名")
-                            .text(if self.sheet_name_draft.is_empty() {
-                                self.doc.sheet_name(&self.doc.active_sheet_id).to_string()
-                            } else {
-                                self.sheet_name_draft.clone()
-                            })
-                            .on_text_changed(
-                                context.callback(|t: Rc<str>| {
-                                    AppMsg::EditSheetNameDraft(t.to_string())
-                                }),
-                            )
-                            .grid_column(0),
-                        Button::new()
-                            .resource_overrides(btn_feedback(&pal))
-                            .background(Brush::Solid(pal.btn_bg))
-                            .content(btn_txt_small("重命名", pal.text_pri))
-                            .on_click(context.message(AppMsg::RenameCalcSheet))
-                            .grid_column(1),
-                    ))
-                    .into(),
-            );
-            // 当前表（或全部）分部目录：只到分部一级
-            for (idx, (row, ev)) in self.doc.rows.iter().zip(evals.iter()).enumerate() {
-                if row.kind != RowKind::Group || row.level != 0 {
-                    continue;
+            });
+            let root_expanded = !self.tree_collapsed.contains("root");
+            let root_label = if self.doc.project_name.trim().is_empty() {
+                "全部工程总表".to_string()
+            } else {
+                format!("{}（全部总表）", self.doc.project_name.trim())
+            };
+            tree_nav_btns.push(tree_node_row(
+                &pal,
+                2.0,
+                self.show_all_sheets && self.selected_folder_id.is_none(),
+                Some((
+                    root_expanded,
+                    context.message(AppMsg::ToggleTreeNode("root".to_string())),
+                )),
+                format!("🏠 {root_label}"),
+                true,
+                context.message(AppMsg::SelectCalcSheet(None)),
+            ));
+            if root_expanded {
+                // DFS：同级先文件夹后计算表（Vec 序即同级序）；
+                // 栈元素 (是否文件夹, id, 深度)，逆序入栈保序
+                let mut stack: Vec<(bool, String, usize)> = Vec::new();
+                for sh in self.doc.sheets_in_folder("").iter().rev() {
+                    stack.push((false, sh.id.clone(), 1));
                 }
-                if !self.show_all_sheets
-                    && self.doc.effective_sheet_id(row) != self.doc.active_sheet_id
-                {
-                    continue;
+                for f in self.doc.child_folders("").iter().rev() {
+                    stack.push((true, f.id.clone(), 1));
                 }
-                let is_sel = self.focus_group_idx == Some(idx);
-                tree_nav_btns.push(
-                    instant_select_row(
-                        if is_sel { pal.row_sel } else { pal.surface_bg },
-                        is_sel,
-                        pal.sel_bar,
-                        pal.grid_line,
-                        28.0,
-                        Grid::new().children((TextBlock::new()
-                            .text(format!(
-                                "{} {}",
-                                ev.tree_code,
-                                row.name.split('#').next().unwrap_or(&row.name)
-                            ))
-                            .foreground(fg_pri.clone())
-                            .font_size(12.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(18.0, 0.0, 6.0, 0.0)),)),
-                        context.message(AppMsg::FocusTreeBranch(Some(idx))),
-                    )
-                    .into(),
-                );
+                while let Some((is_folder, id, depth)) = stack.pop() {
+                    let indent = 2.0 + depth as f64 * 16.0;
+                    let renaming = self
+                        .tree_rename
+                        .as_ref()
+                        .is_some_and(|(f, rid, _)| *f == is_folder && *rid == id);
+                    if is_folder {
+                        let name = self.doc.folder_name(&id).to_string();
+                        let key = format!("folder:{id}");
+                        let expanded = !self.tree_collapsed.contains(&key);
+                        let has_kids = !self.doc.child_folders(&id).is_empty()
+                            || !self.doc.sheets_in_folder(&id).is_empty();
+                        if renaming {
+                            if let Some(v) = rename_view.take() {
+                                tree_nav_btns.push(v);
+                            }
+                        } else {
+                            tree_nav_btns.push(tree_node_row(
+                                &pal,
+                                indent,
+                                self.selected_folder_id.as_deref() == Some(id.as_str()),
+                                if has_kids {
+                                    Some((expanded, context.message(AppMsg::ToggleTreeNode(key))))
+                                } else {
+                                    None
+                                },
+                                format!("📁 {name}"),
+                                true,
+                                context.message(AppMsg::SelectCalcFolder(id.clone())),
+                            ));
+                        }
+                        if expanded {
+                            for sh in self.doc.sheets_in_folder(&id).iter().rev() {
+                                stack.push((false, sh.id.clone(), depth + 1));
+                            }
+                            for f in self.doc.child_folders(&id).iter().rev() {
+                                stack.push((true, f.id.clone(), depth + 1));
+                            }
+                        }
+                    } else {
+                        let name = self.doc.sheet_name(&id).to_string();
+                        let cnt = self.doc.sheet_item_count(&id);
+                        let is_cur = !self.show_all_sheets && id == self.doc.active_sheet_id;
+                        let key = format!("sheet:{id}");
+                        let expanded = !self.tree_collapsed.contains(&key);
+                        if renaming {
+                            if let Some(v) = rename_view.take() {
+                                tree_nav_btns.push(v);
+                            }
+                        } else {
+                            tree_nav_btns.push(tree_node_row(
+                                &pal,
+                                indent,
+                                is_cur && self.selected_folder_id.is_none(),
+                                if is_cur {
+                                    Some((expanded, context.message(AppMsg::ToggleTreeNode(key))))
+                                } else {
+                                    None
+                                },
+                                format!("▦ {name}（{cnt}项）"),
+                                false,
+                                context.message(AppMsg::SelectCalcSheet(Some(id.clone()))),
+                            ));
+                        }
+                        // 当前表分部目录（只到分部一级）
+                        if is_cur && expanded {
+                            let div_indent = indent + 16.0;
+                            for (idx, (row, ev)) in
+                                self.doc.rows.iter().zip(evals.iter()).enumerate()
+                            {
+                                if row.kind != RowKind::Group || row.level != 0 {
+                                    continue;
+                                }
+                                if self.doc.effective_sheet_id(row) != self.doc.active_sheet_id {
+                                    continue;
+                                }
+                                let is_sel = self.focus_group_idx == Some(idx);
+                                tree_nav_btns.push(tree_node_row(
+                                    &pal,
+                                    div_indent,
+                                    is_sel,
+                                    None,
+                                    format!(
+                                        "{} {}",
+                                        ev.tree_code,
+                                        row.name.split('#').next().unwrap_or(&row.name)
+                                    ),
+                                    false,
+                                    context.message(AppMsg::FocusTreeBranch(Some(idx))),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        let const_views: Vec<View> = builtin_constants()
+        let mut const_views: Vec<View> = builtin_constants()
             .into_iter()
             .map(|(sym, val, unit)| {
                 instant_select_row(
@@ -13670,6 +14133,60 @@ impl Component for GcspApp {
                 .into()
             })
             .collect();
+        // beta.9 常量区合并：内置 Φ 常量 + 用户常量（工程参数）
+        // 同列左栏底部；点用户常量选中（底部删除作用于它），
+        // 名称即公式变量名。新建/删除/导出在常量卡操作行。
+        if !self.doc.parameters.is_empty() {
+            const_views.push(
+                TextBlock::new()
+                    .text("用户常量（工程参数，点选后可删除）：")
+                    .foreground(fg_mut.clone())
+                    .font_size(11.0)
+                    .margin(Thickness::new(8.0, 4.0, 8.0, 2.0))
+                    .into(),
+            );
+            for (i, param) in self.doc.parameters.iter().enumerate() {
+                let is_sel = self.selected_const_idx == Some(i);
+                const_views.push(
+                    instant_select_row(
+                        if is_sel { pal.row_sel } else { pal.surface_bg },
+                        is_sel,
+                        pal.sel_bar,
+                        pal.grid_line,
+                        25.0,
+                        Grid::new()
+                            .columns([GridLength::Star(1.0), GridLength::Auto, GridLength::Auto])
+                            .column_spacing(6.0)
+                            .margin(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                            .children((
+                                TextBlock::new()
+                                    .text(param.name.as_str())
+                                    .foreground(fg_acc.clone())
+                                    .font_size(12.0)
+                                    .text_wrapping(TextWrapping::NoWrap)
+                                    .text_trimming(TextTrimming::CharacterEllipsis)
+                                    .max_lines(1)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
+                                TextBlock::new()
+                                    .text(format!("{}", param.value))
+                                    .foreground(fg_pri.clone())
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(1),
+                                TextBlock::new()
+                                    .text(param.unit.as_str())
+                                    .foreground(fg_mut.clone())
+                                    .font_size(11.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(2),
+                            )),
+                        context.message(AppMsg::SelectConst(Some(i))),
+                    )
+                    .into(),
+                );
+            }
+        }
 
         let (top_tree_ratio, bot_const_ratio) = if eff_show_constants {
             let t = self.settings.left_tree_pct.clamp(22.0, 82.0);
@@ -13677,6 +14194,113 @@ impl Component for GcspApp {
         } else {
             (96.0, 4.0)
         }; // v1.2.0: 常量区折叠后把空间让给目录树
+        // beta.9 左栏顶部小工具栏 + 底部操作条（业内参考图）：
+        // 左栏宽 clamp 216..360、卡片内衬 8*2，内宽最窄 200。
+        // 工具栏 Star/Star/30/30：两长钮各 (200-12-60)/2=64，
+        // 「新建文件夹/新建计算表」5字*11.5+内衬8=65.5 略超，
+        // 故小字内衬横 2：57.5+4=61.5<64 不裁切（默认宽 225
+        // 内宽 209、长钮 68.5 更宽裕）。底部四钮行每钮
+        // (200-12)/4=47，「重命名」3字 38.5 不裁；导出行两钮
+        // 各 98，「导出当前表」65.5 不裁。任何按钮不超左栏。
+        let small_btn = |context: &mut ViewContext<GcspApp>, label: &str, msg: AppMsg| -> Button {
+            Button::new()
+                .resource_overrides(btn_feedback(&pal))
+                .background(Brush::Solid(pal.btn_bg))
+                .padding(Thickness::new(2.0, 3.0, 2.0, 3.0))
+                .content(btn_txt_small(label, pal.text_pri))
+                .on_click(context.message(msg))
+        };
+        let tree_toolbar: View = if self.tab == WorkspaceTab::Cad {
+            Grid::new().grid_row(3).into()
+        } else {
+            Grid::new()
+                .columns([
+                    GridLength::Star(1.0),
+                    GridLength::Star(1.0),
+                    GridLength::Pixel(30.0),
+                    GridLength::Pixel(30.0),
+                ])
+                .column_spacing(4.0)
+                .grid_row(3)
+                .children((
+                    small_btn(context, "新建文件夹", AppMsg::AddCalcFolder).grid_column(0),
+                    small_btn(context, "新建计算表", AppMsg::AddCalcSheet).grid_column(1),
+                    small_btn(context, "↑", AppMsg::TreeMoveSibling(-1)).grid_column(2),
+                    small_btn(context, "↓", AppMsg::TreeMoveSibling(1)).grid_column(3),
+                ))
+                .into()
+        };
+        let tree_bottom: View = if self.tab == WorkspaceTab::Cad {
+            Grid::new().grid_row(5).into()
+        } else if let Some(fid) = &self.selected_folder_id {
+            StackPanel::new()
+                .spacing(4.0)
+                .grid_row(5)
+                .children((
+                    TextBlock::new()
+                        .text(format!("已选文件夹：{}", self.doc.folder_name(fid)))
+                        .foreground(fg_mut.clone())
+                        .font_size(11.0)
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .max_lines(1),
+                    Grid::new()
+                        .columns([
+                            GridLength::Star(1.0),
+                            GridLength::Star(1.0),
+                            GridLength::Star(1.0),
+                        ])
+                        .column_spacing(4.0)
+                        .children((
+                            small_btn(context, "重命名", AppMsg::BeginTreeRename).grid_column(0),
+                            small_btn(context, "移入", AppMsg::MoveTreeNodeInto).grid_column(1),
+                            small_btn(context, "删除文件夹", AppMsg::DeleteCalcFolder)
+                                .grid_column(2),
+                        )),
+                ))
+                .into()
+        } else {
+            StackPanel::new()
+                .spacing(4.0)
+                .grid_row(5)
+                .children((
+                    TextBlock::new()
+                        .text(format!(
+                            "当前表：{}",
+                            self.doc.sheet_name(&self.doc.active_sheet_id)
+                        ))
+                        .foreground(fg_mut.clone())
+                        .font_size(11.0)
+                        .text_wrapping(TextWrapping::NoWrap)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .max_lines(1),
+                    Grid::new()
+                        .columns([
+                            GridLength::Star(1.0),
+                            GridLength::Star(1.0),
+                            GridLength::Star(1.0),
+                            GridLength::Star(1.0),
+                        ])
+                        .column_spacing(4.0)
+                        .children((
+                            small_btn(context, "重命名", AppMsg::BeginTreeRename).grid_column(0),
+                            small_btn(context, "复制", AppMsg::DuplicateCalcSheet).grid_column(1),
+                            small_btn(context, "删除", AppMsg::DeleteCalcSheet).grid_column(2),
+                            small_btn(context, "移入", AppMsg::MoveTreeNodeInto).grid_column(3),
+                        )),
+                    Grid::new()
+                        .columns([GridLength::Star(1.0), GridLength::Star(1.0)])
+                        .column_spacing(4.0)
+                        .children((
+                            small_btn(context, "导出当前表", AppMsg::PickExportXlsx(true))
+                                .grid_column(0),
+                            small_btn(context, "当前表PDF", AppMsg::PickExportPdf(true))
+                                .grid_column(1),
+                        )),
+                ))
+                .into()
+        };
+
         let sidebar = Grid::new()
             .rows([
                 GridLength::Star(top_tree_ratio),
@@ -13695,7 +14319,9 @@ impl Component for GcspApp {
                             GridLength::Auto,
                             GridLength::Auto,
                             GridLength::Auto,
+                            GridLength::Auto,
                             GridLength::Star(1.0),
+                            GridLength::Auto,
                         ])
                         .row_spacing(6.0)
                         .children((
@@ -13739,9 +14365,11 @@ impl Component for GcspApp {
                                         .on_click(context.message(AppMsg::ToggleSidebar))
                                         .grid_column(1),
                                 )),
+                            tree_toolbar,
                             ScrollViewer::new()
-                                .grid_row(3)
+                                .grid_row(4)
                                 .content(StackPanel::new().spacing(0.0).children(tree_nav_btns)),
+                            tree_bottom,
                         )),
                 )
                 .grid_row(0),
@@ -13761,7 +14389,7 @@ impl Component for GcspApp {
                     Thickness::uniform(8.0),
                     8.0,
                     Grid::new()
-                        .rows([GridLength::Auto, GridLength::Star(1.0)])
+                        .rows([GridLength::Auto, GridLength::Auto, GridLength::Star(1.0)])
                         .row_spacing(4.0)
                         .children((
                             Grid::new()
@@ -13789,10 +14417,28 @@ impl Component for GcspApp {
                                         .on_click(context.message(AppMsg::ToggleConstants))
                                         .grid_column(1),
                                 )),
+                            // beta.9 常量操作行：新建/删除/导出常量
+                            // （三钮均分内宽，最窄 200/3=64，
+                            // 「新建常量」4字 50 不裁切）
+                            Grid::new()
+                                .columns([
+                                    GridLength::Star(1.0),
+                                    GridLength::Star(1.0),
+                                    GridLength::Star(1.0),
+                                ])
+                                .column_spacing(4.0)
+                                .grid_row(1)
+                                .children((
+                                    small_btn(context, "新建常量", AppMsg::NewConst).grid_column(0),
+                                    small_btn(context, "删除常量", AppMsg::DeleteConst)
+                                        .grid_column(1),
+                                    small_btn(context, "导出常量", AppMsg::ExportConsts)
+                                        .grid_column(2),
+                                )),
                             {
                                 let const_body: View = if eff_show_constants {
                                     ScrollViewer::new()
-                                        .grid_row(1)
+                                        .grid_row(2)
                                         .content(
                                             StackPanel::new().spacing(0.0).children(const_views),
                                         )
@@ -13806,7 +14452,7 @@ impl Component for GcspApp {
                                         })
                                         .foreground(fg_mut.clone())
                                         .font_size(11.0)
-                                        .grid_row(1)
+                                        .grid_row(2)
                                         .into()
                                 };
                                 const_body
@@ -13869,11 +14515,41 @@ impl Component for GcspApp {
                     }).collect();
                 // 工程参数表编辑区：层高/墙厚/保温系数等存 doc.parameters，
                 // 公式引用参数名联动（core 参数模型）。
+                // beta.9 参数面板限高内滚（约客户区高 40%，
+                // 180..320）+ 明显收起按钮：展开时表格仍可见可
+                // 操作，不再 13 行参数占满整个计算表区
+                let params_max_h = if self.client_size_dip.1 > 0.0 {
+                    (self.client_size_dip.1 * 0.40).clamp(180.0, 320.0)
+                } else {
+                    260.0
+                };
                 let params_panel: View = if self.show_params {
-                    let mut items: Vec<View> = Vec::new();
+                    let mut items: Vec<View> = vec![
+                        Grid::new()
+                            .columns([GridLength::Star(1.0), GridLength::Auto])
+                            .children((
+                                TextBlock::new()
+                                    .text(format!(
+                                        "工程参数（{} 项，改值后引用参数名的公式自动联动）",
+                                        self.doc.parameters.len()
+                                    ))
+                                    .foreground(fg_acc.clone())
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
+                                Button::new()
+                                    .resource_overrides(btn_feedback(&pal))
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .padding(Thickness::new(8.0, 2.0, 8.0, 2.0))
+                                    .content(btn_txt_small("收起 ▲", pal.text_acc))
+                                    .on_click(context.message(AppMsg::ToggleParamsPanel))
+                                    .grid_column(1),
+                            ))
+                            .into(),
+                    ];
                     let mut preset_btns: Vec<View> = vec![
                         TextBlock::new()
-                            .text("工程参数（改值后引用参数名的公式自动联动）：")
+                            .text("添加预设：")
                             .foreground(fg_acc.clone())
                             .font_size(12.0)
                             .vertical_alignment(VerticalAlignment::Center)
@@ -14018,7 +14694,9 @@ impl Component for GcspApp {
                         pal.border,
                         Thickness::new(8.0, 6.0, 8.0, 6.0),
                         8.0,
-                        StackPanel::new().spacing(4.0).children(items),
+                        ScrollViewer::new()
+                            .max_height(params_max_h)
+                            .content(StackPanel::new().spacing(3.0).children(items)),
                     )
                     .into()
                 } else {
@@ -14066,7 +14744,7 @@ impl Component for GcspApp {
                     pal.toolbar_bg, pal.border, Thickness::new(8.0, 5.0, 8.0, 5.0), 8.0,
                     StackPanel::new().spacing(4.0).children((
                     StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children((
-                        Button::new().resource_overrides(btn_feedback_sel(&pal)).background(Brush::Solid(pal.btn_active_bg)).content(btn_txt("+明细", pal.sel_text)).on_click(context.message(AppMsg::AddItemRow)),
+                        Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt_bold("+明细", pal.sel_text)).on_click(context.message(AppMsg::AddItemRow)),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("+分部", pal.text_pri)).on_click(context.message(AppMsg::AddGroupRow)),
                         Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("复制", pal.text_pri)).on_click(context.message(AppMsg::DuplicateSelectedRow)),
                         Button::new().resource_overrides(btn_feedback_danger(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("删除", pal.text_pri)).on_click(context.message(AppMsg::DeleteSelectedRow)),
@@ -14120,7 +14798,10 @@ impl Component for GcspApp {
                                 .font_size(11.5).vertical_alignment(VerticalAlignment::Center).into(),
                         ];
                         for st in [ReviewStatus::Pending, ReviewStatus::Verified, ReviewStatus::ManualOverride, ReviewStatus::FormulaOnly] {
-                            let active = r.review_status == st;
+                            // beta.9 只当前有效状态选中态，另一普通态
+                            // （旧版按存储状态判，手动覆盖/错误时与
+                            // 有效状态不一致，看似双高亮）
+                            let active = cur == st;
                             btns.push(Button::new().resource_overrides(if active { btn_feedback_sel(&pal) } else { if active { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if active { pal.sel_bg } else { pal.btn_bg }))
                                 .content(btn_txt_small(st.label(), if active { pal.sel_text } else { pal.text_pri }))
                                 .on_click(context.message(AppMsg::SetRowReviewStatus(sel_idx_for_status, st))).into());
@@ -14274,15 +14955,44 @@ impl Component for GcspApp {
 
                 // 公式检查结果条（点「公式检查」后显示，可定位行）
                 // beta.34 无问题只在按钮显示 ✓，不常驻一行
-                let check_panel: View = if self.check_ran && !self.check_issues.is_empty() {
+                // beta.9 检查结果限高滚动 + 关闭按钮（按钮结果
+                // 色保留，重新点公式检查再展开），表格不被挤没
+                let check_max_h = if self.client_size_dip.1 > 0.0 {
+                    (self.client_size_dip.1 * 0.28).clamp(120.0, 220.0)
+                } else {
+                    170.0
+                };
+                let check_panel: View = if self.check_ran
+                    && !self.check_issues.is_empty()
+                    && !self.check_panel_hidden
+                {
                     let errs = self.check_issues.iter().filter(|i| i.is_error()).count();
                     let warns = self.check_issues.len() - errs;
                     let mut items: Vec<View> = vec![
-                        TextBlock::new().text(if self.check_issues.is_empty() {
-                            "公式检查：未发现问题 ✓".into()
-                        } else {
-                            format!("公式检查：{errs} 个错误、{warns} 个警告")
-                        }).foreground(if errs > 0 { Brush::Solid(pal.warn) } else { fg_acc.clone() }).font_size(12.0).into(),
+                        Grid::new()
+                            .columns([GridLength::Star(1.0), GridLength::Auto])
+                            .children((
+                                TextBlock::new()
+                                    .text(format!(
+                                        "公式检查：{errs} 个错误、{warns} 个警告（点「定位」跳到对应行）"
+                                    ))
+                                    .foreground(if errs > 0 {
+                                        Brush::Solid(pal.warn)
+                                    } else {
+                                        fg_acc.clone()
+                                    })
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
+                                Button::new()
+                                    .resource_overrides(btn_feedback(&pal))
+                                    .background(Brush::Solid(pal.btn_bg))
+                                    .padding(Thickness::new(8.0, 2.0, 8.0, 2.0))
+                                    .content(btn_txt_small("关闭 ✕", pal.text_acc))
+                                    .on_click(context.message(AppMsg::DismissCheckPanel))
+                                    .grid_column(1),
+                            ))
+                            .into(),
                     ];
                     for (ii, issue) in self.check_issues.iter().take(50).enumerate() {
                         let row_txt = issue.row_index.map(|r| format!("第{}行 ", r + 1)).unwrap_or_default();
@@ -14298,9 +15008,21 @@ impl Component for GcspApp {
                         items.push(TextBlock::new().text(format!("（共 {} 条，只显示前 50 条）", self.check_issues.len()))
                             .foreground(fg_mut.clone()).font_size(11.0).into());
                     }
-                    round_card(pal.grp1_bg, if errs > 0 { pal.warn } else { pal.border },
-                        Thickness::new(8.0, 6.0, 8.0, 6.0), 8.0,
-                        StackPanel::new().spacing(3.0).children(items)).grid_row(2).into()
+                    round_card(
+                        pal.grp1_bg,
+                        if errs > 0 {
+                            pal.check_err_border
+                        } else {
+                            pal.border
+                        },
+                        Thickness::new(8.0, 6.0, 8.0, 6.0),
+                        8.0,
+                        ScrollViewer::new()
+                            .max_height(check_max_h)
+                            .content(StackPanel::new().spacing(3.0).children(items)),
+                    )
+                    .grid_row(2)
+                    .into()
                 } else {
                     Grid::new().grid_row(2).into()
                 };
@@ -14334,8 +15056,8 @@ impl Component for GcspApp {
                     Border::new().background(Brush::Solid(pal.header_bg)).border_brush(Brush::Solid(pal.border)).border_thickness(Thickness::uniform(1.0)),
                     Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                         lined_cell(0, "编号", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                        lined_cell(1, if self.settings.show_location_col { "部位" } else { "" }, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                        lined_cell(2, "项目名称", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                        lined_cell(1, "项目名称", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                        lined_cell(2, if self.settings.show_location_col { "部位" } else { "" }, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
                         lined_cell(3, "计算公式", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
                         lined_cell(4, "件数", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
                         lined_cell(5, "单位", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
@@ -14510,8 +15232,8 @@ impl Component for GcspApp {
                         if is_sel {
                             let eg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 col0,
-                                themed_text_box(&pal).placeholder_text("部位").text(self.draft.location.as_str()).on_text_changed(context.callback(msg_edit_location)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
-                                themed_text_box(&pal).text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
+                                themed_text_box(&pal).text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
+                                themed_text_box(&pal).placeholder_text("部位").text(self.draft.location.as_str()).on_text_changed(context.callback(msg_edit_location)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
                                 lined_cell(3, &xj_formula, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(4, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(5, &u_txt, pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
@@ -14527,8 +15249,8 @@ impl Component for GcspApp {
                         } else {
                             let rg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 col0,
-                                lined_cell(1, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(2, row.name.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(1, row.name.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(2, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(3, &xj_formula, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(4, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(5, &u_txt, pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
@@ -14559,8 +15281,8 @@ impl Component for GcspApp {
                         if is_sel {
                             let eg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 themed_text_box(&pal).placeholder_text(ev.tree_code.as_str()).text(self.draft.custom_code.as_str()).on_text_changed(context.callback(msg_edit_custom_code)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(0),
-                                themed_text_box(&pal).placeholder_text("部位").text(self.draft.location.as_str()).on_text_changed(context.callback(msg_edit_location)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
-                                themed_text_box(&pal).placeholder_text("名称").text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
+                                themed_text_box(&pal).placeholder_text("名称").text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
+                                themed_text_box(&pal).placeholder_text("部位").text(self.draft.location.as_str()).on_text_changed(context.callback(msg_edit_location)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
                                 themed_text_box(&pal).placeholder_text("计算公式").text(self.draft.formula.as_str()).on_text_changed(context.callback(msg_edit_formula)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(3),
                                 themed_text_box(&pal).placeholder_text("件数").text(self.draft.count_expr.as_str()).on_text_changed(context.callback(msg_edit_count)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(4),
                                 ComboBox::new().items_source(UNIT_OPTIONS).selected_index(cur_unit_idx).horizontal_alignment(HorizontalAlignment::Stretch).vertical_alignment(VerticalAlignment::Center).on_selection_changed(context.callback(AppMsg::SelectUnitDropdown)).margin(Thickness::uniform(2.0)).grid_column(5),
@@ -14590,8 +15312,8 @@ impl Component for GcspApp {
                         } else {
                             let rg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 lined_cell(0, ev.tree_code.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(1, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(2, row.name.as_str(), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(1, row.name.as_str(), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(2, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
                                 // beta.31 C2 公式列显示代入值；代号公式在 fx 栏/选中编辑框
                                 lined_cell(3, formula_display.get(&idx).map(|s| s.as_str()).unwrap_or(row.formula.as_str()), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(4, row.count_expr.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
@@ -14684,7 +15406,7 @@ impl Component for GcspApp {
                             }
                         }
                         if !is_sel {
-                            // 可填充列跨度 A：部位(1)..单位(5)
+                            // 可填充列跨度 A：名称(1)..单位(5)（含部位2）
                             let span_a_x = table_bounds[0];
                             let span_a_w = table_bounds[5] - table_bounds[0];
                             if span_a_w > 0.0 {
@@ -15431,7 +16153,7 @@ impl Component for GcspApp {
                     // beta.30 B5 步骤③层高表格：图幅/楼层/层高/层数/状态，
                     // 缺项标红；仅当前幅可编辑（点行选幅），其余只读
                     let storey_table: View = if disp_step == 2 {
-                        let red = Color::argb(255, 220, 38, 38);
+                        let red = pal.danger_text; // beta.9 走调色板
                         let mut rows: Vec<View> = vec![
                             Grid::new().columns([GridLength::Pixel(150.0), GridLength::Pixel(110.0), GridLength::Pixel(110.0), GridLength::Pixel(80.0), GridLength::Star(1.0)])
                                 .column_spacing(6.0).children((
