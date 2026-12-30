@@ -10,14 +10,31 @@
 //! 工程量，复用 [`crate::bill_of_quantities_rows`] 聚合）、计算式明细
 //! （名称含部位/公式/结果含不计入总量标记/来源追溯/状态，取数与 xlsx 计算书一致）、工程
 //! 参数表。A4 纵向，多页分页、表头重复、页脚页码（第 X 页 / 共 Y 页）。
+//! beta.8：范围参数（全部总表 / 当前计算表），标题块明示口径，
+//! 清单与明细按范围过滤行。
 
-use crate::bill_of_quantities_rows;
+use crate::{
+    bill_of_quantities_rows_scoped, calc_sheets_for_export, export_scope_label, row_in_scope,
+    sheet_display_name,
+};
 use gcsp_core::{ProjectDoc, ReviewStatus, RowKind, evaluate_tree};
 use std::path::Path;
 
-/// 导出 PDF 计算书到 `path`。空工程也生成带占位行的完整文档。
+/// 导出 PDF 计算书到 `path`（全部工程总表）。空工程也生成带占位行
+/// 的完整文档。
 pub fn export_to_pdf(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
-    let bytes = build_pdf_bytes(doc, &now_parts());
+    export_to_pdf_scoped(doc, path, None)
+}
+
+/// 按范围导出 PDF 计算书（beta.8）：`sheet_id = None` 为全部工程
+/// 总表（所有计算表），`Some(id)` 为当前计算表（清单/明细只含该
+/// 表行，不计入总量行仍排除出清单总量）。标题块明示导出范围口径。
+pub fn export_to_pdf_scoped(
+    doc: &ProjectDoc,
+    path: &Path,
+    sheet_id: Option<&str>,
+) -> Result<(), String> {
+    let bytes = build_pdf_bytes(doc, &now_parts(), sheet_id);
     std::fs::write(path, bytes).map_err(|e| format!("保存 PDF 失败: {e}"))
 }
 
@@ -512,7 +529,11 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
+fn build_pages(doc: &ProjectDoc, now: &NowParts, sheet_id: Option<&str>) -> Vec<String> {
+    // 同 xlsx：规范化多表结构后取数，不改调用方 doc
+    let mut owned = doc.clone();
+    owned.ensure_sheets();
+    let doc = &owned;
     let mut layout = Layout::new();
     let project = if doc.project_name.trim().is_empty() {
         "（未命名工程）".to_string()
@@ -543,8 +564,24 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
         );
         layout.y -= 19.0;
     }
-    let item_count = doc.rows.iter().filter(|r| r.kind == RowKind::Item).count();
-    let bill = bill_of_quantities_rows(doc);
+    // 导出范围口径（beta.8）：标题块明示全部总表 / 当前计算表
+    let scope_label = export_scope_label(doc, sheet_id);
+    layout.text(
+        PAGE_W / 2.0,
+        layout.y - 11.0,
+        11.0,
+        &format!("导出范围：{scope_label}"),
+        Align::Center,
+        true,
+        BLACK,
+    );
+    layout.y -= 20.0;
+    let item_count = doc
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Item && row_in_scope(doc, r, sheet_id))
+        .count();
+    let bill = bill_of_quantities_rows_scoped(doc, sheet_id);
     let meta = format!(
         "导出日期：{}　计算行 {} 行　清单 {} 项",
         now.date,
@@ -657,16 +694,23 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
         },
     ];
     let evals = evaluate_tree(doc);
-    let detail_rows: Vec<PdfRow> = if doc.rows.is_empty() {
+    let scoped_rows: Vec<(&gcsp_core::CalcRow, &gcsp_core::EvalRowOutput)> = doc
+        .rows
+        .iter()
+        .zip(evals.iter())
+        .filter(|(row, _)| row_in_scope(doc, row, sheet_id))
+        .collect();
+    // 全部总表且多张计算表时，明细名称格标注所属计算表防混读
+    let show_sheet_line = sheet_id.is_none() && calc_sheets_for_export(doc, None).len() > 1;
+    let detail_rows: Vec<PdfRow> = if scoped_rows.is_empty() {
         vec![PdfRow::Span {
             text: "（暂无计算行）".into(),
             shade: false,
             bold: false,
         }]
     } else {
-        doc.rows
+        scoped_rows
             .iter()
-            .zip(evals.iter())
             .map(|(row, ev)| {
                 let indent = "  ".repeat(row.level as usize);
                 if row.kind == RowKind::Group {
@@ -689,6 +733,12 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
                     };
                 }
                 let mut name = format!("{indent}{}", row.name);
+                if show_sheet_line {
+                    name.push_str(&format!(
+                        "\n计算表：{}",
+                        sheet_display_name(doc, &doc.effective_sheet_id(row))
+                    ));
+                }
                 // 部位（beta.7）：名称格内第二行列示，不新增列挤压版式
                 if !row.location.trim().is_empty() {
                     name.push_str(&format!("\n部位：{}", row.location.trim()));
@@ -844,8 +894,8 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
 
 // ---------- PDF 文件组装（对象 / xref / trailer） ----------
 
-fn build_pdf_bytes(doc: &ProjectDoc, now: &NowParts) -> Vec<u8> {
-    let pages = build_pages(doc, now);
+fn build_pdf_bytes(doc: &ProjectDoc, now: &NowParts, sheet_id: Option<&str>) -> Vec<u8> {
+    let pages = build_pages(doc, now, sheet_id);
     let page_count = pages.len();
 
     // 对象编号：1 Catalog / 2 Pages / 3 Type0 字体 / 4 CIDFont /
@@ -986,7 +1036,7 @@ mod tests {
 
     #[test]
     fn pdf_header_cmap_font_and_chinese_hex() {
-        let bytes = build_pdf_bytes(&sample_doc(), &fixed_now());
+        let bytes = build_pdf_bytes(&sample_doc(), &fixed_now(), None);
         assert!(bytes.starts_with(b"%PDF"), "须以 %PDF 开头");
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("/UniGB-UCS2-H"), "须含预定义 CMap");
@@ -1032,7 +1082,7 @@ mod tests {
             parameters: Vec::new(),
             ..Default::default()
         };
-        let bytes = build_pdf_bytes(&empty, &fixed_now());
+        let bytes = build_pdf_bytes(&empty, &fixed_now(), None);
         assert!(bytes.starts_with(b"%PDF"));
         assert!(count_pages(&bytes) >= 1);
         let text = String::from_utf8_lossy(&bytes);
@@ -1072,7 +1122,7 @@ mod tests {
             rows,
             ..sample_doc()
         };
-        let bytes = build_pdf_bytes(&doc, &fixed_now());
+        let bytes = build_pdf_bytes(&doc, &fixed_now(), None);
         let pages = count_pages(&bytes);
         assert!(pages >= 3, "120 行应多页，实际 {pages} 页");
         let text = String::from_utf8_lossy(&bytes);

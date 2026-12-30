@@ -1,6 +1,9 @@
 //! 公式/工程检查：`check_project(doc) -> Vec<Issue>`。
 //! 覆盖语法错误、循环引用、空引用、未知变量、引用代码重复、
 //! 单位冲突（明显不一致时）、负数异常，以及求值错误/前向引用。
+//! beta.8 多计算表：引用代码重复/R 标签/量纲/引用图均按表独立
+//! （同名 var 不同表不冲突，同表重复报错）；跨表引用不报未知
+//! 变量、不建引用边，由 evaluate_tree 的跨表错误经 EvalError 呈现。
 
 use crate::formula::{BinOp, Expr, collect_vars, parse_formula};
 use crate::{
@@ -342,19 +345,27 @@ fn row_display(doc: &ProjectDoc, idx: usize) -> String {
 pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
     let mut issues: Vec<Issue> = Vec::new();
 
-    // ---- 变量注册表：引用代码 -> 行下标；R 序号 -> 行下标 ----
-    let mut var_owner: HashMap<String, usize> = HashMap::new();
-    let mut rtag_owner: HashMap<String, usize> = HashMap::new();
-    let mut seq = 0usize;
+    // ---- 变量注册表（按表独立）：(表, 引用代码) -> 行下标；
+    // (表, R 序号) -> 行下标；另记 var_name 定义在哪些表（跨表判定） ----
+    let sheet_ids = doc.effective_sheet_ids();
+    let mut var_owner: HashMap<(String, String), usize> = HashMap::new();
+    let mut var_sheets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut rtag_owner: HashMap<(String, String), usize> = HashMap::new();
+    let mut seq_by_sheet: HashMap<String, usize> = HashMap::new();
     for (idx, row) in doc.rows.iter().enumerate() {
         if row.kind != RowKind::Item {
             continue;
         }
-        seq += 1;
-        rtag_owner.insert(format!("R{seq}"), idx);
+        let seq = seq_by_sheet.entry(sheet_ids[idx].clone()).or_insert(0);
+        *seq += 1;
+        rtag_owner.insert((sheet_ids[idx].clone(), format!("R{seq}")), idx);
         let vn = row.var_name.trim();
         if !vn.is_empty() {
-            if let Some(&first) = var_owner.get(vn) {
+            let sheets_of_var = var_sheets.entry(vn.to_string()).or_default();
+            if !sheets_of_var.contains(&sheet_ids[idx]) {
+                sheets_of_var.push(sheet_ids[idx].clone());
+            }
+            if let Some(&first) = var_owner.get(&(sheet_ids[idx].clone(), vn.to_string())) {
                 issues.push(Issue::new(
                     IssueSeverity::Error,
                     IssueKind::DuplicateVarName,
@@ -367,7 +378,7 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                     ),
                 ));
             } else {
-                var_owner.insert(vn.to_string(), idx);
+                var_owner.insert((sheet_ids[idx].clone(), vn.to_string()), idx);
             }
         }
     }
@@ -466,10 +477,11 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
         }
     }
 
-    // ---- 变量量纲表 ----
-    let mut var_dims: HashMap<String, Option<Dim>> = HashMap::new();
+    // ---- 变量量纲表（按表独立）：基础量纲（内置/参数/量测）每表
+    // 一份，行变量/R 标签只进本表，避免他表同名变量量纲串扰 ----
+    let mut base_dims: HashMap<String, Option<Dim>> = HashMap::new();
     for (k, _, u) in builtin_constants() {
-        var_dims.insert(k.to_string(), unit_dim(u));
+        base_dims.insert(k.to_string(), unit_dim(u));
     }
     for param in &doc.parameters {
         let name = param.name.trim();
@@ -479,23 +491,27 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
             } else {
                 unit_dim(&param.unit)
             };
-            var_dims.insert(name.to_string(), dim);
+            base_dims.insert(name.to_string(), dim);
         }
     }
     for m in &doc.measurements {
-        var_dims.insert(m.id.clone(), unit_dim(&m.unit));
+        base_dims.insert(m.id.clone(), unit_dim(&m.unit));
     }
+    let mut var_dims_by_sheet: HashMap<String, HashMap<String, Option<Dim>>> = HashMap::new();
     for (idx, row) in doc.rows.iter().enumerate() {
         if row.kind != RowKind::Item {
             continue;
         }
         let d = unit_dim(&row.unit);
-        if let Some((tag, _)) = rtag_owner.iter().find(|&(_, &i)| i == idx) {
-            var_dims.insert(tag.clone(), d);
+        let dims = var_dims_by_sheet
+            .entry(sheet_ids[idx].clone())
+            .or_insert_with(|| base_dims.clone());
+        if let Some(((_, tag), _)) = rtag_owner.iter().find(|&(_, &i)| i == idx) {
+            dims.insert(tag.clone(), d);
         }
         let vn = row.var_name.trim();
         if !vn.is_empty() {
-            var_dims.entry(vn.to_string()).or_insert(d);
+            dims.entry(vn.to_string()).or_insert(d);
         }
     }
 
@@ -576,10 +592,19 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                         {
                             continue;
                         }
-                        if let Some(&owner) = var_owner.get(&r) {
+                        if let Some(&owner) = var_owner.get(&(sheet_ids[idx].clone(), r.clone())) {
                             row_edges.push(owner);
-                        } else if let Some(&owner) = rtag_owner.get(&r.to_ascii_uppercase()) {
-                            // 仅 R<数字> 形式才算行号引用
+                        } else if var_sheets
+                            .get(&r)
+                            .is_some_and(|ss| ss.iter().any(|sid| sid != &sheet_ids[idx]))
+                        {
+                            // 跨计算表引用：不报未知变量、不建边（防误判
+                            // 循环/前向），evaluate_tree 会明确报错，
+                            // 下方求值段以 EvalError 呈现
+                        } else if let Some(&owner) =
+                            rtag_owner.get(&(sheet_ids[idx].clone(), r.to_ascii_uppercase()))
+                        {
+                            // 仅 R<数字> 形式才算行号引用（本表 R 标签）
                             let is_rtag = r.len() > 1
                                 && (r.starts_with('R') || r.starts_with('r'))
                                 && r[1..].chars().all(|c| c.is_ascii_digit());
@@ -594,7 +619,11 @@ pub fn check_project(doc: &ProjectDoc) -> Vec<Issue> {
                     }
                     if field == "公式" {
                         let mut conflicts = Vec::new();
-                        let inferred = infer_dim(&ast, &var_dims, &mut conflicts);
+                        let empty_dims = HashMap::new();
+                        let var_dims = var_dims_by_sheet
+                            .get(&sheet_ids[idx])
+                            .unwrap_or(&empty_dims);
+                        let inferred = infer_dim(&ast, var_dims, &mut conflicts);
                         for c in conflicts {
                             issues.push(Issue::new(
                                 IssueSeverity::Warning,
@@ -813,6 +842,9 @@ mod tests {
             parameters: Vec::new(),
             diff_records: Vec::new(),
             layer_assignments: Vec::new(),
+            sheets: Vec::new(),
+            folders: Vec::new(),
+            active_sheet_id: String::new(),
         }
     }
 
@@ -1035,5 +1067,72 @@ mod tests {
         assert!(ks.contains(&IssueKind::NegativeValue), "{ks:?}");
         assert!(ks.contains(&IssueKind::ForwardReference), "{ks:?}");
         assert!(ks.contains(&IssueKind::EvalError), "{ks:?}");
+    }
+
+    #[test]
+    fn multi_sheet_duplicate_var_and_cross_reference() {
+        // beta.8：同名 var 不同表不冲突；同表重复报错；跨表引用
+        // 报 EvalError 且文案明确，不报未知变量/前向/循环
+        let mut doc = doc_with(vec![
+            CalcRow::item(1, Specialty::Civil, "V墙", "表一墙", "10", "1", "m³", ""),
+            CalcRow::item(1, Specialty::Civil, "", "表一引用", "V墙+R1", "1", "m³", ""),
+        ]);
+        doc.ensure_sheets();
+        let s2 = doc.add_sheet("表二", "");
+        let mut own = CalcRow::item(1, Specialty::Civil, "V墙", "表二墙", "3", "1", "m³", "");
+        own.sheet_id = s2.clone();
+        let mut use_own =
+            CalcRow::item(1, Specialty::Civil, "", "表二引用", "V墙+R1", "1", "m³", "");
+        use_own.sheet_id = s2.clone();
+        doc.rows.extend([own, use_own]);
+        let issues = check_project(&doc);
+        assert!(
+            !issues.iter().any(|i| i.kind == IssueKind::DuplicateVarName),
+            "同名 var 不同表不冲突: {issues:?}"
+        );
+        assert!(issues.is_empty(), "两表各自引用/R1 无问题: {issues:?}");
+
+        // 表二再加同名 V墙 -> 同表重复报错
+        let mut dup = CalcRow::item(1, Specialty::Civil, "V墙", "表二重墙", "4", "1", "m³", "");
+        dup.sheet_id = s2.clone();
+        doc.rows.push(dup);
+        let issues = check_project(&doc);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == IssueKind::DuplicateVarName && i.row_index == Some(4)),
+            "同表重复报错: {issues:?}"
+        );
+
+        // 表二引用只在表一定义的变量 -> 跨表 EvalError，无未知变量
+        doc.rows[0].var_name = "V独有".into();
+        doc.rows[1].formula = "V独有".into();
+        let mut cross = CalcRow::item(
+            1,
+            Specialty::Civil,
+            "",
+            "跨表引用",
+            "V独有*2",
+            "1",
+            "m³",
+            "",
+        );
+        cross.sheet_id = s2;
+        doc.rows.push(cross);
+        let issues = check_project(&doc);
+        let cross_issues: Vec<_> = issues.iter().filter(|i| i.row_index == Some(5)).collect();
+        assert_eq!(cross_issues.len(), 1, "{issues:?}");
+        assert_eq!(cross_issues[0].kind, IssueKind::EvalError);
+        assert!(
+            cross_issues[0]
+                .message
+                .contains("跨计算表引用 'V独有'（在「计算表1」），一期不支持"),
+            "{}",
+            cross_issues[0].message
+        );
+        assert!(
+            !issues.iter().any(|i| i.kind == IssueKind::UnknownVariable),
+            "跨表引用不报未知变量: {issues:?}"
+        );
     }
 }

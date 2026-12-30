@@ -1141,15 +1141,27 @@ enum AppMsg {
     SaveProject,
     PickSaveProject,
     ProjectSaved(Result<PathBuf, String>),
-    PickExportXlsx,
-    /// beta.12 导出 PDF 计算书（清单+公式+来源）
-    PickExportPdf,
+    /// beta.8 导出 Excel：true=当前计算表，false=全部工程总表
+    PickExportXlsx(bool),
+    /// beta.12 导出 PDF 计算书（清单+公式+来源）；beta.8 同上范围
+    PickExportPdf(bool),
     XlsxExported(Result<PathBuf, String>),
 
     SelectRow(usize),
     ToggleGroupCollapse(usize),
     ExpandAllGroups(bool),
     FocusTreeBranch(Option<usize>),
+    /// beta.8 多计算表：None=全部工程总表，Some(id)=切换当前表
+    SelectCalcSheet(Option<String>),
+    AddCalcSheet,
+    AddCalcFolder,
+    DuplicateCalcSheet,
+    DeleteCalcSheet,
+    EditSheetNameDraft(String),
+    RenameCalcSheet,
+    /// beta.8 当前表移入下一文件夹（循环，含顶层）
+    MoveCalcSheetFolder,
+    DeleteCalcFolder,
     ToggleFocusOnly,
     LocateSelectedSource,
 
@@ -3010,6 +3022,11 @@ struct GcspApp {
     /// 设置，右下角填充柄拖拽向下填充；编号/引用/工程量/来源/
     /// 状态无单元格选中（点击只选行）。与 selected_row_idx 同步
     /// （选中格所在行即编辑行），普通选行时清除。
+    /// beta.8 全部工程总表视图（true 显示所有计算表行汇总；
+    /// false 只显示当前表 doc.active_sheet_id）
+    show_all_sheets: bool,
+    /// beta.8 当前表重命名草稿（切表时同步表名）
+    sheet_name_draft: String,
     cell_sel: Option<(usize, u8)>,
     /// beta.7 Shift+点同列另一格设的第二种子行（两行种子，
     /// core fill_values_for：文本列数字递增、公式/件数/单位
@@ -3371,6 +3388,8 @@ impl GcspApp {
     }
 
     fn recalc_cache(&mut self) {
+        // beta.8 新行 sheet_id 空归当前表、旧文件归默认表
+        self.doc.ensure_sheets();
         self.cached_evals = evaluate_tree(&self.doc);
         // beta.31 C5 状态栏精简后不再算全工程汇总串（原 cached_summary
         // 每帧塞状态栏）；分部小计/错误/待核对由 status_bar_text 现算，
@@ -4016,6 +4035,9 @@ impl GcspApp {
             parameters: self.doc.parameters.clone(),
             diff_records: Vec::new(),
             layer_assignments: Vec::new(),
+            sheets: self.doc.sheets.clone(),
+            folders: self.doc.folders.clone(),
+            active_sheet_id: self.doc.active_sheet_id.clone(),
         };
         let evals = evaluate_tree(&tmp_doc);
         let mut lines = Vec::new();
@@ -4121,6 +4143,7 @@ impl GcspApp {
                     custom_code: self.draft.custom_code.trim().to_string(),
                     override_reason: existing.override_reason,
                     seg: existing.seg,
+                    sheet_id: existing.sheet_id,
                 };
                 self.is_dirty = true;
                 self.recalc_cache();
@@ -4840,8 +4863,12 @@ impl GcspApp {
             return 0..n;
         }
         let g_lvl = self.doc.rows[g_idx].level;
+        let g_sheet = self.doc.effective_sheet_id(&self.doc.rows[g_idx]);
         let mut end = g_idx + 1;
-        while end < n && self.doc.rows[end].level > g_lvl {
+        while end < n
+            && self.doc.rows[end].level > g_lvl
+            && self.doc.effective_sheet_id(&self.doc.rows[end]) == g_sheet
+        {
             end += 1;
         }
         g_idx..end
@@ -8579,6 +8606,8 @@ impl Component for GcspApp {
             diff_held: Vec::new(),
             col_drag: None,
             col_hover: None,
+            show_all_sheets: false,
+            sheet_name_draft: String::new(),
             cell_sel: None,
             cell_seed2: None,
             fill_drag: None,
@@ -9299,7 +9328,7 @@ impl Component for GcspApp {
                 self.status_text = format!("已保存（含图纸与来源链）: {}", path.display());
             }
             AppMsg::ProjectSaved(Err(e)) => self.status_text = e,
-            AppMsg::PickExportXlsx => {
+            AppMsg::PickExportXlsx(current_only) => {
                 let doc_clone = self.doc.clone();
                 context.spawn_background(move |_| {
                     let picked = rfd::FileDialog::new()
@@ -9308,7 +9337,15 @@ impl Component for GcspApp {
                         .set_file_name(format!("{}.xlsx", doc_clone.project_name))
                         .save_file();
                     match picked {
-                        Some(path) => match gcsp_export::export_to_xlsx(&doc_clone, &path) {
+                        Some(path) => match gcsp_export::export_to_xlsx_scoped(
+                            &doc_clone,
+                            &path,
+                            if current_only {
+                                Some(doc_clone.active_sheet_id.as_str())
+                            } else {
+                                None
+                            },
+                        ) {
                             Ok(_) => AppMsg::XlsxExported(Ok(path)),
                             Err(e) => AppMsg::XlsxExported(Err(e)),
                         },
@@ -9316,7 +9353,7 @@ impl Component for GcspApp {
                     }
                 });
             }
-            AppMsg::PickExportPdf => {
+            AppMsg::PickExportPdf(current_only) => {
                 let doc_clone = self.doc.clone();
                 context.spawn_background(move |_| {
                     let picked = rfd::FileDialog::new()
@@ -9325,7 +9362,15 @@ impl Component for GcspApp {
                         .set_file_name(format!("{}-计算书.pdf", doc_clone.project_name))
                         .save_file();
                     match picked {
-                        Some(path) => match gcsp_export::export_to_pdf(&doc_clone, &path) {
+                        Some(path) => match gcsp_export::export_to_pdf_scoped(
+                            &doc_clone,
+                            &path,
+                            if current_only {
+                                Some(doc_clone.active_sheet_id.as_str())
+                            } else {
+                                None
+                            },
+                        ) {
                             Ok(_) => AppMsg::XlsxExported(Ok(path)),
                             Err(e) => AppMsg::XlsxExported(Err(e)),
                         },
@@ -9388,6 +9433,171 @@ impl Component for GcspApp {
             AppMsg::ToggleFocusOnly => {
                 if self.focus_group_idx.is_some() {
                     self.focus_only = !self.focus_only;
+                }
+            }
+            // beta.8 多计算表左树
+            AppMsg::SelectCalcSheet(opt_id) => {
+                self.doc.ensure_sheets();
+                self.focus_group_idx = None;
+                self.focus_only = false;
+                self.cell_sel = None;
+                self.cell_seed2 = None;
+                self.table_page = 0;
+                match opt_id {
+                    None => {
+                        self.show_all_sheets = true;
+                        self.status_text = "全部工程总表：汇总所有计算表（不计行不进总量）".into();
+                    }
+                    Some(id) => {
+                        if self.doc.sheets.iter().any(|sh| sh.id == id) {
+                            self.doc.active_sheet_id = id.clone();
+                            self.show_all_sheets = false;
+                            self.sheet_name_draft = self.doc.sheet_name(&id).to_string();
+                            let first = self.doc.sheet_row_indices(&id).first().copied();
+                            self.selected_row_idx = first;
+                            if let Some(i) = first {
+                                self.load_row_into_draft(i);
+                            }
+                            self.status_text = format!(
+                                "当前计算表：{}（自动生成/新增行进本表）",
+                                self.sheet_name_draft
+                            );
+                        }
+                    }
+                }
+                self.tab = WorkspaceTab::TreeTable;
+                self.recalc_cache();
+            }
+            AppMsg::AddCalcSheet => {
+                self.push_undo();
+                let folder = self
+                    .doc
+                    .sheets
+                    .iter()
+                    .find(|sh| sh.id == self.doc.active_sheet_id)
+                    .map(|sh| sh.folder_id.clone())
+                    .unwrap_or_default();
+                let id = self.doc.add_sheet("", &folder);
+                let mut grp = CalcRow::group(0, Specialty::Civil, "新建分部");
+                grp.sheet_id = id.clone();
+                self.doc.rows.push(grp);
+                self.doc.active_sheet_id = id.clone();
+                self.show_all_sheets = false;
+                self.focus_group_idx = None;
+                self.sheet_name_draft = self.doc.sheet_name(&id).to_string();
+                self.selected_row_idx = Some(self.doc.rows.len() - 1);
+                self.status_text =
+                    format!("已新建计算表：{}（Ctrl+Z 可撤销）", self.sheet_name_draft);
+                self.recalc_cache();
+            }
+            AppMsg::AddCalcFolder => {
+                self.push_undo();
+                let id = self.doc.add_folder("");
+                self.status_text = format!(
+                    "已新建文件夹：{}（点「移入文件夹」把当前表移入）",
+                    self.doc.folder_name(&id)
+                );
+                self.recalc_cache();
+            }
+            AppMsg::DuplicateCalcSheet => {
+                self.push_undo();
+                match self.doc.duplicate_sheet(&self.doc.active_sheet_id.clone()) {
+                    Some(id) => {
+                        self.doc.active_sheet_id = id.clone();
+                        self.show_all_sheets = false;
+                        self.sheet_name_draft = self.doc.sheet_name(&id).to_string();
+                        self.selected_row_idx = self.doc.sheet_row_indices(&id).first().copied();
+                        self.status_text = format!(
+                            "已复制整表：{}（引用代码已改唯一名，Ctrl+Z 可撤销）",
+                            self.sheet_name_draft
+                        );
+                    }
+                    None => self.status_text = "复制计算表失败".into(),
+                }
+                self.recalc_cache();
+            }
+            AppMsg::DeleteCalcSheet => {
+                if self.doc.sheets.len() <= 1 {
+                    self.status_text = "只剩一张计算表，不能删除".into();
+                } else {
+                    self.push_undo();
+                    let name = self
+                        .doc
+                        .sheet_name(&self.doc.active_sheet_id.clone())
+                        .to_string();
+                    if self.doc.delete_sheet(&self.doc.active_sheet_id.clone()) {
+                        self.show_all_sheets = false;
+                        self.sheet_name_draft = self
+                            .doc
+                            .sheet_name(&self.doc.active_sheet_id.clone())
+                            .to_string();
+                        self.selected_row_idx = self
+                            .doc
+                            .sheet_row_indices(&self.doc.active_sheet_id.clone())
+                            .first()
+                            .copied();
+                        self.status_text = format!("已删除计算表「{name}」（Ctrl+Z 可撤销恢复）");
+                    }
+                    self.recalc_cache();
+                }
+            }
+            AppMsg::EditSheetNameDraft(t) => self.sheet_name_draft = t,
+            AppMsg::RenameCalcSheet => {
+                self.push_undo();
+                if self.doc.rename_sheet(
+                    &self.doc.active_sheet_id.clone(),
+                    &self.sheet_name_draft.clone(),
+                ) {
+                    self.status_text = format!("计算表已重命名：{}", self.sheet_name_draft);
+                } else {
+                    self.status_text = "重命名失败：表名不能为空".into();
+                }
+                self.recalc_cache();
+            }
+            AppMsg::MoveCalcSheetFolder => {
+                self.push_undo();
+                let cur = self
+                    .doc
+                    .sheets
+                    .iter()
+                    .find(|sh| sh.id == self.doc.active_sheet_id)
+                    .map(|sh| sh.folder_id.clone())
+                    .unwrap_or_default();
+                // 循环：顶层 -> 各文件夹 -> 顶层
+                let mut targets = vec![String::new()];
+                targets.extend(self.doc.folders.iter().map(|f| f.id.clone()));
+                let pos = targets.iter().position(|t| *t == cur).unwrap_or(0);
+                let next = targets[(pos + 1) % targets.len()].clone();
+                if self
+                    .doc
+                    .move_sheet_to_folder(&self.doc.active_sheet_id.clone(), &next)
+                {
+                    self.status_text = if next.is_empty() {
+                        "当前表已移到顶层".into()
+                    } else {
+                        format!("当前表已移入文件夹：{}", self.doc.folder_name(&next))
+                    };
+                }
+                self.recalc_cache();
+            }
+            AppMsg::DeleteCalcFolder => {
+                let cur = self
+                    .doc
+                    .sheets
+                    .iter()
+                    .find(|sh| sh.id == self.doc.active_sheet_id)
+                    .map(|sh| sh.folder_id.clone())
+                    .unwrap_or_default();
+                if cur.is_empty() {
+                    self.status_text = "当前表不在文件夹中".into();
+                } else {
+                    self.push_undo();
+                    let name = self.doc.folder_name(&cur).to_string();
+                    if self.doc.delete_folder(&cur) {
+                        self.status_text =
+                            format!("已删除文件夹「{name}」，其中计算表回到顶层（Ctrl+Z 可撤销）");
+                    }
+                    self.recalc_cache();
                 }
             }
             AppMsg::LocateSelectedSource => {
@@ -12950,7 +13160,7 @@ impl Component for GcspApp {
                                     if narrow { "导出" } else { "导出 Excel" },
                                     pal.cta_text,
                                 ))
-                                .on_click(context.message(AppMsg::PickExportXlsx)),
+                                .on_click(context.message(AppMsg::PickExportXlsx(false))),
                             Button::new()
                                 .resource_overrides(btn_feedback(&pal))
                                 .background(Brush::Solid(pal.btn_bg))
@@ -13257,14 +13467,15 @@ impl Component for GcspApp {
                     .into(),
                 );
             }
+            // beta.8 多计算表左树：全部总表 / 文件夹 / 计算表 / 当前表分部
             tree_nav_btns.push(
                 instant_select_row(
-                    if self.focus_group_idx.is_none() {
+                    if self.show_all_sheets {
                         pal.row_sel
                     } else {
                         pal.surface_bg
                     },
-                    self.focus_group_idx.is_none(),
+                    self.show_all_sheets,
                     pal.sel_bar,
                     pal.grid_line,
                     28.0,
@@ -13274,17 +13485,125 @@ impl Component for GcspApp {
                         .font_size(12.5)
                         .vertical_alignment(VerticalAlignment::Center)
                         .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
-                    context.message(AppMsg::FocusTreeBranch(None)),
+                    context.message(AppMsg::SelectCalcSheet(None)),
                 )
                 .into(),
             );
-            // 只到分部一级：仅 level0 分组，明细/子分部在表格里看
+            // 文件夹及其下计算表，再顶层计算表
+            let mut sheet_entries: Vec<(String, String, f64)> = Vec::new();
+            for folder in &self.doc.folders {
+                sheet_entries.push((String::new(), format!("📁 {}", folder.name), 10.0));
+                for sh in self
+                    .doc
+                    .sheets
+                    .iter()
+                    .filter(|sh| sh.folder_id == folder.id)
+                {
+                    sheet_entries.push((sh.id.clone(), sh.name.clone(), 26.0));
+                }
+            }
+            for sh in self.doc.sheets.iter().filter(|sh| sh.folder_id.is_empty()) {
+                sheet_entries.push((sh.id.clone(), sh.name.clone(), 10.0));
+            }
+            for (sid, label, indent) in sheet_entries {
+                if sid.is_empty() {
+                    tree_nav_btns.push(
+                        TextBlock::new()
+                            .text(label)
+                            .foreground(fg_mut.clone())
+                            .font_size(12.0)
+                            .margin(Thickness::new(indent, 4.0, 6.0, 2.0))
+                            .into(),
+                    );
+                    continue;
+                }
+                let is_cur = !self.show_all_sheets && sid == self.doc.active_sheet_id;
+                let cnt = self.doc.sheet_item_count(&sid);
+                tree_nav_btns.push(
+                    instant_select_row(
+                        if is_cur { pal.row_sel } else { pal.surface_bg },
+                        is_cur,
+                        pal.sel_bar,
+                        pal.grid_line,
+                        28.0,
+                        Grid::new().children((TextBlock::new()
+                            .text(format!("▦ {label}（{cnt}项）"))
+                            .foreground(fg_pri.clone())
+                            .font_size(12.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .margin(Thickness::new(indent, 0.0, 6.0, 0.0)),)),
+                        context.message(AppMsg::SelectCalcSheet(Some(sid))),
+                    )
+                    .into(),
+                );
+            }
+            // 计算表操作（当前表）
+            let sheet_ops: Vec<View> = [
+                ("新建表", AppMsg::AddCalcSheet),
+                ("复制表", AppMsg::DuplicateCalcSheet),
+                ("删除表", AppMsg::DeleteCalcSheet),
+                ("新建文件夹", AppMsg::AddCalcFolder),
+                ("移入文件夹", AppMsg::MoveCalcSheetFolder),
+                ("删除文件夹", AppMsg::DeleteCalcFolder),
+                ("导出当前表", AppMsg::PickExportXlsx(true)),
+                ("当前表PDF", AppMsg::PickExportPdf(true)),
+            ]
+            .into_iter()
+            .map(|(label, msg)| {
+                Button::new()
+                    .resource_overrides(btn_feedback(&pal))
+                    .background(Brush::Solid(pal.btn_bg))
+                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .content(btn_txt_small(label, pal.text_pri))
+                    .on_click(context.message(msg))
+                    .into()
+            })
+            .collect();
+            tree_nav_btns.push(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .margin(Thickness::new(8.0, 4.0, 8.0, 2.0))
+                    .children(sheet_ops)
+                    .into(),
+            );
+            tree_nav_btns.push(
+                Grid::new()
+                    .columns([GridLength::Star(1.0), GridLength::Auto])
+                    .margin(Thickness::new(8.0, 2.0, 8.0, 4.0))
+                    .children((
+                        themed_text_box(&pal)
+                            .placeholder_text("当前表名")
+                            .text(if self.sheet_name_draft.is_empty() {
+                                self.doc.sheet_name(&self.doc.active_sheet_id).to_string()
+                            } else {
+                                self.sheet_name_draft.clone()
+                            })
+                            .on_text_changed(
+                                context.callback(|t: Rc<str>| {
+                                    AppMsg::EditSheetNameDraft(t.to_string())
+                                }),
+                            )
+                            .grid_column(0),
+                        Button::new()
+                            .resource_overrides(btn_feedback(&pal))
+                            .background(Brush::Solid(pal.btn_bg))
+                            .content(btn_txt_small("重命名", pal.text_pri))
+                            .on_click(context.message(AppMsg::RenameCalcSheet))
+                            .grid_column(1),
+                    ))
+                    .into(),
+            );
+            // 当前表（或全部）分部目录：只到分部一级
             for (idx, (row, ev)) in self.doc.rows.iter().zip(evals.iter()).enumerate() {
                 if row.kind != RowKind::Group || row.level != 0 {
                     continue;
                 }
-                // 左栏单高亮：只认 focus_group（选中表格行不点亮分部，
-                // 避免与「全部工程总表」双高亮）
+                if !self.show_all_sheets
+                    && self.doc.effective_sheet_id(row) != self.doc.active_sheet_id
+                {
+                    continue;
+                }
                 let is_sel = self.focus_group_idx == Some(idx);
                 tree_nav_btns.push(
                     instant_select_row(
@@ -13302,7 +13621,7 @@ impl Component for GcspApp {
                             .foreground(fg_pri.clone())
                             .font_size(12.0)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(10.0, 0.0, 6.0, 0.0)),)),
+                            .margin(Thickness::new(18.0, 0.0, 6.0, 0.0)),)),
                         context.message(AppMsg::FocusTreeBranch(Some(idx))),
                     )
                     .into(),
@@ -13406,7 +13725,7 @@ impl Component for GcspApp {
                                         .text(if self.tab == WorkspaceTab::Cad {
                                             "图幅列表"
                                         } else {
-                                            "分部目录"
+                                            "计算表 / 分部目录"
                                         })
                                         .foreground(fg_mut.clone())
                                         .font_size(11.5)
@@ -14059,6 +14378,18 @@ impl Component for GcspApp {
                     &query,
                     focus_range.clone(),
                 );
+                // beta.8 当前表只显示本表行；全部总表显示所有表
+                let visible_idx: Vec<usize> = if self.show_all_sheets {
+                    visible_idx
+                } else {
+                    visible_idx
+                        .into_iter()
+                        .filter(|&i| {
+                            self.doc.effective_sheet_id(&self.doc.rows[i])
+                                == self.doc.active_sheet_id
+                        })
+                        .collect()
+                };
                 let table_total = visible_idx.len();
                 let table_pages = table_total.div_ceil(TABLE_PAGE_SIZE).max(1);
                 let table_page = self.table_page.min(table_pages - 1);
@@ -14831,9 +15162,9 @@ impl Component for GcspApp {
                                 TextBlock::new().text("导出").foreground(fg_pri.clone()).font_size(14.0),
                                 StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
                                     Button::new().resource_overrides(btn_feedback_cta(&pal)).background(Brush::Solid(pal.cta_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
-                                        .content(btn_txt_bold("导出 Excel 计算书", pal.cta_text)).on_click(context.message(AppMsg::PickExportXlsx)),
+                                        .content(btn_txt_bold("导出 Excel 计算书", pal.cta_text)).on_click(context.message(AppMsg::PickExportXlsx(false))),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
-                                        .content(btn_txt("导出 PDF 计算书", pal.text_pri)).on_click(context.message(AppMsg::PickExportPdf)),
+                                        .content(btn_txt("导出 PDF 计算书", pal.text_pri)).on_click(context.message(AppMsg::PickExportPdf(false))),
                                     Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))
                                         .content(btn_txt("导出诊断包", pal.text_pri)).on_click(context.message(AppMsg::ExportDiagnostics)),
                                     Button::new().resource_overrides(if self.is_dirty { btn_feedback_cta(&pal) } else { if self.is_dirty { btn_feedback_sel(&pal) } else { btn_feedback(&pal) } }).background(Brush::Solid(if self.is_dirty { pal.cta_bg } else { pal.btn_bg })).padding(Thickness::new(14.0, 8.0, 14.0, 8.0))

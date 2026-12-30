@@ -9,6 +9,7 @@ pub mod openings;
 pub mod package;
 pub mod params;
 pub mod rooms;
+pub mod sheets;
 pub mod storey_height;
 pub mod summary;
 pub mod table_layout;
@@ -64,6 +65,7 @@ pub use rooms::{
     RoomCoverageCheck, RoomLinkInput, RoomRowKind, RoomRowsResult, build_room_rows,
     check_room_coverage, is_room_linked_row, is_room_name_noise, room_coverage_warning,
 };
+pub use sheets::{CalcFolder, CalcSheet, DEFAULT_SHEET_ID};
 pub use storey_height::{
     StoreyHeightEntry, building_tag_in_text, parse_floor_label, parse_storey_height_table,
     parse_storey_heights_from_text, storey_height_candidates_for_floor, storey_height_for_floor,
@@ -72,7 +74,7 @@ pub use storey_height::{
 pub use summary::{
     ProjectSummary, SummaryCache, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR,
     UnassignedMaterialTotals, row_floor, summarize, summarize_all, summarize_by_floor,
-    summarize_by_list_item, summarize_by_specialty, summary_content_hash,
+    summarize_by_list_item, summarize_by_specialty, summarize_sheet, summary_content_hash,
     unassigned_material_totals, unassigned_material_totals_with_evals, unassigned_material_warning,
 };
 pub use templates::{
@@ -1539,6 +1541,11 @@ pub struct CalcRow {
     /// 非逐笔行与旧文件为 None。
     #[serde(default)]
     pub seg: Option<WallSegmentRecord>,
+    /// 所属计算表 id（beta.8 多计算表，见 [`crate::sheets`]）：
+    /// 空 = 未归属（旧文件行/构造器新行），`ensure_sheets` 时归
+    /// 当前表；未知 id 归第一张表。旧文件无此字段默认空。
+    #[serde(default)]
+    pub sheet_id: String,
 }
 
 /// 汇总子行标记（beta.31 C1）：逐间明细子行备注带此标记。
@@ -1593,6 +1600,7 @@ impl Default for CalcRow {
             item_feature: String::new(),
             custom_code: String::new(),
             seg: None,
+            sheet_id: String::new(),
         }
     }
 }
@@ -1630,6 +1638,7 @@ impl CalcRow {
             item_feature: String::new(),
             custom_code: String::new(),
             seg: None,
+            sheet_id: String::new(),
         }
     }
 
@@ -1667,6 +1676,7 @@ impl CalcRow {
             item_feature: String::new(),
             custom_code: String::new(),
             seg: None,
+            sheet_id: String::new(),
         }
     }
 
@@ -1703,6 +1713,7 @@ impl CalcRow {
             item_feature: String::new(),
             custom_code: String::new(),
             seg: None,
+            sheet_id: String::new(),
         }
     }
 }
@@ -1790,6 +1801,17 @@ pub struct ProjectDoc {
     /// 识别只在指认图层配对）；kind 为中文类别名，旧文件默认空
     #[serde(default)]
     pub layer_assignments: Vec<LayerAssignmentRecord>,
+    /// 计算表清单（beta.8 多计算表，见 [`crate::sheets`]）；
+    /// 旧文件无此字段默认空，加载时 `ensure_sheets` 建「计算表1」
+    #[serde(default)]
+    pub sheets: Vec<CalcSheet>,
+    /// 计算表文件夹清单（beta.8）；旧文件默认空
+    #[serde(default)]
+    pub folders: Vec<CalcFolder>,
+    /// 当前计算表 id（beta.8）；空/未知时当前表为第一张表，
+    /// `ensure_sheets` 写回规范值。旧文件默认空
+    #[serde(default)]
+    pub active_sheet_id: String,
 }
 
 /// 一条图层/图块指认记录（随工程保存，跨图纸复用同名图层指认）。
@@ -1825,6 +1847,9 @@ impl ProjectDoc {
                 row.review_status = ReviewStatus::ManualOverride;
             }
         }
+        // beta.8 多计算表：旧文件建「计算表1」全行归入（量不变），
+        // 空 sheet_id 行归当前表、未知 id 归第一表（见 sheets 模块）
+        doc.ensure_sheets();
         Ok(doc)
     }
 
@@ -1919,6 +1944,13 @@ impl Default for ProjectDoc {
             parameters: default_parameters(),
             diff_records: Vec::new(),
             layer_assignments: Vec::new(),
+            sheets: vec![CalcSheet {
+                id: DEFAULT_SHEET_ID.to_string(),
+                name: "计算表1".to_string(),
+                folder_id: String::new(),
+            }],
+            folders: Vec::new(),
+            active_sheet_id: DEFAULT_SHEET_ID.to_string(),
             rows: vec![
                 CalcRow::group(0, Specialty::Civil, "土建工程"),
                 CalcRow::group(1, Specialty::Civil, "基础与砌体工程"),
@@ -2106,58 +2138,131 @@ pub fn filter_visible_rows(
         .collect()
 }
 
+/// 求值全部计算行，outputs 与 rows 同序同长。
+///
+/// beta.8 多计算表：编号（level_counters）/R 标签 seq/折叠
+/// collapsed/变量表均按表独立（行按 effective sheet_id 分组，
+/// 交错存放亦然；未 ensure 的 doc 口径见 [`crate::sheets`]）。
+/// 内置常量/工程参数/图纸量测注入每张表的变量表；行变量只在
+/// 本表内引用——引用他表 var_name 明确报错「跨计算表引用 …，
+/// 一期不支持」；同表下方定义仍报错。分组小计只汇总同表后续行
+/// （遇同表 level<= 分组行终止，他表行跳过不终止）。旧文件全
+/// 默认表，编号/量与 beta.7 一致。
 pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
     let n = doc.rows.len();
-    let mut outputs = Vec::with_capacity(n);
-    let mut vars: HashMap<String, f64> = HashMap::new();
+    let sheet_ids = doc.effective_sheet_ids();
+
+    // 每表基础变量：内置常量 < 工程参数 < 图纸量测（后注入者覆盖），
+    // 计算行变量求值后写入本表变量表（最高优先级）
+    let mut base_vars: HashMap<String, f64> = HashMap::new();
     for (k, v, _) in builtin_constants() {
-        vars.insert(k.to_string(), v);
+        base_vars.insert(k.to_string(), v);
     }
-    // 注入工程级参数（层高/墙厚/保温系数…），公式可直接引用参数名；
-    // 优先级：内置常量 < 工程参数 < 图纸量测 < 计算行变量（后注入者覆盖）
     for (k, v) in parameter_vars(&doc.parameters) {
-        vars.insert(k, v);
+        base_vars.insert(k, v);
     }
-    // 注入所有持久化的图纸量测变量（如 D01_M001），使计算表真正引用图纸来源！
     for m in &doc.measurements {
-        vars.insert(m.id.clone(), m.raw_value);
+        base_vars.insert(m.id.clone(), m.raw_value);
     }
 
-    let mut seq = 0usize;
-    let mut level_counters = [0usize; 4];
-    let mut collapsed_at: Option<u8> = None;
+    /// 单表求值状态（按表独立）
+    struct SheetState {
+        vars: HashMap<String, f64>,
+        seq: usize,
+        level_counters: [usize; 4],
+        collapsed_at: Option<u8>,
+    }
+    let mut states: HashMap<String, SheetState> = HashMap::new();
 
-    let mut var_owner_row: HashMap<String, usize> = HashMap::new();
+    // 变量定义行：(表 id, var_name) -> 行下标（同表重复时后者覆盖，
+    // 与单表旧口径一致）；另记 var_name 在他表的首个定义表，
+    // 供跨表引用报错点名
+    let mut var_owner_row: HashMap<(String, String), usize> = HashMap::new();
+    let mut var_other_sheet: HashMap<String, Vec<String>> = HashMap::new();
     for (idx, row) in doc.rows.iter().enumerate() {
         if row.kind == RowKind::Item {
             let vn = row.var_name.trim();
             if !vn.is_empty() {
-                var_owner_row.insert(vn.to_string(), idx);
+                var_owner_row.insert((sheet_ids[idx].clone(), vn.to_string()), idx);
+                let sheets_of_var = var_other_sheet.entry(vn.to_string()).or_default();
+                if !sheets_of_var.contains(&sheet_ids[idx]) {
+                    sheets_of_var.push(sheet_ids[idx].clone());
+                }
             }
         }
     }
 
+    // 公式/系数引用检查：自引用、同表下方定义、跨表引用。
+    // 基础变量（内置/参数/量测）每表可用，不判跨表
+    let check_refs =
+        |refs: &[String], idx: usize, row: &CalcRow, row_tag: &str| -> Option<String> {
+            let mut seen = HashSet::new();
+            for r in refs {
+                if !seen.insert(r.clone()) {
+                    continue;
+                }
+                if r.eq_ignore_ascii_case(row_tag)
+                    || (!row.var_name.trim().is_empty() && r == row.var_name.trim())
+                {
+                    return Some(format!("自引用 '{r}'"));
+                }
+                if let Some(&owner_idx) = var_owner_row.get(&(sheet_ids[idx].clone(), r.clone())) {
+                    if owner_idx > idx {
+                        return Some(format!("变量 '{r}' 定义在下方第 {} 行", owner_idx + 1));
+                    }
+                    continue;
+                }
+                if !base_vars.contains_key(r) && !r.eq_ignore_ascii_case("PI") {
+                    if let Some(owner_sheet) = var_other_sheet
+                        .get(r)
+                        .and_then(|ss| ss.iter().find(|sid| *sid != &sheet_ids[idx]))
+                    {
+                        let name = doc.sheet_name(owner_sheet);
+                        let name = if name.is_empty() {
+                            owner_sheet.as_str()
+                        } else {
+                            name
+                        };
+                        return Some(format!(
+                            "跨计算表引用 '{r}'（在「{name}」），一期不支持，请在本表内引用"
+                        ));
+                    }
+                }
+            }
+            None
+        };
+
+    let mut outputs = Vec::with_capacity(n);
     for (idx, row) in doc.rows.iter().enumerate() {
-        let visible = if let Some(cl) = collapsed_at {
+        let state = states
+            .entry(sheet_ids[idx].clone())
+            .or_insert_with(|| SheetState {
+                vars: base_vars.clone(),
+                seq: 0,
+                level_counters: [0; 4],
+                collapsed_at: None,
+            });
+
+        let visible = if let Some(cl) = state.collapsed_at {
             if row.level > cl {
                 false
             } else {
-                collapsed_at = None;
+                state.collapsed_at = None;
                 true
             }
         } else {
             true
         };
         if visible && row.kind == RowKind::Group && row.collapsed {
-            collapsed_at = Some(row.level);
+            state.collapsed_at = Some(row.level);
         }
 
         let lvl = (row.level as usize).min(3);
-        level_counters[lvl] += 1;
-        for c in &mut level_counters[(lvl + 1)..] {
+        state.level_counters[lvl] += 1;
+        for c in &mut state.level_counters[(lvl + 1)..] {
             *c = 0;
         }
-        let auto_code = level_counters[..=lvl]
+        let auto_code = state.level_counters[..=lvl]
             .iter()
             .map(|c| c.max(&1).to_string())
             .collect::<Vec<_>>()
@@ -2186,36 +2291,18 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
             continue;
         }
 
-        seq += 1;
-        let row_tag = format!("R{seq}");
+        state.seq += 1;
+        let row_tag = format!("R{}", state.seq);
 
         let expr_res = match formula::parse_formula(&row.formula) {
             Ok(Some(ast)) => {
                 let mut refs = Vec::new();
                 formula::collect_vars(&ast, &mut refs);
-                let mut ref_err = None;
-                let mut seen = HashSet::new();
-                for r in refs {
-                    if !seen.insert(r.clone()) {
-                        continue;
+                match check_refs(&refs, idx, row, &row_tag) {
+                    Some(err) => Err(err),
+                    None => {
+                        formula::eval_expr(&ast, &state.vars).map(|v| round_n(v, doc.expr_decimals))
                     }
-                    if r.eq_ignore_ascii_case(&row_tag)
-                        || (!row.var_name.trim().is_empty() && r == row.var_name.trim())
-                    {
-                        ref_err = Some(format!("自引用 '{r}'"));
-                        break;
-                    }
-                    if let Some(&owner_idx) = var_owner_row.get(&r) {
-                        if owner_idx > idx {
-                            ref_err = Some(format!("变量 '{r}' 定义在下方第 {} 行", owner_idx + 1));
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = ref_err {
-                    Err(err)
-                } else {
-                    formula::eval_expr(&ast, &vars).map(|v| round_n(v, doc.expr_decimals))
                 }
             }
             Ok(None) => Ok(0.0),
@@ -2226,7 +2313,14 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
             Ok(1.0)
         } else {
             match formula::parse_formula(&row.count_expr) {
-                Ok(Some(ast)) => formula::eval_expr(&ast, &vars),
+                Ok(Some(ast)) => {
+                    let mut refs = Vec::new();
+                    formula::collect_vars(&ast, &mut refs);
+                    match check_refs(&refs, idx, row, &row_tag) {
+                        Some(err) => Err(err),
+                        None => formula::eval_expr(&ast, &state.vars),
+                    }
+                }
                 Ok(None) => Ok(1.0),
                 Err(e) => Err(e),
             }
@@ -2239,10 +2333,10 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
         };
 
         if let Ok(sub_val) = subtotal {
-            vars.insert(row_tag.clone(), sub_val);
+            state.vars.insert(row_tag.clone(), sub_val);
             let vn = row.var_name.trim();
             if !vn.is_empty() {
-                vars.insert(vn.to_string(), sub_val);
+                state.vars.insert(vn.to_string(), sub_val);
             }
         }
 
@@ -2265,6 +2359,9 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
         let g_lvl = doc.rows[g_idx].level;
         let mut sums: BTreeMap<String, f64> = BTreeMap::new();
         for j in (g_idx + 1)..n {
+            if sheet_ids[j] != sheet_ids[g_idx] {
+                continue; // 他表行跳过，不终止本表分组范围
+            }
             if doc.rows[j].level <= g_lvl {
                 break;
             }

@@ -1,15 +1,17 @@
 mod pdf;
-pub use pdf::export_to_pdf;
+pub use pdf::{export_to_pdf, export_to_pdf_scoped};
 
 use gcsp_core::formula::{parse_formula, to_excel_formula};
 use gcsp_core::{
-    DiffRecord, DiffReportSummary, MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
-    builtin_constants, counts_toward_total, diff_report_summary, evaluate_tree,
-    is_summary_detail_row, parameter_vars, summarize_by_list_item,
-    unassigned_material_totals_with_evals, unassigned_material_warning,
+    CalcRow, DEFAULT_SHEET_ID, DiffRecord, DiffReportSummary, EvalRowOutput, MeasurementDiff,
+    ProjectDoc, ReviewStatus, RowKind, SummaryDimension, builtin_constants, counts_toward_total,
+    diff_report_summary, evaluate_tree, is_summary_detail_row, parameter_vars,
+    summarize_by_list_item, summarize_sheet, unassigned_material_totals_with_evals,
+    unassigned_material_warning,
 };
 
-/// 计算书 sheet 名（与清单 sheet 并存）。
+/// 计算书 sheet 名（beta.8 前单页名；现计算书按计算表分 sheet 页、
+/// 页名取计算表名，本常量保留兼容旧引用）。
 pub const DETAIL_SHEET_NAME: &str = "树状工程量计算书";
 /// 清单格式 sheet 名：序号/项目编码/项目名称/项目特征/单位/工程量。
 pub const BILL_SHEET_NAME: &str = "工程量清单";
@@ -25,6 +27,125 @@ pub const DIFF_SHEET_NAME: &str = "差异记录";
 pub const DIFF_REPORT_SUMMARY_SHEET_NAME: &str = "差异概要";
 /// 独立差异报告工作簿的明细 sheet 名（逐条旧值/新值/差额/待确认/受影响行）。
 pub const DIFF_REPORT_DETAIL_SHEET_NAME: &str = "差异明细";
+
+// ---- beta.8 多计算表导出范围口径 ----
+// `sheet_id: None` = 全部工程总表（所有计算表）；`Some(id)` = 当前
+// 计算表（`Some("")` = 当前表；行归属取 core effective 口径：
+// 空 = 当前表、未知 id = 第一张表）。求值始终在全工程上做，
+// 清单/分类汇总/审计/明细只按范围过滤行；不计入总量行仍按
+// [`counts_toward_total`] 排除出总量。
+
+/// 导出范围口径文案（标题行明示）：全部总表 / 当前计算表名。
+pub fn export_scope_label(doc: &ProjectDoc, sheet_id: Option<&str>) -> String {
+    match sheet_id {
+        None => "全部工程总表（所有计算表）".to_string(),
+        Some(id) => format!("当前计算表：{}", sheet_display_name(doc, id)),
+    }
+}
+
+/// 范围 id 解析：空串 = 当前表（与 core `summarize_sheet` 一致），
+/// 未知 id 原样保留（范围内无行，不静默改指第一张表）。
+pub(crate) fn resolve_scope_id(doc: &ProjectDoc, id: &str) -> String {
+    let id = id.trim();
+    if id.is_empty() {
+        doc.effective_active_sheet_id()
+    } else {
+        id.to_string()
+    }
+}
+
+/// 一行所属计算表 id：core effective 口径（空 = 当前表，
+/// 未知 id = 第一张表，见 gcsp-core sheets 模块单一事实源）。
+pub(crate) fn row_sheet_id(doc: &ProjectDoc, row: &CalcRow) -> String {
+    doc.effective_sheet_id(row)
+}
+
+/// 一行是否在导出范围内（`None` = 全部）。
+pub(crate) fn row_in_scope(doc: &ProjectDoc, row: &CalcRow, sheet_id: Option<&str>) -> bool {
+    match sheet_id {
+        None => true,
+        Some(id) => row_sheet_id(doc, row) == resolve_scope_id(doc, id),
+    }
+}
+
+/// 计算表展示名：表名非空用表名；默认表无名回退「计算表1」
+/// （core 建表默认名），其余未知 id 回退 id 本身（不编造名称）。
+pub(crate) fn sheet_display_name(doc: &ProjectDoc, id: &str) -> String {
+    let id = resolve_scope_id(doc, id);
+    let name = doc.sheet_name(&id).trim();
+    if !name.is_empty() {
+        name.to_string()
+    } else if id == DEFAULT_SHEET_ID {
+        "计算表1".to_string()
+    } else {
+        id
+    }
+}
+
+/// 本次导出要出的计算表页（id, 展示名）：当前范围只出一张；
+/// 全部范围按 `doc.sheets` 顺序（行 effective 归属到的表若不在
+/// 清单中追加在后），无表时合成默认表一张（旧工程兼容）。
+pub(crate) fn calc_sheets_for_export(
+    doc: &ProjectDoc,
+    sheet_id: Option<&str>,
+) -> Vec<(String, String)> {
+    if let Some(id) = sheet_id {
+        let id = resolve_scope_id(doc, id);
+        return vec![(id.clone(), sheet_display_name(doc, &id))];
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for sheet in &doc.sheets {
+        let id = sheet.id.trim().to_string();
+        if !out.iter().any(|(existing, _)| existing == &id) {
+            out.push((id.clone(), sheet_display_name(doc, &id)));
+        }
+    }
+    for row in &doc.rows {
+        let id = row_sheet_id(doc, row);
+        if !out.iter().any(|(existing, _)| existing == &id) {
+            out.push((id.clone(), sheet_display_name(doc, &id)));
+        }
+    }
+    if out.is_empty() {
+        out.push((
+            DEFAULT_SHEET_ID.to_string(),
+            sheet_display_name(doc, DEFAULT_SHEET_ID),
+        ));
+    }
+    out
+}
+
+/// 计算表名 → Excel sheet 页名：非法字符 `[]:*?/\\` 与控制字符换
+/// `_`，去首尾空白/单引号，截断 31 字符，与已用页名（含固定页名，
+/// 大小写不敏感）重名时追加 ` (2)`/` (3)`… 并相应缩短原名。
+fn excel_sheet_name(raw: &str, used_lower: &mut std::collections::HashSet<String>) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('\'').trim();
+    let base: String = if cleaned.is_empty() {
+        "计算表".to_string()
+    } else {
+        cleaned.chars().take(31).collect()
+    };
+    let mut candidate = base.clone();
+    let mut n = 2usize;
+    while used_lower.contains(&candidate.to_lowercase()) {
+        let suffix = format!(" ({n})");
+        let keep = 31usize.saturating_sub(suffix.chars().count());
+        candidate = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
+        n += 1;
+    }
+    used_lower.insert(candidate.to_lowercase());
+    candidate
+}
 
 /// 清单 sheet 的一行（按清单项聚合后）。
 #[derive(Debug, Clone, PartialEq)]
@@ -44,7 +165,22 @@ pub struct BillOfQuantitiesRow {
 /// 房间逐间子行不入清单（同组地面/踢脚线/墙面汇总行是结算行，
 /// 防双计，beta.31 C1）；逐间明细在计算书/审计表附表中列示。
 pub fn bill_of_quantities_rows(doc: &ProjectDoc) -> Vec<BillOfQuantitiesRow> {
-    summarize_by_list_item(doc)
+    bill_of_quantities_rows_scoped(doc, None)
+}
+
+/// 同 [`bill_of_quantities_rows`]，按导出范围过滤行（beta.8）：
+/// `None` = 全部工程总表（走 core 聚合，口径不变）；`Some(id)` =
+/// 当前计算表，只聚合该表行（core `summarize_sheet`，各表之和 =
+/// 全部总表；不计入总量/汇总子行仍排除）。
+pub fn bill_of_quantities_rows_scoped(
+    doc: &ProjectDoc,
+    sheet_id: Option<&str>,
+) -> Vec<BillOfQuantitiesRow> {
+    let entries = match sheet_id {
+        None => summarize_by_list_item(doc),
+        Some(id) => summarize_sheet(doc, id, SummaryDimension::ListItem),
+    };
+    entries
         .into_iter()
         .enumerate()
         .map(|(i, e)| BillOfQuantitiesRow {
@@ -58,6 +194,32 @@ pub fn bill_of_quantities_rows(doc: &ProjectDoc) -> Vec<BillOfQuantitiesRow> {
             error_row_count: e.error_row_count,
         })
         .collect()
+}
+
+/// 分类汇总（专业+名称+单位，范围过滤版）：只计范围内
+/// [`counts_toward_total`] 的结算行求值成功量。
+fn summary_items_scoped(
+    doc: &ProjectDoc,
+    evals: &[EvalRowOutput],
+    sheet_id: Option<&str>,
+) -> std::collections::BTreeMap<(String, String, String), f64> {
+    let mut items: std::collections::BTreeMap<(String, String, String), f64> =
+        std::collections::BTreeMap::new();
+    for (row, ev) in doc.rows.iter().zip(evals.iter()) {
+        if !row_in_scope(doc, row, sheet_id) || !counts_toward_total(row) {
+            continue;
+        }
+        if let Ok(v) = ev.subtotal {
+            *items
+                .entry((
+                    row.specialty.label().to_string(),
+                    row.name.clone(),
+                    row.unit.clone(),
+                ))
+                .or_insert(0.0) += v;
+        }
+    }
+    items
 }
 /// 审计表一行（每个明细计算行一行，分组行不入审计表）。
 #[derive(Debug, Clone, PartialEq)]
@@ -96,16 +258,26 @@ pub struct AuditRow {
     pub updated_at: String,
     /// 段记录人工核对确认时间；无段行/未确认为空串
     pub verified_at: String,
+    /// 所属计算表 id（beta.8，core effective 归属：空行归当前表）
+    pub sheet_id: String,
+    /// 所属计算表展示名（beta.8，审计表「计算表」列）
+    pub sheet_name: String,
 }
 
 /// 审计表数据：逐明细行列出来源追溯与核对/覆盖/锁定状态，供第三方复核。
 /// 含房间逐间子行与汇总行（附表逐间明细，beta.31 C1；子行备注带
 /// 汇总子行标记，与清单只计汇总行区分）。
 pub fn audit_rows(doc: &ProjectDoc) -> Vec<AuditRow> {
+    audit_rows_scoped(doc, None)
+}
+
+/// 同 [`audit_rows`]，按导出范围过滤行（beta.8）：`None` = 全部
+/// 计算表，`Some(id)` = 当前计算表；序号在范围内重新编号。
+pub fn audit_rows_scoped(doc: &ProjectDoc, sheet_id: Option<&str>) -> Vec<AuditRow> {
     let evals = evaluate_tree(doc);
     let mut out = Vec::new();
     for (row, ev) in doc.rows.iter().zip(evals.iter()) {
-        if row.kind != RowKind::Item {
+        if row.kind != RowKind::Item || !row_in_scope(doc, row, sheet_id) {
             continue;
         }
         let source_label = row
@@ -160,6 +332,8 @@ pub fn audit_rows(doc: &ProjectDoc) -> Vec<AuditRow> {
                 .as_ref()
                 .map(|s| s.verified_at.clone())
                 .unwrap_or_default(),
+            sheet_id: row_sheet_id(doc, row),
+            sheet_name: sheet_display_name(doc, &row_sheet_id(doc, row)),
         });
     }
     out
@@ -189,13 +363,36 @@ pub fn diff_affected_rows_text(record: &DiffRecord) -> String {
 }
 
 use rust_xlsxwriter::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// 导出 Excel：计算书/清单/分类汇总/工程参数/审计表/差异记录六个 sheet。
+/// 导出 Excel（全部工程总表）：计算书按计算表分 sheet 页（页名取
+/// 计算表名），其后清单/分类汇总/工程参数/审计表/差异记录。
 /// 差异记录取工程内持久化的 `doc.diff_records`（重导时自动追加）。
 pub fn export_to_xlsx(doc: &ProjectDoc, path: &Path) -> Result<(), String> {
-    export_impl(doc, &[], path)
+    export_impl(doc, &[], path, None)
+}
+
+/// 按范围导出 Excel 工作簿（beta.8）：`sheet_id = None` 为全部
+/// 工程总表（所有计算表，计算书逐表分 sheet 页，清单/分类汇总/
+/// 审计表含所有表行）；`Some(id)` 为当前计算表（只出该表计算书页，
+/// 清单/分类汇总/审计表只含该表行）。各表标题行明示口径
+/// （见 [`export_scope_label`]），不计入总量行仍排除出总量。
+pub fn export_workbook_scoped(
+    doc: &ProjectDoc,
+    path: &Path,
+    sheet_id: Option<&str>,
+) -> Result<(), String> {
+    export_impl(doc, &[], path, sheet_id)
+}
+
+/// [`export_workbook_scoped`] 的别名（与 `export_to_xlsx` 命名对齐）。
+pub fn export_to_xlsx_scoped(
+    doc: &ProjectDoc,
+    path: &Path,
+    sheet_id: Option<&str>,
+) -> Result<(), String> {
+    export_workbook_scoped(doc, path, sheet_id)
 }
 
 /// 同 [`export_to_xlsx`]，并把本次重导的瞬时差异（尚未持久化时）
@@ -211,7 +408,7 @@ pub fn export_to_xlsx_with_diffs(
         .iter()
         .map(|d| d.to_record("", d.can_auto_apply()))
         .collect();
-    export_impl(doc, &extra, path)
+    export_impl(doc, &extra, path, None)
 }
 
 /// 独立导出图纸版本对比数量差异报告工作簿（概要 + 明细两个 sheet），
@@ -599,120 +796,138 @@ fn export_diff_report_impl(
     Ok(())
 }
 
-fn export_impl(
+/// 导出共用格式（计算书逐表分页与各汇总页共用一套配色）。
+struct ExportFormats {
+    title: Format,
+    header: Format,
+    grp0: Format,
+    grp1: Format,
+    grp2: Format,
+    left: Format,
+    center: Format,
+    qty: Format,
+    excluded_qty: Format,
+    warn: Format,
+    source: Format,
+    status_verified: Format,
+    status_pending: Format,
+    status_error: Format,
+    status_formula: Format,
+}
+
+impl ExportFormats {
+    fn new() -> Self {
+        Self {
+            title: Format::new()
+                .set_bold()
+                .set_font_size(14)
+                .set_align(FormatAlign::Center),
+            header: Format::new()
+                .set_bold()
+                .set_background_color(Color::RGB(0xEFF3F8))
+                .set_font_color(Color::RGB(0x1E293B))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center)
+                .set_align(FormatAlign::VerticalCenter),
+            grp0: Format::new()
+                .set_bold()
+                .set_background_color(Color::RGB(0xE8EEF5))
+                .set_border(FormatBorder::Thin),
+            grp1: Format::new()
+                .set_bold()
+                .set_background_color(Color::RGB(0xF1F5FA))
+                .set_border(FormatBorder::Thin),
+            grp2: Format::new()
+                .set_bold()
+                .set_background_color(Color::RGB(0xF7F9FC))
+                .set_border(FormatBorder::Thin),
+            left: Format::new()
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Left),
+            center: Format::new()
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center),
+            qty: Format::new()
+                .set_bold()
+                .set_font_color(Color::RGB(0x1D4ED8))
+                .set_border(FormatBorder::Thin)
+                .set_num_format("0.000")
+                .set_align(FormatAlign::Right),
+            // 不计入总量行工程量：灰字保留数值显示，与计入行蓝字区分（beta.7）
+            excluded_qty: Format::new()
+                .set_font_color(Color::RGB(0x94A3B8))
+                .set_border(FormatBorder::Thin)
+                .set_num_format("0.000")
+                .set_align(FormatAlign::Right),
+            warn: Format::new()
+                .set_bold()
+                .set_font_color(Color::RGB(0xB45309))
+                .set_background_color(Color::RGB(0xFEF3C7))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center),
+            source: Format::new()
+                .set_font_color(Color::RGB(0x1E40AF))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Left)
+                .set_text_wrap(),
+            // 核对状态列配色：已核对绿 / 待核对灰 / 手动覆盖黄 / 错误红 / 仅公式可推导蓝
+            status_verified: Format::new()
+                .set_font_color(Color::RGB(0x15803D))
+                .set_background_color(Color::RGB(0xDCFCE7))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center),
+            status_pending: Format::new()
+                .set_font_color(Color::RGB(0x475569))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center),
+            status_error: Format::new()
+                .set_bold()
+                .set_font_color(Color::RGB(0xB91C1C))
+                .set_background_color(Color::RGB(0xFEE2E2))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center),
+            status_formula: Format::new()
+                .set_font_color(Color::RGB(0x1D4ED8))
+                .set_background_color(Color::RGB(0xDBEAFE))
+                .set_border(FormatBorder::Thin)
+                .set_align(FormatAlign::Center),
+        }
+    }
+}
+
+/// 写一张计算书 sheet 页（beta.8）：只列所属计算表 `calc_sheet_id`
+/// 的行，标题行明示导出范围口径 `scope_label`。Excel 公式引用只
+/// 解析本页内已出现的行（跨表引用回退缓存值，数值仍为全工程求值）。
+fn write_detail_sheet(
+    ws_detail: &mut Worksheet,
     doc: &ProjectDoc,
-    extra_diff_records: &[DiffRecord],
-    path: &Path,
+    evals: &[EvalRowOutput],
+    scope_label: &str,
+    calc_sheet_id: &str,
+    fmts: &ExportFormats,
 ) -> Result<(), String> {
-    let evals = evaluate_tree(doc);
-    let mut workbook = Workbook::new();
-
-    let title_fmt = Format::new()
-        .set_bold()
-        .set_font_size(14)
-        .set_align(FormatAlign::Center);
-    let header_fmt = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(0xEFF3F8))
-        .set_font_color(Color::RGB(0x1E293B))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center)
-        .set_align(FormatAlign::VerticalCenter);
-    let grp0_fmt = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(0xE8EEF5))
-        .set_border(FormatBorder::Thin);
-    let grp1_fmt = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(0xF1F5FA))
-        .set_border(FormatBorder::Thin);
-    let grp2_fmt = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(0xF7F9FC))
-        .set_border(FormatBorder::Thin);
-    let left_fmt = Format::new()
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Left);
-    let center_fmt = Format::new()
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center);
-    let qty_fmt = Format::new()
-        .set_bold()
-        .set_font_color(Color::RGB(0x1D4ED8))
-        .set_border(FormatBorder::Thin)
-        .set_num_format("0.000")
-        .set_align(FormatAlign::Right);
-    // 不计入总量行工程量：灰字保留数值显示，与计入行蓝字区分（beta.7）
-    let excluded_qty_fmt = Format::new()
-        .set_font_color(Color::RGB(0x94A3B8))
-        .set_border(FormatBorder::Thin)
-        .set_num_format("0.000")
-        .set_align(FormatAlign::Right);
-    let warn_fmt = Format::new()
-        .set_bold()
-        .set_font_color(Color::RGB(0xB45309))
-        .set_background_color(Color::RGB(0xFEF3C7))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center);
-    let source_fmt = Format::new()
-        .set_font_color(Color::RGB(0x1E40AF))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Left)
-        .set_text_wrap();
-    // 核对状态列配色：已核对绿 / 待核对灰 / 手动覆盖黄 / 错误红 / 仅公式可推导蓝
-    let status_verified_fmt = Format::new()
-        .set_font_color(Color::RGB(0x15803D))
-        .set_background_color(Color::RGB(0xDCFCE7))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center);
-    let status_pending_fmt = Format::new()
-        .set_font_color(Color::RGB(0x475569))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center);
-    let status_error_fmt = Format::new()
-        .set_bold()
-        .set_font_color(Color::RGB(0xB91C1C))
-        .set_background_color(Color::RGB(0xFEE2E2))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center);
-    let status_formula_fmt = Format::new()
-        .set_font_color(Color::RGB(0x1D4ED8))
-        .set_background_color(Color::RGB(0xDBEAFE))
-        .set_border(FormatBorder::Thin)
-        .set_align(FormatAlign::Center);
-
-    let mut ws_detail = Worksheet::new();
-    ws_detail
-        .set_name(DETAIL_SHEET_NAME)
-        .map_err(|e| e.to_string())?;
-    let mut ws_summary = Worksheet::new();
-    ws_summary
-        .set_name(SUMMARY_SHEET_NAME)
-        .map_err(|e| e.to_string())?;
-    let mut ws_bill = Worksheet::new();
-    ws_bill
-        .set_name(BILL_SHEET_NAME)
-        .map_err(|e| e.to_string())?;
-    let mut ws_params = Worksheet::new();
-    ws_params
-        .set_name(PARAMETER_SHEET_NAME)
-        .map_err(|e| e.to_string())?;
-    let mut ws_audit = Worksheet::new();
-    ws_audit
-        .set_name(AUDIT_SHEET_NAME)
-        .map_err(|e| e.to_string())?;
-    let mut ws_diff = Worksheet::new();
-    ws_diff
-        .set_name(DIFF_SHEET_NAME)
-        .map_err(|e| e.to_string())?;
-
+    let title_fmt = &fmts.title;
+    let header_fmt = &fmts.header;
+    let grp0_fmt = &fmts.grp0;
+    let grp1_fmt = &fmts.grp1;
+    let grp2_fmt = &fmts.grp2;
+    let left_fmt = &fmts.left;
+    let center_fmt = &fmts.center;
+    let qty_fmt = &fmts.qty;
+    let excluded_qty_fmt = &fmts.excluded_qty;
+    let warn_fmt = &fmts.warn;
+    let source_fmt = &fmts.source;
+    let status_verified_fmt = &fmts.status_verified;
+    let status_pending_fmt = &fmts.status_pending;
+    let status_error_fmt = &fmts.status_error;
+    let status_formula_fmt = &fmts.status_formula;
     ws_detail
         .merge_range(
             0,
             0,
             0,
             10,
-            &format!("{} - 工程量计算书", doc.project_name),
+            &format!("{} - 工程量计算书（{}）", doc.project_name, scope_label),
             &title_fmt,
         )
         .map_err(|e| e.to_string())?;
@@ -763,13 +978,15 @@ fn export_impl(
     }
 
     let mut excel_row: u32 = 2;
-    let mut summary_items: BTreeMap<(String, String, String), f64> = BTreeMap::new();
     // 房间逐间子行在计算书附表中逐间列示，并作 Excel 大纲折叠组
     // （默认折叠、汇总行外露，可展开核对逐间明细，beta.31 C1）
     let mut detail_outline_runs: Vec<(u32, u32)> = Vec::new();
     let mut detail_run_start: Option<u32> = None;
 
     for (row, ev) in doc.rows.iter().zip(evals.iter()) {
+        if row_sheet_id(doc, row) != calc_sheet_id {
+            continue;
+        }
         if is_summary_detail_row(row) {
             detail_run_start.get_or_insert(excel_row);
         } else if let Some(start) = detail_run_start.take() {
@@ -882,18 +1099,8 @@ fn export_impl(
         let mut f_qty = Formula::new(&formula_str);
         if let Ok(v) = ev.subtotal {
             f_qty = f_qty.set_result(format!("{v}"));
-            // 分类汇总只计计入总量的结算行：逐间子行已含在汇总行内
-            // （同计双计）、勾「不计入总量」行不进汇总（beta.7，
-            // 统一口径 counts_toward_total）；行量本身照常列示
-            if counts_toward_total(row) {
-                *summary_items
-                    .entry((
-                        row.specialty.label().to_string(),
-                        row.name.clone(),
-                        row.unit.clone(),
-                    ))
-                    .or_insert(0.0) += v;
-            }
+            // 分类汇总/清单总量另按导出范围汇总（summary_items_scoped /
+            // bill_of_quantities_rows_scoped，只计 counts_toward_total 行）
         }
         ws_detail
             .write_with_format(
@@ -982,13 +1189,100 @@ fn export_impl(
             .map_err(|e| e.to_string())?;
     }
 
+    Ok(())
+}
+
+fn export_impl(
+    doc: &ProjectDoc,
+    extra_diff_records: &[DiffRecord],
+    path: &Path,
+    sheet_id: Option<&str>,
+) -> Result<(), String> {
+    // 规范化多表结构（旧工程无 sheets 时建默认表、行归属写回），
+    // 不改调用方 doc；口径与 effective 归属一致，量不变
+    let mut owned = doc.clone();
+    owned.ensure_sheets();
+    let doc = &owned;
+    let evals = evaluate_tree(doc);
+    let mut workbook = Workbook::new();
+    let scope_label = export_scope_label(doc, sheet_id);
+
+    let fmts = ExportFormats::new();
+    let title_fmt = &fmts.title;
+    let header_fmt = &fmts.header;
+    let left_fmt = &fmts.left;
+    let center_fmt = &fmts.center;
+    let qty_fmt = &fmts.qty;
+    let warn_fmt = &fmts.warn;
+    let source_fmt = &fmts.source;
+    let status_verified_fmt = &fmts.status_verified;
+    let status_pending_fmt = &fmts.status_pending;
+    let status_error_fmt = &fmts.status_error;
+    let status_formula_fmt = &fmts.status_formula;
+
+    // 计算书按计算表分 sheet 页（beta.8）：页名取计算表名
+    // （去重/截断/避开固定页名）；当前范围只出一页
+    let calc_sheets = calc_sheets_for_export(doc, sheet_id);
+    let mut used_sheet_names: HashSet<String> = [
+        SUMMARY_SHEET_NAME,
+        BILL_SHEET_NAME,
+        PARAMETER_SHEET_NAME,
+        AUDIT_SHEET_NAME,
+        DIFF_SHEET_NAME,
+    ]
+    .iter()
+    .map(|name| name.to_lowercase())
+    .collect();
+    let mut detail_sheets: Vec<Worksheet> = Vec::new();
+    for (calc_id, calc_name) in &calc_sheets {
+        let mut ws_detail = Worksheet::new();
+        ws_detail
+            .set_name(&excel_sheet_name(calc_name, &mut used_sheet_names))
+            .map_err(|e| e.to_string())?;
+        let detail_scope_label = if sheet_id.is_some() || calc_sheets.len() == 1 {
+            scope_label.clone()
+        } else {
+            format!("全部工程总表（所有计算表）· 计算表：{calc_name}")
+        };
+        write_detail_sheet(
+            &mut ws_detail,
+            doc,
+            &evals,
+            &detail_scope_label,
+            calc_id,
+            &fmts,
+        )?;
+        detail_sheets.push(ws_detail);
+    }
+    let summary_items = summary_items_scoped(doc, &evals, sheet_id);
+    let mut ws_summary = Worksheet::new();
+    ws_summary
+        .set_name(SUMMARY_SHEET_NAME)
+        .map_err(|e| e.to_string())?;
+    let mut ws_bill = Worksheet::new();
+    ws_bill
+        .set_name(BILL_SHEET_NAME)
+        .map_err(|e| e.to_string())?;
+    let mut ws_params = Worksheet::new();
+    ws_params
+        .set_name(PARAMETER_SHEET_NAME)
+        .map_err(|e| e.to_string())?;
+    let mut ws_audit = Worksheet::new();
+    ws_audit
+        .set_name(AUDIT_SHEET_NAME)
+        .map_err(|e| e.to_string())?;
+    let mut ws_diff = Worksheet::new();
+    ws_diff
+        .set_name(DIFF_SHEET_NAME)
+        .map_err(|e| e.to_string())?;
+
     ws_summary
         .merge_range(
             0,
             0,
             0,
             4,
-            &format!("{} - 工程量分类汇总表", doc.project_name),
+            &format!("{} - 工程量分类汇总表（{}）", doc.project_name, scope_label),
             &title_fmt,
         )
         .map_err(|e| e.to_string())?;
@@ -999,12 +1293,27 @@ fn export_impl(
     let excluded_row_count = doc
         .rows
         .iter()
-        .filter(|r| r.kind == RowKind::Item && r.exclude_from_total)
+        .filter(|r| {
+            r.kind == RowKind::Item && r.exclude_from_total && row_in_scope(doc, r, sheet_id)
+        })
         .count();
     let mut warnings: Vec<String> = Vec::new();
-    if let Some(w) =
-        unassigned_material_warning(&unassigned_material_totals_with_evals(doc, &evals))
-    {
+    // 待指认警告按范围过滤：当前表导出不得把他表待指认量算进本表合计
+    let unassigned_totals = if sheet_id.is_none() {
+        unassigned_material_totals_with_evals(doc, &evals)
+    } else {
+        let mut scoped_doc = doc.clone();
+        scoped_doc.rows.retain(|r| row_in_scope(doc, r, sheet_id));
+        let scoped_evals: Vec<EvalRowOutput> = doc
+            .rows
+            .iter()
+            .zip(evals.iter())
+            .filter(|(r, _)| row_in_scope(doc, r, sheet_id))
+            .map(|(_, e)| e.clone())
+            .collect();
+        unassigned_material_totals_with_evals(&scoped_doc, &scoped_evals)
+    };
+    if let Some(w) = unassigned_material_warning(&unassigned_totals) {
         warnings.push(w);
     }
     if excluded_row_count > 0 {
@@ -1064,7 +1373,7 @@ fn export_impl(
             0,
             0,
             5,
-            &format!("{} - 工程量清单", doc.project_name),
+            &format!("{} - 工程量清单（{}）", doc.project_name, scope_label),
             &title_fmt,
         )
         .map_err(|e| e.to_string())?;
@@ -1096,7 +1405,7 @@ fn export_impl(
         .set_freeze_panes(bill_header_row + 1, 0)
         .map_err(|e| e.to_string())?;
     let mut b_row: u32 = bill_header_row + 1;
-    for bill in bill_of_quantities_rows(doc) {
+    for bill in bill_of_quantities_rows_scoped(doc, sheet_id) {
         ws_bill
             .write_with_format(b_row, 0, bill.seq as i64, &center_fmt)
             .map_err(|e| e.to_string())?;
@@ -1182,8 +1491,8 @@ fn export_impl(
             0,
             0,
             0,
-            20,
-            &format!("{} - 审计表", doc.project_name),
+            21,
+            &format!("{} - 审计表（{}）", doc.project_name, scope_label),
             &title_fmt,
         )
         .map_err(|e| e.to_string())?;
@@ -1211,10 +1520,12 @@ fn export_impl(
         // beta.7 追加：部位与计入总量标志（追加在尾部不扰动既有列序）
         "部位",
         "计入总量",
+        // beta.8 追加：所属计算表
+        "计算表",
     ];
     let audit_widths = [
         7.0, 11.0, 26.0, 9.0, 34.0, 15.0, 15.0, 11.0, 30.0, 10.0, 44.0, 10.0, 9.0, 15.0, 26.0,
-        11.0, 30.0, 17.0, 17.0, 16.0, 16.0,
+        11.0, 30.0, 17.0, 17.0, 16.0, 16.0, 18.0,
     ];
     for (col, (h, w)) in audit_headers.iter().zip(audit_widths.iter()).enumerate() {
         ws_audit
@@ -1226,7 +1537,7 @@ fn export_impl(
     }
     ws_audit.set_row_height(1, 24).map_err(|e| e.to_string())?;
     ws_audit.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
-    let audit = audit_rows(doc);
+    let audit = audit_rows_scoped(doc, sheet_id);
     let mut a_row: u32 = 2;
     if audit.is_empty() {
         ws_audit
@@ -1331,6 +1642,9 @@ fn export_impl(
                 .write_with_format(a_row, 20, "是", &center_fmt)
                 .map_err(|e| e.to_string())?;
         }
+        ws_audit
+            .write_with_format(a_row, 21, r.sheet_name.as_str(), &left_fmt)
+            .map_err(|e| e.to_string())?;
         a_row += 1;
     }
 
@@ -1476,7 +1790,9 @@ fn export_impl(
         d_row += 1;
     }
 
-    workbook.push_worksheet(ws_detail);
+    for ws_detail in detail_sheets {
+        workbook.push_worksheet(ws_detail);
+    }
     workbook.push_worksheet(ws_bill);
     workbook.push_worksheet(ws_summary);
     workbook.push_worksheet(ws_params);
@@ -1527,6 +1843,9 @@ mod tests {
             parameters: gcsp_core::default_parameters(),
             diff_records: Vec::new(),
             layer_assignments: Vec::new(),
+            sheets: Vec::new(),
+            folders: Vec::new(),
+            active_sheet_id: String::new(),
         };
         let path = std::env::temp_dir().join("gcsp_export_test_v120.xlsx");
         export_to_xlsx(&doc, &path).expect("export should succeed");
@@ -2123,6 +2442,200 @@ mod tests {
         assert_eq!(bill.len(), 1);
         assert!((bill[0].quantity - 16.0).abs() < 1e-9, "取消后清单恢复");
         assert_eq!(bill[0].row_count, 2);
+    }
+
+    #[test]
+    fn scoped_export_current_sheet_vs_all_sheets_totals() {
+        // beta.8：两张计算表各一行同清单项 + 默认表一行不计入总量行。
+        // 当前表导出总量只含本表、全部总表含两表、不计行不进任一总量；
+        // 计算书按表分 sheet 页，标题明示口径，审计表带计算表列。
+        use gcsp_core::CalcSheet;
+        let mut group1 = CalcRow::group(0, Specialty::Civil, "砌体工程");
+        group1.sheet_id = "sheet-1".into();
+        let mut counted1 = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "6", "1", "m³", "");
+        counted1.item_code = "010401001001".into();
+        counted1.item_feature = "240厚".into();
+        counted1.sheet_id = "sheet-1".into();
+        let mut excluded1 = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "100", "1", "m³", "");
+        excluded1.item_code = "010401001001".into();
+        excluded1.item_feature = "240厚".into();
+        excluded1.exclude_from_total = true;
+        excluded1.sheet_id = "sheet-1".into();
+        let mut group2 = CalcRow::group(0, Specialty::Decoration, "装修工程");
+        group2.sheet_id = "sheet-2".into();
+        let mut counted2 = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "10", "1", "m³", "");
+        counted2.item_code = "010401001001".into();
+        counted2.item_feature = "240厚".into();
+        counted2.sheet_id = "sheet-2".into();
+        let doc = ProjectDoc {
+            project_name: "多表工程".into(),
+            rows: vec![group1, counted1, excluded1, group2, counted2],
+            sheets: vec![
+                CalcSheet {
+                    id: "sheet-1".into(),
+                    name: "土建表".into(),
+                    folder_id: String::new(),
+                },
+                CalcSheet {
+                    id: "sheet-2".into(),
+                    name: "装修表".into(),
+                    folder_id: String::new(),
+                },
+            ],
+            active_sheet_id: "sheet-2".into(),
+            ..Default::default()
+        };
+
+        // 清单总量：当前表只含本表，全部含两表，不计 100 不进总量
+        let bill1 = bill_of_quantities_rows_scoped(&doc, Some("sheet-1"));
+        assert_eq!(bill1.len(), 1, "{bill1:?}");
+        assert!((bill1[0].quantity - 6.0).abs() < 1e-9, "土建表只计 6");
+        assert_eq!(bill1[0].row_count, 1);
+        let bill2 = bill_of_quantities_rows_scoped(&doc, Some("sheet-2"));
+        assert_eq!(bill2.len(), 1, "{bill2:?}");
+        assert!((bill2[0].quantity - 10.0).abs() < 1e-9, "装修表只计 10");
+        let bill_all = bill_of_quantities_rows_scoped(&doc, None);
+        assert_eq!(bill_all.len(), 1, "{bill_all:?}");
+        assert!((bill_all[0].quantity - 16.0).abs() < 1e-9, "全部 6+10");
+        assert_eq!(bill_all[0].row_count, 2);
+        assert_eq!(bill_of_quantities_rows(&doc), bill_all, "旧入口=全部");
+
+        // 审计表：范围过滤 + 计算表名
+        let audit2 = audit_rows_scoped(&doc, Some("sheet-2"));
+        assert_eq!(audit2.len(), 1);
+        assert_eq!(audit2[0].sheet_id, "sheet-2");
+        assert_eq!(audit2[0].sheet_name, "装修表");
+        let audit_all = audit_rows(&doc);
+        assert_eq!(audit_all.len(), 3, "含不计行");
+        assert_eq!(audit_all[0].sheet_name, "土建表");
+        assert!(audit_all[1].exclude_from_total);
+
+        // 未归属行（sheet_id 空）按 core 口径归当前表（装修表）
+        let mut doc_empty = doc.clone();
+        doc_empty.rows.push(CalcRow::item(
+            1,
+            Specialty::Civil,
+            "",
+            "未归属行",
+            "1",
+            "1",
+            "m³",
+            "",
+        ));
+        assert!(
+            audit_rows_scoped(&doc_empty, Some("sheet-2"))
+                .iter()
+                .any(|a| a.name == "未归属行" && a.sheet_name == "装修表"),
+            "空 sheet_id 行应归当前表"
+        );
+
+        // 口径文案
+        assert_eq!(export_scope_label(&doc, None), "全部工程总表（所有计算表）");
+        assert_eq!(
+            export_scope_label(&doc, Some("sheet-2")),
+            "当前计算表：装修表"
+        );
+
+        let sheet_numbers = |path: &Path, entry: &str| -> Vec<f64> {
+            xlsx_entry_text(path, entry)
+                .split("<v>")
+                .skip(1)
+                .filter_map(|part| part.split("</v>").next())
+                .filter_map(|v| v.trim().parse::<f64>().ok())
+                .collect()
+        };
+
+        // 当前表 xlsx：只有装修表计算书页；清单页（sheet2）总量 10
+        let cur = std::env::temp_dir().join("gcsp_export_scoped_current_test.xlsx");
+        export_workbook_scoped(&doc, &cur, Some("sheet-2")).expect("export current sheet");
+        let workbook_xml = xlsx_entry_text(&cur, "xl/workbook.xml");
+        assert!(workbook_xml.contains("装修表"), "{workbook_xml}");
+        assert!(!workbook_xml.contains("土建表"), "当前表不得出他表页");
+        let strings = xlsx_entry_text(&cur, "xl/sharedStrings.xml");
+        assert!(strings.contains("当前计算表：装修表"), "标题口径明示");
+        assert!(strings.contains("计算表"), "审计表计算表列");
+        let bill_nums = sheet_numbers(&cur, "xl/worksheets/sheet2.xml");
+        assert!(
+            bill_nums.iter().any(|v| (v - 10.0).abs() < 1e-9),
+            "当前表清单总量 10：{bill_nums:?}"
+        );
+        assert!(
+            !bill_nums.iter().any(|v| (v - 16.0).abs() < 1e-9),
+            "当前表清单不得含全部总量 16"
+        );
+
+        // 全部 xlsx：两张计算书页（土建表/装修表）+ 清单页（sheet3）总量 16
+        let all = std::env::temp_dir().join("gcsp_export_scoped_all_test.xlsx");
+        export_workbook_scoped(&doc, &all, None).expect("export all sheets");
+        let workbook_xml = xlsx_entry_text(&all, "xl/workbook.xml");
+        for page in ["土建表", "装修表"] {
+            assert!(workbook_xml.contains(page), "缺计算书页 {page}");
+        }
+        assert_eq!(
+            workbook_xml.matches("<sheet ").count(),
+            7,
+            "2 计算书+5 固定页"
+        );
+        let strings = xlsx_entry_text(&all, "xl/sharedStrings.xml");
+        assert!(
+            strings.contains("全部工程总表（所有计算表）"),
+            "标题口径明示"
+        );
+        let bill_nums = sheet_numbers(&all, "xl/worksheets/sheet3.xml");
+        assert!(
+            bill_nums.iter().any(|v| (v - 16.0).abs() < 1e-9),
+            "全部清单总量 16：{bill_nums:?}"
+        );
+        assert!(
+            !bill_nums.iter().any(|v| *v >= 100.0),
+            "不计行 100 不得进清单总量：{bill_nums:?}"
+        );
+
+        // PDF 同口径：当前表标题+总量 10、无 16；全部标题+16
+        let hex = |t: &str| {
+            t.chars()
+                .map(|c| format!("{:04X}", c as u32))
+                .collect::<String>()
+        };
+        let pdf_cur = std::env::temp_dir().join("gcsp_export_scoped_current_test.pdf");
+        export_to_pdf_scoped(&doc, &pdf_cur, Some("sheet-2")).expect("pdf current");
+        let text = String::from_utf8_lossy(&std::fs::read(&pdf_cur).unwrap()).into_owned();
+        assert!(text.contains(&hex("当前计算表：装修表")), "PDF 当前表口径");
+        assert!(text.contains(&hex("10.000")), "PDF 当前表总量");
+        assert!(!text.contains(&hex("16.000")), "PDF 当前表不得含全部总量");
+        let pdf_all = std::env::temp_dir().join("gcsp_export_scoped_all_test.pdf");
+        export_to_pdf_scoped(&doc, &pdf_all, None).expect("pdf all");
+        let text = String::from_utf8_lossy(&std::fs::read(&pdf_all).unwrap()).into_owned();
+        assert!(
+            text.contains(&hex("全部工程总表（所有计算表）")),
+            "PDF 全部口径"
+        );
+        assert!(text.contains(&hex("16.000")), "PDF 全部总量");
+    }
+
+    #[test]
+    fn excel_sheet_name_sanitize_truncate_dedupe() {
+        let mut used: HashSet<String> = [BILL_SHEET_NAME.to_lowercase()].into_iter().collect();
+        // 非法字符换 _、与固定页名重名追加序号
+        assert_eq!(excel_sheet_name("工程量清单", &mut used), "工程量清单 (2)");
+        assert_eq!(
+            excel_sheet_name("一层/二层:墙*?", &mut used),
+            "一层_二层_墙__"
+        );
+        // 重名（大小写不敏感）去重
+        assert_eq!(excel_sheet_name("SheetA", &mut used), "SheetA");
+        assert_eq!(excel_sheet_name("sheeta", &mut used), "sheeta (2)");
+        // 超 31 字符截断，去重后缀仍不超限
+        let long = "表".repeat(40);
+        let name = excel_sheet_name(&long, &mut used);
+        assert_eq!(name.chars().count(), 31);
+        let name2 = excel_sheet_name(&long, &mut used);
+        assert!(
+            name2.chars().count() <= 31 && name2.ends_with(" (2)"),
+            "{name2}"
+        );
+        // 空名回退
+        assert_eq!(excel_sheet_name("  ", &mut used), "计算表");
     }
 
     /// 读回 xlsx（zip）中某个条目的文本内容。

@@ -658,6 +658,9 @@ mod tests {
             parameters: Vec::new(),
             diff_records: Vec::new(),
             layer_assignments: Vec::new(),
+            sheets: Vec::new(),
+            folders: Vec::new(),
+            active_sheet_id: String::new(),
         }
     }
 

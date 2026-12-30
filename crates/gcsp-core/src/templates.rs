@@ -602,6 +602,13 @@ pub fn build_custom_project(
         parameters: crate::default_parameters(),
         diff_records: Vec::new(),
         layer_assignments: Vec::new(),
+        sheets: vec![crate::CalcSheet {
+            id: crate::DEFAULT_SHEET_ID.to_string(),
+            name: "计算表1".to_string(),
+            folder_id: String::new(),
+        }],
+        folders: Vec::new(),
+        active_sheet_id: crate::DEFAULT_SHEET_ID.to_string(),
     }
 }
 

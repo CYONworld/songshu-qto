@@ -8,6 +8,10 @@
 //! 子行仍在计算书/审计表附表中逐间列示。子行公式出错会经汇总行
 //! 引用传导为汇总行求值错误，不会静默丢失。
 //! 楼层取值顺序：行 `floor` 字段 → 来源量测所属图纸的 `floor` →「未分楼层」。
+//! beta.8 多计算表：`summarize*` 全部表行一并计入（不计行沿用
+//! [`crate::counts_toward_total`] 排除）；[`summarize_sheet`] 只汇总
+//! 指定表，各表之和 = 全表汇总。行归属取 effective sheet_id
+//! （未 ensure 的 doc 口径见 [`crate::sheets`]）。
 
 use crate::{EvalRowOutput, ProjectDoc, RowKind, Specialty, counts_toward_total, evaluate_tree};
 use serde::{Deserialize, Serialize};
@@ -111,24 +115,53 @@ pub fn row_floor(doc: &ProjectDoc, row_index: usize) -> String {
     UNASSIGNED_FLOOR.to_string()
 }
 
-/// 按指定维度聚合。结果按（楼层，专业，编码，名称，特征，单位）排序，
-/// 「未分楼层」排在具体楼层之后。
+/// 按指定维度聚合全部计算表的行。结果按（楼层，专业，编码，名称，
+/// 特征，单位）排序，「未分楼层」排在具体楼层之后。
 pub fn summarize(doc: &ProjectDoc, dimension: SummaryDimension) -> Vec<SummaryEntry> {
     let evals = evaluate_tree(doc);
-    summarize_with_evals(doc, dimension, &evals)
+    summarize_with_evals(doc, dimension, &evals, None)
 }
 
-/// 同 [`summarize`]，但复用调用方已算好的求值结果（避免重复 evaluate_tree）。
+/// 只汇总指定计算表（beta.8）：sheet_id 空按当前表，未知 id 返回
+/// 空。各表 [`summarize_sheet`] 之和 = [`summarize`] 全表汇总
+/// （不计入总量/汇总子行在两者中同样排除）。
+pub fn summarize_sheet(
+    doc: &ProjectDoc,
+    sheet_id: &str,
+    dimension: SummaryDimension,
+) -> Vec<SummaryEntry> {
+    let evals = evaluate_tree(doc);
+    let want = if sheet_id.trim().is_empty() {
+        doc.effective_active_sheet_id()
+    } else {
+        sheet_id.trim().to_string()
+    };
+    summarize_with_evals(doc, dimension, &evals, Some(&want))
+}
+
+/// 同 [`summarize`]，但复用调用方已算好的求值结果（避免重复 evaluate_tree）；
+/// `only_sheet` 为 Some 时只聚合该表（effective 归属）行。
 fn summarize_with_evals(
     doc: &ProjectDoc,
     dimension: SummaryDimension,
     evals: &[EvalRowOutput],
+    only_sheet: Option<&str>,
 ) -> Vec<SummaryEntry> {
+    let sheet_ids = if only_sheet.is_some() {
+        doc.effective_sheet_ids()
+    } else {
+        Vec::new()
+    };
     // 键: (楼层排序键, 楼层, 专业序, 专业名, 编码, 名称, 特征, 单位)
     type Key = (u8, String, u8, String, String, String, String, String);
     let mut map: BTreeMap<Key, SummaryEntry> = BTreeMap::new();
 
     for (idx, (row, ev)) in doc.rows.iter().zip(evals.iter()).enumerate() {
+        if let Some(want) = only_sheet {
+            if sheet_ids[idx] != want {
+                continue;
+            }
+        }
         // 汇总子行/不计入总量行不聚合（见模块头与 counts_toward_total）
         if !counts_toward_total(row) {
             continue;
@@ -256,9 +289,9 @@ pub fn summarize_all(doc: &ProjectDoc) -> ProjectSummary {
         }
     }
     ProjectSummary {
-        by_floor: summarize_with_evals(doc, SummaryDimension::Floor, &evals),
-        by_specialty: summarize_with_evals(doc, SummaryDimension::Specialty, &evals),
-        by_list_item: summarize_with_evals(doc, SummaryDimension::ListItem, &evals),
+        by_floor: summarize_with_evals(doc, SummaryDimension::Floor, &evals, None),
+        by_specialty: summarize_with_evals(doc, SummaryDimension::Specialty, &evals, None),
+        by_list_item: summarize_with_evals(doc, SummaryDimension::ListItem, &evals, None),
         item_row_count,
         error_row_count,
     }
@@ -372,8 +405,10 @@ impl Fnv1a {
 }
 
 /// 汇总输入内容哈希：只覆盖影响汇总结果的字段——
-/// 计算行（类型/专业/变量名/名称/公式/系数/单位/备注/楼层/清单编码/特征/来源量测/不计入总量标志）、
-/// 量测（id/图纸/值）、图纸（id/楼层）、工程参数（名/值）、小数位设置。
+/// 计算行（类型/专业/变量名/名称/公式/系数/单位/备注/楼层/清单编码/特征/来源量测/不计入总量标志/所属表）、
+/// 量测（id/图纸/值）、图纸（id/楼层）、工程参数（名/值）、小数位设置、
+/// 计算表 id 清单与当前表（beta.8：行移表/切当前表改变变量作用域与
+/// 空 sheet_id 行归属，必须失效；表名/文件夹不影响量，不进哈希）。
 /// 项目名、锁定、核对状态、折叠、覆盖原因等不影响汇总的改动不会使缓存失效。
 /// 确定性哈希（FNV-1a），同一内容跨运行同键；仅作缓存失效判断，
 /// 极端碰撞时 app 可调用 [`SummaryCache::invalidate`] 强制刷新。
@@ -401,7 +436,13 @@ pub fn summary_content_hash(doc: &ProjectDoc) -> u64 {
         // 不计入总量标志影响聚合结果，必须进哈希（beta.7）；
         // 部位不影响汇总维度，不进哈希
         h.u64(row.exclude_from_total as u64);
+        h.str(&row.sheet_id);
     }
+    h.u64(doc.sheets.len() as u64);
+    for sheet in &doc.sheets {
+        h.str(&sheet.id);
+    }
+    h.str(&doc.active_sheet_id);
     h.u64(doc.measurements.len() as u64);
     for m in &doc.measurements {
         h.str(&m.id);
