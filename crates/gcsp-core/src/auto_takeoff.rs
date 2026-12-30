@@ -281,6 +281,13 @@ pub struct AutoWallInput {
     /// 生成行段记录保留此来源，重新生成按拆分叶段展开。
     #[serde(default)]
     pub split_parent: String,
+    /// 人工改墙厚（m，1.3.0 第3批）：Some 时本段按此墙厚
+    /// 分组计量（`thickness_m` 仍为图示/识别墙厚，供回填
+    /// 校验比对），`opening_deduction_m3` 按新旧厚比例换算
+    /// （输入口径为图示厚下的洞口体积）；None 用图示厚。
+    /// 旧数据默认 None。
+    #[serde(default)]
+    pub manual_thickness_m: Option<f64>,
 }
 
 impl AutoWallInput {
@@ -309,7 +316,22 @@ impl AutoWallInput {
             opening_deduction_complete: None,
             opening_source_keys: Vec::new(),
             split_parent: String::new(),
+            manual_thickness_m: None,
         }
+    }
+
+    /// 本段实际计量墙厚（m）：人工改厚优先，否则图示厚；
+    /// 两者皆无时 None（生成时用默认墙厚）。
+    pub fn effective_thickness_m(&self) -> Option<f64> {
+        self.manual_thickness_m
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or(self.thickness_m)
+    }
+
+    /// 标人工改墙厚（m，见 `manual_thickness_m` 字段口径）。
+    pub fn with_manual_thickness_m(mut self, thickness_m: f64) -> Self {
+        self.manual_thickness_m = Some(thickness_m);
+        self
     }
 
     /// 标稳定段 ID 与端点（v1.3.0 逐笔行模式，见字段说明）。
@@ -671,6 +693,12 @@ pub fn refill_segment_state(
         if old.height_m.is_some() {
             wall.height_m = old.height_m;
         }
+        // 人工改墙厚回填（第3批）：校验比对的是图示厚
+        // （old.thickness_m vs 新段图示厚），人工厚不参与
+        // 校验、只套用，洞口扣减在生成时按比例换算
+        if old.manual_thickness_m.is_some() {
+            wall.manual_thickness_m = old.manual_thickness_m;
+        }
         if !old.split_parent.trim().is_empty() {
             wall.split_parent = old.split_parent.clone();
         }
@@ -834,6 +862,9 @@ pub fn expand_split_segment_leaves(
         wall.layer = parent.layer.clone();
         wall.source_label = format!("{}（人工拆分叶段{}）", parent.source_label, leaf.id);
         wall.opening_deduction_m3 = parent.opening_deduction_m3 * frac;
+        // 叶段人工改墙厚保留（洞口扣减仍为图示厚口径，
+        // 生成时按新旧厚比例换算）
+        wall.manual_thickness_m = leaf.manual_thickness_m;
         wall.opening_deduction_complete = parent.opening_deduction_complete;
         wall.opening_source_keys = parent.opening_source_keys.clone();
         if let Some(h) = leaf.height_m {
@@ -1699,9 +1730,28 @@ pub fn build_auto_takeoff(
                 return Err(format!("第{}段墙 {name} 坐标必须为有限数", i + 1));
             }
         }
-        let used_default_thickness = w.thickness_m.is_none();
-        let t = w.thickness_m.unwrap_or(p.default_wall_thickness_m);
+        if let Some(mt) = w.manual_thickness_m {
+            check_positive(&format!("第{}段墙人工改墙厚", i + 1), mt)?;
+        }
+        let used_default_thickness = w.effective_thickness_m().is_none();
+        let t = w
+            .effective_thickness_m()
+            .unwrap_or(p.default_wall_thickness_m);
         check_positive(&format!("第{}段墙厚", i + 1), t)?;
+        // 人工改墙厚（第3批）：洞口扣减输入为图示厚口径体积，
+        // 按新旧厚比例换算到实际计量厚（洞口面积不变）；
+        // 图示厚缺失（用默认厚）时旧厚取默认厚同口径换算
+        let opening_deduction_m3 = match w.manual_thickness_m {
+            Some(mt) => {
+                let old_t = w.thickness_m.unwrap_or(p.default_wall_thickness_m);
+                if old_t.is_finite() && old_t > 0.0 {
+                    w.opening_deduction_m3 * mt / old_t
+                } else {
+                    w.opening_deduction_m3
+                }
+            }
+            None => w.opening_deduction_m3,
+        };
         // 墙厚归并最近常用厚（≤30mm）分组，远离保留原厚；均待核对
         let norm = normalize_wall_thickness_mm(mm(t));
         push_thickness_note(&mut warnings, &mut thickness_notes_seen, &norm);
@@ -1727,7 +1777,7 @@ pub fn build_auto_takeoff(
             });
         g.centerline_m += w.centerline_length_m;
         g.segments += 1;
-        g.opening_deduction_m3 += w.opening_deduction_m3;
+        g.opening_deduction_m3 += opening_deduction_m3;
         g.column_overlap_deduction_m3 += w.column_overlap_deduction_m3;
         g.used_default_thickness |= used_default_thickness;
         if let Some(note) = &norm.note {
@@ -1735,7 +1785,11 @@ pub fn build_auto_takeoff(
         }
         push_unique(&mut g.layers, w.layer.trim());
         push_unique(&mut g.sources, w.source_label.trim());
-        g.entries.push(w.clone());
+        // 逐段条目洞口扣减同步换算后口径，逐笔公式与组级
+        // 合计同源对账
+        let mut entry = w.clone();
+        entry.opening_deduction_m3 = opening_deduction_m3;
+        g.entries.push(entry);
     }
 
     // beta.5 排除段被传入算量的汇总警告（明示口径）
@@ -2663,6 +2717,14 @@ pub fn build_auto_takeoff(
                     } else {
                         "；待核对：本段未确认"
                     };
+                    let manual_thick_txt = match e.manual_thickness_m {
+                        Some(mt) => format!(
+                            "；人工改墙厚{}mm（图示厚{}mm，洞口扣减已按新旧厚比例换算，重新生成保留）",
+                            (mt * 1000.0).round() as i64,
+                            (e.thickness_m.unwrap_or(mt) * 1000.0).round() as i64
+                        ),
+                        None => String::new(),
+                    };
                     let manual_txt = if e.manual_deduction_m3 > 1e-9 {
                         format!(
                             "；人工扣减 {:.4}m³（类型{}、来源键{}，与自动扣减分开记账，公式明示[人工扣减]{}{}）",
@@ -2744,7 +2806,7 @@ pub fn build_auto_takeoff(
                         formula,
                         "m³",
                         format!(
-                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-洞口扣减-柱重叠扣减-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}{basis_txt}{exclusion_txt}；自动扣减合计 {auto_deduction:.4}m³（{auto_detail_txt}）{opening_status_txt}{manual_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
+                            "{mark_prefix}；墙段{id}逐笔行，来源绑定段ID {id}{coords_txt}{src_txt}；中心线长 {:.3}m、{height_txt}、墙厚{t_mm}mm，公式 MAX(0,长×高×厚-洞口扣减-柱重叠扣减-构造柱分摊-人工扣减) 按 m³ 结算{material_txt}{basis_txt}{exclusion_txt}；自动扣减合计 {auto_deduction:.4}m³（{auto_detail_txt}）{opening_status_txt}{manual_txt}{manual_thick_txt}{flags_txt}{confirmed_txt}{pending_txt}{review_txt}",
                             e.centerline_length_m
                         ),
                         &seg_meas,
@@ -2795,6 +2857,7 @@ pub fn build_auto_takeoff(
                         layer: e.layer.clone(),
                         length_m: e.centerline_length_m,
                         thickness_m: e.thickness_m.unwrap_or(thickness_m),
+                        manual_thickness_m: e.manual_thickness_m,
                         height_m: e.height_m,
                         default_height_expr,
                         flags: e.segment_flags.clone(),
@@ -6613,6 +6676,53 @@ mod tests {
         let mut wall = fresh((500.0, 0.0), (4500.0, 0.0), 4.0);
         assert!(refill_segment_state(&mut wall, &blank).is_ok());
         assert!(!wall.segment_flags.iter().any(|f| f == "回填待核对"));
+    }
+
+    #[test]
+    fn manual_thickness_scales_opening_and_refills() {
+        // 图示厚 240、洞口扣减 0.4536（=1.89m²×0.24），
+        // 人工改厚 200：体积=4×3×0.20−0.4536×200/240=2.022
+        let mk = |walls: Vec<AutoWallInput>| AutoTakeoffInput {
+            params: AutoTakeoffParams {
+                storey_height_confirmed: true,
+                ..AutoTakeoffParams::default()
+            },
+            walls,
+            ..AutoTakeoffInput::default()
+        };
+        let wall = AutoWallInput::new(4.0, 0.24)
+            .with_segment("W001", Some((0.0, 0.0)), Some((4000.0, 0.0)))
+            .with_opening_deduction_m3(0.4536)
+            .with_opening_deduction_complete(true)
+            .with_manual_thickness_m(0.20);
+        let out = build_auto_takeoff(&mk(vec![wall]), &[]).unwrap();
+        assert!(
+            (out.wall_volume_m3 - 2.022).abs() < 1e-9,
+            "{}",
+            out.wall_volume_m3
+        );
+        let seg_row = out
+            .rows
+            .iter()
+            .find(|r| r.name.starts_with("W001"))
+            .unwrap();
+        assert!(seg_row.formula.contains("[墙厚200]"), "{}", seg_row.formula);
+        assert!(seg_row.formula.contains("-0.378["), "{}", seg_row.formula);
+        assert!(seg_row.note.contains("人工改墙厚200mm"), "{}", seg_row.note);
+        let seg = seg_row.seg.clone().unwrap();
+        assert_eq!(seg.thickness_m, 0.24);
+        assert_eq!(seg.manual_thickness_m, Some(0.20));
+        assert_eq!(seg.effective_thickness_m(), 0.20);
+        // 重新生成回填：新识别段图示厚仍 240，校验过且
+        // 人工厚保留（不被误判段已变）
+        let mut fresh = AutoWallInput::new(4.0, 0.24)
+            .with_segment("W001", Some((0.0, 0.0)), Some((4000.0, 0.0)))
+            .with_opening_deduction_m3(0.4536)
+            .with_opening_deduction_complete(true);
+        assert!(refill_segment_state(&mut fresh, &seg).is_ok());
+        assert_eq!(fresh.manual_thickness_m, Some(0.20));
+        let out2 = build_auto_takeoff(&mk(vec![fresh]), &[]).unwrap();
+        assert!((out2.wall_volume_m3 - 2.022).abs() < 1e-9);
     }
 
     #[test]

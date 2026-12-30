@@ -1239,9 +1239,17 @@ pub struct WallSegmentRecord {
     /// 段中心线长 L（m，净长口径同墙网 length_m）
     #[serde(default)]
     pub length_m: f64,
-    /// 墙厚 T（m）
+    /// 墙厚 T（m，图示/识别墙厚）：回填校验以此与新识别段比对，
+    /// 人工改厚不覆盖本字段（见 `manual_thickness_m`），否则
+    /// 重新生成时校验会把人工改厚误判为段已变而拒绝回填。
     #[serde(default)]
     pub thickness_m: f64,
+    /// 人工改墙厚（m，1.3.0 第3批）：Some=本段按此墙厚计量
+    /// （段卡「改墙厚」/拾取墙段卡人工填厚），洞口扣减体积按
+    /// 新旧厚比例换算，重新生成按段 ID 回填保留；None=用图示
+    /// 厚 `thickness_m`。旧 .gcsp 无此字段默认 None。
+    #[serde(default)]
+    pub manual_thickness_m: Option<f64>,
     /// 逐段计算高度 H（m）：Some=人工逐段高度（公式[逐段墙高]，
     /// 不再扣梁高）；None=组净高口径（层高-梁高/层高）
     #[serde(default)]
@@ -1351,8 +1359,16 @@ impl WallSegmentRecord {
     pub fn has_manual_state(&self) -> bool {
         self.manual_deduction_m3 > 1e-9
             || self.height_m.is_some()
+            || self.manual_thickness_m.is_some()
             || self.confirmed
             || !self.split_parent.trim().is_empty()
+    }
+
+    /// 本段实际计量墙厚（m）：人工改厚优先，否则图示厚。
+    pub fn effective_thickness_m(&self) -> f64 {
+        self.manual_thickness_m
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(self.thickness_m)
     }
 }
 
@@ -1435,6 +1451,73 @@ pub fn seg_formula_set_height_expr(formula: &str, new_expr: &str) -> String {
         Some((a, b)) => format!("{}{}{}", &formula[..a], new_expr, &formula[b..]),
         None => formula.to_string(),
     }
+}
+
+/// 逐笔墙段行公式：改墙厚（1.3.0 第3批）。把墙厚因子
+/// `*<expr>[墙厚NNN]` 换成 `*<new>[墙厚NNN]`（人工改厚时
+/// 注释带「·逐段改厚」），并把洞口扣减项
+/// `-X[扣…门窗洞口体积…]` 按新旧厚比例换算（洞口体积=
+/// 洞口面积×墙厚，面积不变、体积随厚缩放）；柱重叠/构造柱/
+/// 人工扣减不随墙厚缩放（各有独立口径）。公式不是逐笔墙段
+/// 形态（无 `[墙厚` 注释）或新旧厚无效时返回 None，调用方
+/// 明示未应用，不得静默改一半。
+pub fn seg_formula_set_thickness(
+    formula: &str,
+    old_thickness_m: f64,
+    new_thickness_m: f64,
+    manual: bool,
+) -> Option<String> {
+    if !old_thickness_m.is_finite()
+        || old_thickness_m <= 0.0
+        || !new_thickness_m.is_finite()
+        || new_thickness_m <= 0.0
+    {
+        return None;
+    }
+    let thick_comment = formula.find("[墙厚")?;
+    let comment_end = formula[thick_comment..].find(']')? + thick_comment;
+    let sep = formula[..thick_comment].rfind('*')?;
+    let ratio = new_thickness_m / old_thickness_m;
+    let new_mm = (new_thickness_m * 1000.0).round() as i64;
+    let comment = if manual {
+        format!("[墙厚{new_mm}·逐段改厚]")
+    } else {
+        format!("[墙厚{new_mm}]")
+    };
+    let mut out = String::with_capacity(formula.len());
+    out.push_str(&formula[..sep + 1]);
+    out.push_str(&fmt_seg_num(new_thickness_m));
+    out.push_str(&comment);
+    // 墙厚因子之后的扣减项：洞口扣减按比例换算，其余原样
+    let rest = &formula[comment_end + 1..];
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if bytes[i] == b'-' {
+            let after = &rest[i + 1..];
+            let num_len = after
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(after.len());
+            if num_len > 0
+                && after[num_len..].starts_with("[扣")
+                && after[num_len..]
+                    .split(']')
+                    .next()
+                    .is_some_and(|c| c.contains("门窗洞口体积"))
+            {
+                if let Ok(v) = after[..num_len].parse::<f64>() {
+                    out.push('-');
+                    out.push_str(&fmt_seg_num(v * ratio));
+                    i += 1 + num_len;
+                    continue;
+                }
+            }
+        }
+        let ch_len = rest[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&rest[i..i + ch_len]);
+        i += ch_len;
+    }
+    Some(out)
 }
 
 /// 人工中点拆分时把公式中自动/人工扣减字面量减半（两半段各
@@ -3131,6 +3214,9 @@ mod tests {
             seg.opening_deduction_completeness,
             OpeningDeductionCompleteness::Unknown
         );
+        // 旧 .gcsp 无人工改墙厚字段：默认 None，有效厚=图示厚
+        assert_eq!(seg.manual_thickness_m, None);
+        assert_eq!(seg.effective_thickness_m(), seg.thickness_m);
         // 旧 .gcsp 无规则版本/参数快照/时间戳字段：默认空串可加载
         assert_eq!(seg.rule_version, "");
         assert_eq!(seg.param_snapshot, "");
@@ -3165,5 +3251,21 @@ mod tests {
         // 非逐笔公式不误改高度
         assert_eq!(seg_formula_height_expr("1+2"), None);
         assert_eq!(seg_formula_set_height_expr("1+2", "3"), "1+2");
+        // 改墙厚 240→200：墙厚因子替换、洞口扣减按 200/240
+        // 换算（0.4536→0.378），柱重叠不缩放；高度因子仍可提取
+        let ft = seg_formula_set_thickness(f, 0.24, 0.20, true).unwrap();
+        assert!(ft.contains("*0.2[墙厚200·逐段改厚]"), "{ft}");
+        assert!(ft.contains("-0.378[扣本段门窗洞口体积]"), "{ft}");
+        assert!(ft.contains("-0.1[扣本段柱重叠体积]"), "{ft}");
+        assert_eq!(
+            seg_formula_height_expr(&ft).as_deref(),
+            Some("(5.5[层高]-0.6[梁高])")
+        );
+        // 恢复图示厚 200→240：洞口扣减换算回原值、注释去改厚标记
+        let fb = seg_formula_set_thickness(&ft, 0.20, 0.24, false).unwrap();
+        assert_eq!(fb, f);
+        // 非逐笔公式/无效墙厚不误改
+        assert_eq!(seg_formula_set_thickness("1+2", 0.24, 0.2, true), None);
+        assert_eq!(seg_formula_set_thickness(f, 0.0, 0.2, true), None);
     }
 }
