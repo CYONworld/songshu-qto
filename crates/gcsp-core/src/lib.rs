@@ -68,9 +68,10 @@ pub use storey_height::{
     storey_height_for_floor_label,
 };
 pub use summary::{
-    ProjectSummary, SummaryCache, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR, row_floor,
-    summarize, summarize_all, summarize_by_floor, summarize_by_list_item, summarize_by_specialty,
-    summary_content_hash,
+    ProjectSummary, SummaryCache, SummaryDimension, SummaryEntry, UNASSIGNED_FLOOR,
+    UnassignedMaterialTotals, row_floor, summarize, summarize_all, summarize_by_floor,
+    summarize_by_list_item, summarize_by_specialty, summary_content_hash,
+    unassigned_material_totals, unassigned_material_totals_with_evals, unassigned_material_warning,
 };
 pub use templates::{
     CustomTemplate, TemplateField, TemplateMeta, TemplateParam, parse_params_from_formula,

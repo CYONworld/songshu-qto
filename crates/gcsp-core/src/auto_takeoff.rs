@@ -2068,6 +2068,10 @@ pub fn build_auto_takeoff(
     // 抹灰行先收集、材质循环后统一进独立「墙体抹灰工程」分部
     // （beta.31 C3），不混入任一墙体分部小计
     let mut plaster_body: Vec<CalcRow> = Vec::new();
+    // beta.6 待指认合计（Hardy 评审 2）：默认勾选进总计，
+    // 生成警告明示 X 段 Y m³（组口径净体积）
+    let mut unknown_segments = 0usize;
+    let mut unknown_volume_m3 = 0.0f64;
     let mut last_section: Option<&'static str> = None;
     for material in [
         WallMaterial::Masonry,
@@ -2172,6 +2176,10 @@ pub fn build_auto_takeoff(
             // 预览与公式同口径下限 0（MAX(0,...)），超额扣减不产生负量
             let volume = raw_volume.max(0.0);
             out.wall_volume_m3 += volume;
+            if material == WallMaterial::Unknown {
+                unknown_segments += g.segments;
+                unknown_volume_m3 += volume;
+            }
             if raw_volume <= 0.0 && (opening_deduction > 0.0 || column_deduction > 0.0) {
                 warnings.push(format!(
                     "{wall_desc}扣减后体积 {raw_volume:.3}m³ 为负或零，已按 MAX(0,...) 下限 0 计、超额部分未扣（洞口扣减 {opening_deduction:.3}m³、柱重叠扣减 {column_deduction:.3}m³），请核对扣减是否重复或超量"
@@ -3135,6 +3143,11 @@ pub fn build_auto_takeoff(
                 out.item_count += 1;
             }
         }
+    }
+    if unknown_segments > 0 {
+        warnings.push(format!(
+            "⚠ 本次生成含材质待指认墙 {unknown_segments}段 {unknown_volume_m3:.3}m³（默认勾选已计入墙体积总计、单独「墙工程（材质待核对）」分部，未计入砌体/混凝土量；汇总与导出同步明示，结算前须指认材质后重算）"
+        ));
     }
     // 墙体抹灰单独成分部（beta.31 C3）：砌体/混凝土/未知各墙组
     // 抹灰 m² 汇总于此，砌体工程小计只含砌体墙体积 m³
@@ -5387,6 +5400,22 @@ mod tests {
                 .any(|w| w.contains("带排除原因") && w.contains("不计入砌体/混凝土")),
             "{:?}",
             out.warnings
+        );
+        // beta.6 待指认明示：1段 3.600m³ 进总计须警告，
+        // 汇总口径同数（导出/汇总页共用）
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("含材质待指认墙 1段 3.600m³")),
+            "{:?}",
+            out.warnings
+        );
+        let totals = crate::unassigned_material_totals(&doc);
+        assert_eq!(totals.row_count, 1, "{totals:?}");
+        assert!((totals.volume_m3 - 3.6).abs() < 1e-3, "{totals:?}");
+        assert!(
+            crate::unassigned_material_warning(&totals)
+                .is_some_and(|w| w.contains("3.600m³") && w.contains("结算前须指认"))
         );
         // 逐笔段行备注与段记录带材质依据/标签
         let seg_row = doc

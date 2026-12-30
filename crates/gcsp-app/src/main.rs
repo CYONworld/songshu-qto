@@ -257,8 +257,8 @@ fn wall_material_for_layer(layer: &str, assignments: &[LayerAssignment]) -> Wall
 /// beta.5 识别列表墙段材质分组（砌体/混凝土剪力/待指认/
 /// 已排除）：基于现有候选字段（is_concrete_wall/图层分类/
 /// 可疑层/S-结构参照）+ 已确认图层指认判定，计数即各组
-/// 真实段数。候选暂无 basis 字段，判定依据文案由图层 +
-/// 墙厚现生成（段卡/右栏/列表行共用）。返回
+/// 真实段数。候选带后端 material_basis 时直接用之；无
+/// 依据的旧候选才由图层 + 墙厚现生成。返回
 /// (组序, 组名, 依据)。口径与 wall_material_for_layer 一致：
 /// 已确认指认优先；S-/可疑/非墙类图层未指认 = 待指认
 /// （不按砌体计）；已确认指认为非墙或轴线/标注层 = 已排除。
@@ -369,18 +369,40 @@ fn wall_bucket_basis(
     }
 }
 
-/// beta.5 逐笔段卡材质判定依据：段记录无材质/basis 字段，
-/// 由段图层 + 墙厚 + 已确认指认现生成（与候选分组同口径；
-/// 段无 is_concrete_wall，混凝土判定靠图层分类/指认）。
-fn seg_material_basis(layer: &str, thickness_m: f64, assignments: &[LayerAssignment]) -> String {
+/// 逐笔段卡材质判定依据（beta.6，Hardy 评审 4）：优先显示
+/// 段记录生成时存的 material_label/material_basis（含混合段
+/// 占比/核心筒缺证说明，审计口径与生成时一致）；仅旧数据
+/// 无存依据时才由段图层 + 墙厚 + 已确认指认现生成兜底
+/// （现生成看不到 S 重合/井道位置，结论可能与生成时不同，
+/// 故不得覆盖已存依据）。
+fn seg_material_basis(seg: &WallSegmentRecord, assignments: &[LayerAssignment]) -> String {
+    if !seg.material_basis.trim().is_empty() {
+        let label = if seg.material_label.trim().is_empty() {
+            "材质待核对"
+        } else {
+            seg.material_label.trim()
+        };
+        let exclusion = if seg.exclusion_reason.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "；排除原因：{}（已按待核对计）",
+                seg.exclusion_reason.trim()
+            )
+        };
+        return format!(
+            "材质判定：{label}（依据：{}）{exclusion}",
+            seg.material_basis.trim()
+        );
+    }
     let probe = GeoCandidate {
         kind: GeoKind::Wall,
-        layer: layer.to_string(),
-        width_m: thickness_m,
+        layer: seg.layer.clone(),
+        width_m: seg.thickness_m,
         ..Default::default()
     };
     let (_, bucket, basis) = wall_bucket_basis(&probe, assignments);
-    format!("材质判定：{bucket}（依据：{basis}）")
+    format!("材质判定：{bucket}（依据：{basis}；旧数据无存依据，现生成兜底）")
 }
 
 /// 一幅（或整图）自动算量的结果：批量逐幅生成时汇总用，
@@ -3062,23 +3084,32 @@ impl GcspApp {
                 } else {
                     60
                 }));
-                // 后台渲染完成：唤醒 UI 双缓冲换帧
-                if CAD_RENDER_RESULT
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(false)
+                // 后台渲染完成：唤醒 UI 双缓冲换帧（beta.6 窗口
+                // 拖动中不回 UI，拖完下一轮采样再换帧）
+                if !tray::window_moving()
+                    && CAD_RENDER_RESULT
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false)
                 {
                     return AppMsg::DragPollTick(tray::sample_edge_drag());
                 }
                 // 滚轮停稳到期：唤醒UI做全量渲染（无新事件也要返回一帧）
                 if let Some(d) = settle_in {
-                    if poll_start.elapsed() >= d && !tray::wheel_pending() {
+                    if poll_start.elapsed() >= d && !tray::wheel_pending() && !tray::window_moving()
+                    {
                         let mut tick = tray::sample_edge_drag();
                         tick.settle_due = true;
                         return AppMsg::DragPollTick(tick);
                     }
                 }
                 let tick = tray::sample_edge_drag();
+                // beta.6 窗口拖动中：不回 UI（不整树重建），
+                // 继续后台采样等拖完；prev_client/prev_active
+                // 不更新，拖完首帧尺寸变化一次性同步重排
+                if tick.window_moving {
+                    continue;
+                }
                 let finished = matches!(tick.changed, Some((.., true)));
                 let dragging = matches!(tick.changed, Some((.., false)));
                 let hover_changed =
@@ -6206,6 +6237,10 @@ impl GcspApp {
                 self.status_text,
             ));
         }
+        // beta.6 输入/钩子诊断（此前 input_diagnostics 未接
+        // 入诊断包，真机拖拽/滚轮定位无数据）：LL 事件计数、
+        // 窗口拖动次数/轮询抑制数都在此
+        out.push_str(&format!("\n\n[输入诊断] {}\n", tray::input_diagnostics()));
         out.push_str("\n\n[日志尾部]\n");
         out.push_str(&read_log_tail(200));
         out
@@ -6826,6 +6861,47 @@ impl GcspApp {
         } else {
             String::new()
         };
+        // beta.6 明示（Hardy 评审 2/5）：已排除组段数+总长
+        // （含楼梯层/孤立簇分项，防误伤独立建筑/附属平面，
+        // 列表「已排除」组可见可勾回）；待指认已勾选段数+总长
+        // （默认勾选进总计，汇总/导出警告同口径）
+        let (mut excl_n, mut excl_len) = (0usize, 0.0f64);
+        let (mut stair_n, mut stair_len) = (0usize, 0.0f64);
+        let (mut iso_n, mut iso_len) = (0usize, 0.0f64);
+        let (mut pend_n, mut pend_len) = (0usize, 0.0f64);
+        for (c, ck) in cands.iter().zip(self.geo_checked.iter()) {
+            if c.kind != GeoKind::Wall {
+                continue;
+            }
+            if let Some(reason) = &c.exclusion_reason {
+                excl_n += 1;
+                excl_len += c.length_m;
+                if reason.contains("楼梯图层") {
+                    stair_n += 1;
+                    stair_len += c.length_m;
+                } else if reason.contains("孤立簇") {
+                    iso_n += 1;
+                    iso_len += c.length_m;
+                }
+            } else if c.material_class == WallMaterialClass::Unassigned && *ck {
+                pend_n += 1;
+                pend_len += c.length_m;
+            }
+        }
+        let excl_note: String = if excl_n > 0 {
+            format!(
+                "；已排除 {excl_n} 段总长{excl_len:.1}m（其中楼梯层 {stair_n} 段{stair_len:.1}m、孤立簇 {iso_n} 段{iso_len:.1}m；真机重点核楼梯层墙是否误排，误伤在列表「已排除」组勾回或图层指认恢复）"
+            )
+        } else {
+            String::new()
+        };
+        let pend_note: String = if pend_n > 0 {
+            format!(
+                "；⚠材质待指认已勾选 {pend_n} 段总长{pend_len:.1}m（进总计单独分部，生成后汇总/导出明示体积，结算前须指认）"
+            )
+        } else {
+            String::new()
+        };
         // beta.26 标红只在扫描完成算一次（scoped 图纸坐标与整图
         // 图元下标一致性：分幅时候选来自裁后图纸，标红按整图
         // 候选中心线判定，网格索引后真图约 14ms 一次性）
@@ -6843,7 +6919,7 @@ impl GcspApp {
             "几何识别：未识别到墙/柱/门/窗候选（双线墙/闭合柱/门弧/平行窗线）；请确认导入的是平面图且图纸单位正确，或手动量测".into()
         } else {
             format!(
-                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}{wall_note}{susp_note}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
+                "几何识别{}：识别 {n} 个候选（墙 {n_wall}、柱 {n_col}、门 {n_door}、窗 {n_win}；按默认勾选阈值勾选 {n_checked} 个{}{wall_note}{susp_note}{excl_note}{pend_note}），请在右侧列表核对勾选、点「定位」查看后确认生成；未认领墙线已标红复核",
                 match &scope {
                     Some(sc) => format!("（仅{}「{}」范围）", sc.source.label(), sc.name),
                     None => String::new(),
@@ -8325,8 +8401,11 @@ impl Component for GcspApp {
                         self.cad_view_changed_settle();
                     }
                 }
-                // 钩子重试安装：启动时窗口未就绪也不永久失效
-                tray::install_tray_hook_on_ui();
+                // 钩子重试安装：启动时窗口未就绪也不永久失效；
+                // beta.6 全部装好后停重试（不再每 tick 调用）
+                if !tray::hooks_all_installed() {
+                    tray::install_tray_hook_on_ui();
+                }
                 // beta.26 竞态治理：先应用本帧输入（中键/滚轮/键盘
                 // 登记视图版本），再处理渲染完成/停稳。旧顺序先
                 // 换帧清变换、再应用同帧输入，图像先跳回旧位置
@@ -13730,6 +13809,15 @@ impl Component for GcspApp {
                         format!("{code} {name}：{} {u}", fmt_qty(*v, d))
                     }).foreground(fg_acc.clone()).font_size(14.0).into());
                 }
+                // beta.6 待指认明示（Hardy 评审 2）：汇总含
+                // 待指认量必须显眼警告，与导出同口径文案
+                if let Some(warn) = gcsp_core::unassigned_material_warning(
+                    &gcsp_core::unassigned_material_totals_with_evals(&self.doc, evals),
+                ) {
+                    summary_items.push(TextBlock::new().text(warn)
+                        .foreground(Brush::Solid(pal.warn)).font_size(13.0)
+                        .text_wrapping(TextWrapping::Wrap).into());
+                }
                 for drw in &self.doc.drawings {
                     summary_items.push(TextBlock::new().text(format!("图 [{}] {}", drw.id, drw.meta_label()))
                         .foreground(fg_mut.clone()).font_size(11.5).into());
@@ -14574,8 +14662,10 @@ impl Component for GcspApp {
                                     (4, "柱 / 门窗")
                                 }
                             };
-                            // 各段真实计数（总段数, 已勾数），逐候选统计
-                            let mut section_counts: BTreeMap<u8, (usize, usize)> =
+                            // 各段真实计数（总段数, 已勾数, 总长m），
+                            // 逐候选统计；beta.6 段头报总长防误伤
+                            // （Hardy 评审 5：排除组尤其要看总长）
+                            let mut section_counts: BTreeMap<u8, (usize, usize, f64)> =
                                 BTreeMap::new();
                             for (ai, cand) in self.geo_candidates.iter().enumerate() {
                                 let order = if cand.kind == GeoKind::Wall {
@@ -14583,8 +14673,11 @@ impl Component for GcspApp {
                                 } else {
                                     4
                                 };
-                                let e = section_counts.entry(order).or_insert((0, 0));
+                                let e = section_counts.entry(order).or_insert((0, 0, 0.0));
                                 e.0 += 1;
+                                if cand.kind == GeoKind::Wall {
+                                    e.2 += cand.length_m;
+                                }
                                 if self.geo_checked.get(ai).copied().unwrap_or(false) {
                                     e.1 += 1;
                                 }
@@ -14602,18 +14695,23 @@ impl Component for GcspApp {
                                 let (seg, seg_label) = section_of(&idxs);
                                 if last_seg != Some(seg) {
                                     last_seg = Some(seg);
-                                    let (seg_total, seg_checked) = section_counts
+                                    let (seg_total, seg_checked, seg_len) = section_counts
                                         .get(&seg)
                                         .copied()
-                                        .unwrap_or((0, 0));
+                                        .unwrap_or((0, 0, 0.0));
                                     items.push(TextBlock::new()
                                         .text(format!(
-                                            "— {seg_label}{} {seg_total} {}（已勾选 {seg_checked}）{} —",
+                                            "— {seg_label}{} {seg_total} {}{}（已勾选 {seg_checked}）{} —",
                                             if seg < 4 { "墙段" } else { "" },
                                             if seg < 4 { "段" } else { "条" },
+                                            if seg < 4 {
+                                                format!("·总长{seg_len:.1}m")
+                                            } else {
+                                                String::new()
+                                            },
                                             match seg {
-                                                2 => "，确认指认后再勾选算量",
-                                                3 => "，不按墙算量",
+                                                2 => "，已勾选进总计须指认（见汇总/导出警告）",
+                                                3 => "，不按墙算量（误伤可在此组勾回/图层指认恢复）",
                                                 _ => "",
                                             }
                                         ))
@@ -14650,8 +14748,14 @@ impl Component for GcspApp {
                                     Button::new().resource_overrides(if g_checked > 0 { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if g_checked > 0 { pal.btn_active_bg } else { pal.btn_bg })).padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
                                         .content(btn_txt_small(tri, if g_checked > 0 { pal.sel_text } else { pal.text_pri }))
                                         .on_click(context.message(AppMsg::SetGeoGroupChecked(key.clone()))),
-                                    TextBlock::new().text(format!("{}{susp_tag} 共{} 已勾{} 置信{:.0}-{:.0}%{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
-                                        if low > 0 { format!("（低置信{low}）") } else { String::new() }))
+                                    TextBlock::new().text(format!("{}{susp_tag} 共{} 已勾{} 置信{:.0}-{:.0}%{}{}", title.rsplit("$0$").next().unwrap_or(&title), idxs.len(), g_checked, cmin * 100.0, cmax * 100.0,
+                                        if low > 0 { format!("（低置信{low}）") } else { String::new() },
+                                        {
+                                            let glen: f64 = idxs.iter().map(|&i| self.geo_candidates[i].length_m).sum();
+                                            if self.geo_candidates[idxs[0]].kind == GeoKind::Wall && glen > 0.0 {
+                                                format!(" 总长{glen:.1}m")
+                                            } else { String::new() }
+                                        }))
                                         .foreground(fg_acc.clone()).font_size(11.5).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
                                 )).into());
                                 if open {
@@ -14666,8 +14770,8 @@ impl Component for GcspApp {
                                             GeoKind::Door => format!("宽{:.2}m", cand.length_m),
                                             GeoKind::Window => format!("宽{:.2}m", cand.length_m),
                                         };
-                                        // beta.5 墙段行显示材质判定依据
-                                        // （图层+墙厚现生成，见
+                                        // 墙段行显示材质判定依据
+                                        // （后端 basis 优先，见
                                         // wall_bucket_basis）
                                         let detail: String = if cand.kind == GeoKind::Wall {
                                             format!("{} · {:.0}% · {} · 判定：{}",
@@ -14917,13 +15021,12 @@ impl Component for GcspApp {
                                         .text_wrapping(TextWrapping::Wrap)
                                         .into(),
                                 );
-                                // beta.5 段卡显示材质判定依据（段记录
-                                // 无 basis 字段，图层+墙厚现生成）
+                                // 段卡显示材质判定依据（beta.6 优先
+                                // 段记录存的 basis，旧数据现生成兜底）
                                 items.push(
                                     TextBlock::new()
                                         .text(seg_material_basis(
-                                            &seg.layer,
-                                            seg.thickness_m,
+                                            seg,
                                             &self.effective_assignments(),
                                         ))
                                         .foreground(fg_mut.clone())

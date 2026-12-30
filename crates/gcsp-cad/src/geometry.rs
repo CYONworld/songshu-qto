@@ -3003,6 +3003,182 @@ fn wall_centerline_m(c: &GeoCandidate, scale: f64) -> Option<(Pt, Pt)> {
         .map(|(a, b)| ((a.0 * scale, a.1 * scale), (b.0 * scale, b.1 * scale)))
 }
 
+/// beta.6 井道类图层（楼梯/电梯/井道/看线）：其线条是核心筒
+/// 位置证据（墙围合井道），不是墙本身。墙类图层（如「楼梯间
+/// 墙」）不算井道线；防火分区/设备线不算（非核心筒位置证据）。
+fn is_shaft_layer(layer: &str) -> bool {
+    if classify_layer_category(layer).is_wall() {
+        return false;
+    }
+    let seg = layer.rsplit("$0$").next().unwrap_or(layer);
+    let up = seg.to_ascii_uppercase();
+    ["STAIR", "STEP", "RAIL", "EVTR", "ELEV", "LIFT", "ESCALATOR"]
+        .iter()
+        .any(|k| up.contains(k))
+        || [
+            "楼梯",
+            "踏步",
+            "台阶",
+            "扶手",
+            "栏杆",
+            "电梯",
+            "井道",
+            "扶梯",
+            "楼梯井",
+            "设备井",
+            "管井",
+            "看线",
+        ]
+        .iter()
+        .any(|k| seg.contains(k))
+}
+
+/// beta.6 核心筒位置判定（Hardy 评审 1）：通用建筑墙图层
+/// 180–245mm 墙（典型 200）若处核心筒位置——紧邻电梯/楼梯
+/// 井道线、围合小筒体且两端转角相连、或两端连柱且两端转角
+/// 成筒——且无 S-轮廓重合等混凝土证据，不得默认按砌体，
+/// 标待指认并在依据写明缺什么证据。普通隔墙位置（无上述
+/// 上下文）仍按建筑墙层判砌体；明确砌体图层名（砖/填充等）
+/// 是材料证据，不走本判定（调用方已排除）。S-结构轮廓在
+/// 本墙 6m 内存在却不重合（调用方已处理重合 ≥25%）是反证
+/// ——该区域结构墙已被 S 轮廓标出、本墙不在其中——不转
+/// 待指认（真图图幅1 核心筒周边砌体隔墙即此情形，beta.6
+/// 首版无此门控误转 26 段/56m）；无 S 覆盖才按位置存疑。
+/// 返回 Some(位置理由) 表示疑核心筒。阈值取保守值：井道线
+/// 距墙中心线 ≤0.5m（墙面贴井道）；围合对墙距 1.6–4.5m
+/// （井道/小筒尺度，普通房间对墙多 >4.5m 或无柱/井道文字
+/// 佐证不触发）；连柱成筒限段长 ≤6.5m（框架开间填充墙多
+/// 更长且无两端转角围合）。
+#[allow(clippy::too_many_arguments)]
+fn core_context_reason(
+    centerline: (Pt, Pt),
+    length_m: f64,
+    shaft_edges: &[(Pt, Pt)],
+    s_edges: &[(Pt, Pt)],
+    shaft_texts: &[(Pt, String)],
+    wall_lines: &[(Pt, Pt)],
+    col_bounds: &[(f64, f64, f64, f64)],
+) -> Option<String> {
+    let (a, b) = centerline;
+    let len = dist(a, b).max(1e-9);
+    let dir = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+    // S-轮廓邻近反证：6m 内有 S 边且未重合（重合≥25% 已在
+    // 调用方先行判剪力/待指认）→ 本墙不在结构墙轮廓内，
+    // 保持砌体，不按核心筒位置存疑
+    for &(e1, e2) in s_edges {
+        if (a.0.min(b.0) - e1.0.max(e2.0)).max(e1.0.min(e2.0) - a.0.max(b.0)) > 6.0
+            || (a.1.min(b.1) - e1.1.max(e2.1)).max(e1.1.min(e2.1) - a.1.max(b.1)) > 6.0
+        {
+            continue;
+        }
+        if seg_seg_dist_m(a, b, e1, e2) <= 6.0 {
+            return None;
+        }
+    }
+    // 井道线邻接：采样中心线，须有 ≥35% 段长贴井道线
+    // （≤0.5m）才算围合井道；长墙仅在端部擦过井道角不算
+    // （真图 8.6m 长墙擦井道曾整段误转，beta.6 收紧）。
+    let near_shaft: Vec<(Pt, Pt)> = shaft_edges
+        .iter()
+        .copied()
+        .filter(|&(e1, e2)| {
+            (a.0.min(b.0) - e1.0.max(e2.0)).max(e1.0.min(e2.0) - a.0.max(b.0)) <= 0.6
+                && (a.1.min(b.1) - e1.1.max(e2.1)).max(e1.1.min(e2.1) - a.1.max(b.1)) <= 0.6
+        })
+        .collect();
+    if !near_shaft.is_empty() {
+        let n = ((len / 0.2).ceil() as usize).clamp(2, 100);
+        let mut hit = 0usize;
+        let mut shaft_dist = f64::INFINITY;
+        for i in 0..=n {
+            let t = i as f64 / n as f64;
+            let pt = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            let d = near_shaft
+                .iter()
+                .map(|&(e1, e2)| point_seg_dist_m(pt, e1, e2))
+                .fold(f64::INFINITY, f64::min);
+            shaft_dist = shaft_dist.min(d);
+            if d <= 0.5 {
+                hit += 1;
+            }
+        }
+        let frac = hit as f64 / (n + 1) as f64;
+        if frac >= 0.35 {
+            return Some(format!(
+                "紧邻电梯/楼梯井道线（最近距墙中心线{shaft_dist:.2}m、{:.0}%段长贴井道）疑核心筒/井道围合墙",
+                frac * 100.0
+            ));
+        }
+    }
+    // 井道文字邻近（短标签才算，说明文字已在收集时排除）
+    let mut text_near: Option<(f64, &str)> = None;
+    for (pt, txt) in shaft_texts {
+        let d = point_seg_dist_m(*pt, a, b);
+        if d <= 3.0 && text_near.map(|(bd, _)| d < bd).unwrap_or(true) {
+            text_near = Some((d, txt.as_str()));
+        }
+    }
+    // 两端转角（垂直墙在端点 0.35m 内相连）与围合对墙
+    let mut perp_ends = 0usize;
+    for end in [a, b] {
+        let hit = wall_lines.iter().any(|&(w1, w2)| {
+            if dist(w1, a) < 1e-6 && dist(w2, b) < 1e-6 {
+                return false; // 自身
+            }
+            let wl = dist(w1, w2).max(1e-9);
+            let wd = ((w2.0 - w1.0) / wl, (w2.1 - w1.1) / wl);
+            (dir.0 * wd.0 + dir.1 * wd.1).abs() < 0.35 && point_seg_dist_m(end, w1, w2) <= 0.35
+        });
+        if hit {
+            perp_ends += 1;
+        }
+    }
+    let enclosed_small = length_m <= 6.0
+        && wall_lines.iter().any(|&(w1, w2)| {
+            let wl = dist(w1, w2).max(1e-9);
+            let wd = ((w2.0 - w1.0) / wl, (w2.1 - w1.1) / wl);
+            if (dir.0 * wd.0 + dir.1 * wd.1).abs() < 0.9 {
+                return false; // 须平行对墙
+            }
+            // 对墙中心距（法向）与投影重叠
+            let mid = ((w1.0 + w2.0) / 2.0, (w1.1 + w2.1) / 2.0);
+            let rel = (mid.0 - a.0, mid.1 - a.1);
+            let normal_dist = (rel.0 * -dir.1 + rel.1 * dir.0).abs();
+            if !(1.6..=4.5).contains(&normal_dist) {
+                return false;
+            }
+            let proj = |p: Pt| (p.0 - a.0) * dir.0 + (p.1 - a.1) * dir.1;
+            let (p1, p2) = (proj(w1), proj(w2));
+            let overlap = p1.max(p2).min(len) - p1.min(p2).max(0.0);
+            overlap >= 0.5 * len.min(wl)
+        });
+    // 两端连柱（端点距柱 bounds ≤0.4m）
+    let col_ends = [a, b]
+        .iter()
+        .filter(|end| {
+            col_bounds.iter().any(|&(x0, y0, x1, y1)| {
+                let dx = (x0.min(x1) - end.0).max(end.0 - x0.max(x1)).max(0.0);
+                let dy = (y0.min(y1) - end.1).max(end.1 - y0.max(y1)).max(0.0);
+                dx.hypot(dy) <= 0.4
+            })
+        })
+        .count();
+    if let Some((d, txt)) = text_near.filter(|(d, _)| *d <= 1.6) {
+        if perp_ends == 2 || enclosed_small || col_ends >= 1 {
+            return Some(format!(
+                "邻「{txt}」标注（距墙{d:.1}m）且围合/转角成筒，疑核心筒墙"
+            ));
+        }
+    }
+    if enclosed_small && perp_ends == 2 && (col_ends >= 1 || text_near.is_some()) {
+        return Some("与对墙围合小筒体（对墙距≤4.5m）且两端转角相连，疑核心筒墙".into());
+    }
+    if col_ends == 2 && perp_ends == 2 && length_m <= 6.5 {
+        return Some("两端与柱相连且两端转角围合成筒，疑核心筒墙".into());
+    }
+    None
+}
+
 /// 墙材质判定 + 排除后处理（beta.5）：在合并/去重后统一跑，
 /// 证据齐全才判（见 [`WallMaterialClass`]）。口径：
 /// - 楼梯/看线/电梯/防火分区等非墙图层 → 排除（置信封顶
@@ -3014,7 +3190,10 @@ fn wall_centerline_m(c: &GeoCandidate, scale: f64) -> Option<(Pt, Pt)> {
 ///   重合 25–55% → 待指认（段内可能混剪力/砌体）；
 /// - 剪力墙/核心筒图层名 → 剪力墙；混凝土/砼图层名 →
 ///   混凝土墙；砖/砌体/填充墙图层名 → 砌体；
-/// - 建筑墙图层且厚 ≤245mm、无混凝土证据 → 砌体；
+/// - 建筑墙图层且厚 ≤245mm、无混凝土证据 → 砌体；但
+///   180–245mm 通用墙层墙处核心筒位置（井道邻接/围合筒体/
+///   连柱成筒，见 `core_context_reason`）→ 待指认（beta.6，
+///   依据写明缺 S-轮廓等证据，不默认砌体）；
 ///   厚 ≥250mm 且与柱（柱类图层柱）相连 → 剪力墙；
 ///   厚墙无相连证据/非墙图层 → 待指认，不冒充砌体；
 /// - 与平面主体不连通的孤立簇（连通阈值 2.5m 下非主体簇，
@@ -3067,6 +3246,53 @@ fn classify_wall_materials(doc: &CadDocument, cands: &mut [GeoCandidate], scale:
                 c.bounds.3 * scale,
             )
         })
+        .collect();
+
+    // beta.6 核心筒位置证据：井道线段 + 井道短标签文字 +
+    // 全部墙中心线（转角/围合判定用）
+    let mut shaft_edges: Vec<(Pt, Pt)> = Vec::new();
+    for prim in &doc.primitives {
+        if !is_shaft_layer(prim.layer()) {
+            continue;
+        }
+        match prim {
+            CadPrimitive::Line { x1, y1, x2, y2, .. } => {
+                shaft_edges.push(((*x1 * scale, *y1 * scale), (*x2 * scale, *y2 * scale)));
+            }
+            CadPrimitive::Polyline { pts, closed, .. } => {
+                for w in pts.windows(2) {
+                    shaft_edges.push((
+                        (w[0].0 * scale, w[0].1 * scale),
+                        (w[1].0 * scale, w[1].1 * scale),
+                    ));
+                }
+                if *closed && pts.len() > 2 {
+                    shaft_edges.push((
+                        (pts[pts.len() - 1].0 * scale, pts[pts.len() - 1].1 * scale),
+                        (pts[0].0 * scale, pts[0].1 * scale),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    shaft_edges.retain(|&(a, b)| dist(a, b) >= 0.05);
+    let shaft_texts: Vec<(Pt, String)> = doc
+        .text_items
+        .iter()
+        .filter(|t| {
+            let txt = t.text.trim();
+            txt.chars().count() <= 12
+                && ["电梯", "楼梯", "核心筒", "井道", "管道井", "前室"]
+                    .iter()
+                    .any(|k| txt.contains(k))
+        })
+        .map(|t| ((t.x * scale, t.y * scale), t.text.trim().to_string()))
+        .collect();
+    let wall_lines: Vec<(Pt, Pt)> = cands
+        .iter()
+        .filter(|c| c.kind == GeoKind::Wall)
+        .filter_map(|c| wall_centerline_m(c, scale))
         .collect();
 
     // 孤立簇（平面主体外示意/表格线条）
@@ -3209,6 +3435,23 @@ fn classify_wall_materials(doc: &CadDocument, cands: &mut [GeoCandidate], scale:
                 })
                 .unwrap_or(false);
 
+        // beta.6 核心筒位置理由（仅通用墙层 180–245mm 需要；
+        // 砌体名图层在下面分支优先判砌体，不受影响）
+        let core_reason = if cat == ComponentCategory::Wall && (0.18..=0.245).contains(&c.width_m) {
+            centerline.and_then(|cl| {
+                core_context_reason(
+                    cl,
+                    c.length_m,
+                    &shaft_edges,
+                    &s_edges,
+                    &shaft_texts,
+                    &wall_lines,
+                    &col_bounds,
+                )
+            })
+        } else {
+            None
+        };
         let layer_up = c.layer.to_ascii_uppercase();
         let (class, basis, exclusion, cap): (WallMaterialClass, String, Option<String>, f64) =
             if let Some(reason) = non_wall_layer_exclusion(&c.layer) {
@@ -3286,6 +3529,26 @@ fn classify_wall_materials(doc: &CadDocument, cands: &mut [GeoCandidate], scale:
                     (
                         WallMaterialClass::Masonry,
                         format!("砌体墙图层[{}]·厚{thick_mm}mm→砌体", c.layer),
+                        None,
+                        1.0,
+                    )
+                } else if let Some(reason) = &core_reason {
+                    // beta.6 核心筒 200 墙证据不足 → 待指认，
+                    // 依据写明位置理由 + 缺什么证据
+                    let missing = if s_edges.is_empty() {
+                        "本图幅无S-结构参照轮廓可核对".to_string()
+                    } else {
+                        format!(
+                            "与S-结构参照墙轮廓重合{:.0}%<25%不足以判剪力墙",
+                            s_overlap.unwrap_or(0.0) * 100.0
+                        )
+                    };
+                    (
+                        WallMaterialClass::Unassigned,
+                        format!(
+                            "建筑墙图层[{}]·厚{thick_mm}mm，{reason}，但{missing}、图层名无材质证据→待指认，不默认按砌体计，请指认材质（剪力/砌体）后重算",
+                            c.layer
+                        ),
                         None,
                         1.0,
                     )
@@ -5009,6 +5272,68 @@ mod tests {
         assert!(kept.exclusion_reason.is_none(), "{kept:?}");
         assert_eq!(kept.material_class, WallMaterialClass::Masonry);
         assert!(kept.confidence >= DEFAULT_CHECK_CONFIDENCE);
+    }
+
+    #[test]
+    fn beta6_core_200_wall_unassigned_without_s_evidence() {
+        // 通用 WALL 200 紧邻 EVTR 井道线、无 S 轮廓 → 待指认
+        // （依据写缺 S 证据）；普通位置同墙 → 砌体；S 轮廓在
+        // 附近但不重合（反证）→ 砌体；砌体名图层贴井道 → 砌体
+        let mut prims = double_wall("WALL", 0.0, 0.0, 3600.0, 200.0);
+        prims.push(line("EVTR", 0.0, 450.0, 3600.0, 450.0));
+        prims.push(line("EVTR", 0.0, 650.0, 3600.0, 650.0));
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let w = cands
+            .iter()
+            .find(|c| c.kind == GeoKind::Wall && c.layer == "WALL")
+            .unwrap();
+        assert_eq!(w.material_class, WallMaterialClass::Unassigned, "{w:?}");
+        assert!(w.material_basis.contains("井道"), "{}", w.material_basis);
+        assert!(
+            w.material_basis.contains("无S-结构参照轮廓"),
+            "{}",
+            w.material_basis
+        );
+        assert!(w.exclusion_reason.is_none(), "{w:?}");
+        // 普通隔墙位置：无井道线 → 砌体
+        let cands = detect_geometry_candidates(&make_doc(
+            0.001,
+            double_wall("WALL", 0.0, 0.0, 3600.0, 200.0),
+            vec![],
+            vec![],
+        ));
+        let w = of_kind(&cands, GeoKind::Wall)[0];
+        assert_eq!(w.material_class, WallMaterialClass::Masonry, "{w:?}");
+        // S 轮廓在 6m 内但不重合 → 反证，保持砌体
+        let mut prims = double_wall("WALL", 0.0, 0.0, 3600.0, 200.0);
+        prims.push(line("EVTR", 0.0, 450.0, 3600.0, 450.0));
+        prims.push(CadPrimitive::Polyline {
+            layer: "S-1#楼$0$WALL".into(),
+            pts: vec![
+                (0.0, 3000.0),
+                (3600.0, 3000.0),
+                (3600.0, 3200.0),
+                (0.0, 3200.0),
+            ],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        });
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let w = cands
+            .iter()
+            .find(|c| c.kind == GeoKind::Wall && c.layer == "WALL")
+            .unwrap();
+        assert_eq!(w.material_class, WallMaterialClass::Masonry, "{w:?}");
+        // 明确砌体图层名贴井道仍砌体（材料证据优先）
+        let mut prims = double_wall("填充墙", 0.0, 0.0, 3600.0, 200.0);
+        prims.push(line("EVTR", 0.0, 450.0, 3600.0, 450.0));
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let w = cands
+            .iter()
+            .find(|c| c.kind == GeoKind::Wall && c.layer == "填充墙")
+            .unwrap();
+        assert_eq!(w.material_class, WallMaterialClass::Masonry, "{w:?}");
     }
 
     #[test]

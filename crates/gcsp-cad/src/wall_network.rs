@@ -575,13 +575,15 @@ pub struct WallSegment {
     /// `segment_flags` 进计算行备注，不必逐个 bool 翻译。
     #[serde(default)]
     pub flags: Vec<String>,
-    /// 段材质判定（beta.5）：来源候选按长度加权多数的
-    /// `material_class`（无来源时待指认）。app 据此映射 core
+    /// 段材质判定（beta.5，beta.6 混合段口径）：来源候选按
+    /// 长度加权，多数占比 ≥60% 才取多数 `material_class`，
+    /// <60%/相等/无来源时待指认。app 据此映射 core
     /// `WallMaterial`，不再只看图层名猜材质。旧数据待指认。
     #[serde(default)]
     pub material_class: crate::geometry::WallMaterialClass,
     /// 段材质判定依据（beta.5）：多数来源候选的
-    /// `material_basis`，段卡直接显示。旧数据为空串。
+    /// `material_basis`；混合段带各材质占比（beta.6）。
+    /// 段卡优先显示本字段。旧数据为空串。
     #[serde(default)]
     pub material_basis: String,
     /// 段排除原因（beta.5）：来源候选多数带排除原因时透传
@@ -1375,8 +1377,12 @@ pub fn build_wall_network(
                 } else {
                     (a, b)
                 };
-            // beta.5 段材质：来源候选按长度加权多数判定/依据/
-            // 排除原因（无来源待指认，不冒充砌体）
+            // beta.5 段材质：来源候选按长度加权判定/依据/排除
+            // 原因（无来源待指认，不冒充砌体）。beta.6 混合段
+            // （Hardy 评审 3）：依据带各材质占比（按来源段长）；
+            // 多数占比 <60%（含相等）标待指认，不靠 BTreeMap
+            // 枚举序/max_by 并列取后者定材质；≥60% 才按多数计
+            // 并明示占比。单一材质段依据不变（不加占比噪声）。
             let (material_class, material_basis, exclusion_reason) = {
                 use crate::geometry::WallMaterialClass;
                 let mut by_class: std::collections::BTreeMap<WallMaterialClass, (f64, String)> =
@@ -1399,25 +1405,69 @@ pub fn build_wall_network(
                         }
                     }
                 }
-                match by_class.into_iter().max_by(|x, y| {
-                    x.1.0
-                        .partial_cmp(&y.1.0)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                }) {
-                    Some((class, (_, basis))) => (
+                if by_class.is_empty() || total <= 0.0 {
+                    (
+                        WallMaterialClass::Unassigned,
+                        "来源不明，材质待指认，不按砌体计".into(),
+                        None,
+                    )
+                } else {
+                    // 占比降序（并列时仅影响文案顺序，不定材质）
+                    let mut shares: Vec<(WallMaterialClass, f64, String)> = by_class
+                        .into_iter()
+                        .map(|(class, (len, basis))| (class, len / total, basis))
+                        .collect();
+                    shares.sort_by(|x, y| {
+                        y.1.partial_cmp(&x.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| x.0.cmp(&y.0))
+                    });
+                    let (top_class, top_share, top_basis) = shares[0].clone();
+                    let mixed = shares.iter().filter(|(_, sh, _)| *sh > 0.01).count() > 1;
+                    let share_txt = shares
+                        .iter()
+                        .filter(|(_, sh, _)| *sh > 0.005)
+                        .map(|(class, sh, _)| format!("{}{:.0}%", class.label(), sh * 100.0))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let excluded_txt = if excluded_len > 0.0 && excluded_len * 2.0 < total {
+                        format!(
+                            "；来源含已排除段长占比{:.0}%（未过半，段不整体排除，请核对）",
+                            excluded_len / total * 100.0
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let (class, basis) = if !mixed {
+                        (top_class, format!("{top_basis}{excluded_txt}"))
+                    } else if top_share >= 0.60 {
+                        (
+                            top_class,
+                            format!(
+                                "混合段（按来源段长{share_txt}），{}占{:.0}%≥60%按{}计；多数来源依据：{top_basis}{excluded_txt}",
+                                top_class.label(),
+                                top_share * 100.0,
+                                top_class.label()
+                            ),
+                        )
+                    } else {
+                        (
+                            WallMaterialClass::Unassigned,
+                            format!(
+                                "混合段（按来源段长{share_txt}），多数占比{:.0}%<60%（含相等情形）→待指认，不按任一材质计，请指认后重算；多数来源依据：{top_basis}{excluded_txt}",
+                                top_share * 100.0
+                            ),
+                        )
+                    };
+                    (
                         class,
                         basis,
-                        if total > 0.0 && excluded_len * 2.0 >= total {
+                        if excluded_len * 2.0 >= total {
                             excluded_reason
                         } else {
                             None
                         },
-                    ),
-                    None => (
-                        WallMaterialClass::Unassigned,
-                        "来源不明，材质待指认，不按砌体计".into(),
-                        None,
-                    ),
+                    )
                 }
             };
             WallSegment {
@@ -2158,6 +2208,114 @@ mod tests {
                 .is_some_and(|r| r.contains("楼梯")),
             "{:?}",
             net.segments[0]
+        );
+    }
+
+    #[test]
+    fn beta6_mixed_segment_share_and_tie_unassigned() {
+        use crate::geometry::WallMaterialClass;
+        let doc = make_doc(0.001);
+        let mk = |a: Pt, b: Pt, class: WallMaterialClass, basis: &str| {
+            let mut w = wall(a, b);
+            w.material_class = class;
+            w.material_basis = basis.into();
+            w.is_concrete_wall = class.is_concrete();
+            w
+        };
+        // 砌体 7m + 剪力 3m 共线合并：占比 70/30，多数≥60%按砌体
+        let net = build_wall_network(
+            &doc,
+            &[
+                mk(
+                    (0.0, 0.0),
+                    (7000.0, 0.0),
+                    WallMaterialClass::Masonry,
+                    "建筑墙层→砌体",
+                ),
+                mk(
+                    (7000.0, 0.0),
+                    (10000.0, 0.0),
+                    WallMaterialClass::ShearWall,
+                    "S轮廓重合→剪力",
+                ),
+            ],
+            &[],
+            &[],
+            5.5,
+        );
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        assert_eq!(net.segments[0].material_class, WallMaterialClass::Masonry);
+        assert!(
+            net.segments[0].material_basis.contains("砌体70%"),
+            "{}",
+            net.segments[0].material_basis
+        );
+        assert!(
+            net.segments[0].material_basis.contains("混凝土剪力墙30%"),
+            "{}",
+            net.segments[0].material_basis
+        );
+        // 砌体 5m + 剪力 5m 相等：待指认，不靠枚举序
+        let net = build_wall_network(
+            &doc,
+            &[
+                mk(
+                    (0.0, 0.0),
+                    (5000.0, 0.0),
+                    WallMaterialClass::Masonry,
+                    "建筑墙层→砌体",
+                ),
+                mk(
+                    (5000.0, 0.0),
+                    (10000.0, 0.0),
+                    WallMaterialClass::ShearWall,
+                    "S轮廓重合→剪力",
+                ),
+            ],
+            &[],
+            &[],
+            5.5,
+        );
+        assert_eq!(net.segments.len(), 1, "{net:?}");
+        assert_eq!(
+            net.segments[0].material_class,
+            WallMaterialClass::Unassigned
+        );
+        assert!(
+            net.segments[0].material_basis.contains("50%"),
+            "{}",
+            net.segments[0].material_basis
+        );
+        assert!(
+            net.segments[0].material_basis.contains("待指认"),
+            "{}",
+            net.segments[0].material_basis
+        );
+        // 砌体 5.5m + 剪力 4.5m：多数 55%<60% 同样待指认
+        let net = build_wall_network(
+            &doc,
+            &[
+                mk(
+                    (0.0, 0.0),
+                    (5500.0, 0.0),
+                    WallMaterialClass::Masonry,
+                    "建筑墙层→砌体",
+                ),
+                mk(
+                    (5500.0, 0.0),
+                    (10000.0, 0.0),
+                    WallMaterialClass::ShearWall,
+                    "S轮廓重合→剪力",
+                ),
+            ],
+            &[],
+            &[],
+            5.5,
+        );
+        assert_eq!(
+            net.segments[0].material_class,
+            WallMaterialClass::Unassigned,
+            "{net:?}"
         );
     }
 }

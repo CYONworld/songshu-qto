@@ -21,13 +21,14 @@ use windows_sys::Win32::UI::Shell::{
     SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, EnumThreadWindows,
-    GCLP_HBRBACKGROUND, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowTextW,
-    IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindowVisible, LoadCursorW, LoadIconW, MF_STRING,
-    MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_RESTORE, SetClassLongPtrW, SetCursor,
-    SetForegroundWindow, SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WH_GETMESSAGE, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, DestroyMenu, DispatchMessageW, EnumThreadWindows,
+    GCLP_HBRBACKGROUND, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowTextW, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindowVisible, LoadCursorW,
+    LoadIconW, MF_STRING, MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_RESTORE, SetClassLongPtrW,
+    SetCursor, SetForegroundWindow, SetWindowsHookExW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, WH_GETMESSAGE, WH_MOUSE_LL, WM_APP,
+    WM_CLOSE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
@@ -66,6 +67,22 @@ static WHEEL_SEQ: AtomicU64 = AtomicU64::new(0);
 static KEY_PENDING: AtomicI32 = AtomicI32::new(0);
 static INPUT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static MOUSE_LL_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// beta.6 窗口拖拽不跟手治理：WH_MOUSE_LL 改装专用线程
+/// （带消息循环），不再装 UI 线程——LL 钩子回调在安装线程
+/// 上下文经其消息队列派发，装 UI 线程时每次鼠标移动都要等
+/// UI 线程（整树重建/WinUI 布局忙时钩子回调被拖住，系统
+/// 鼠标输入随之迟滞，Hardy Win10 beta.4 拖窗口卡）。
+static MOUSE_LL_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+/// 诊断计数：LL 钩子事件总数/移动事件数（真机定位拖拽卡顿：
+/// 拖窗口时移动事件应持续增长且窗口跟手；若事件停滞说明
+/// 钩子线程被堵）
+static MOUSE_LL_EVENTS: AtomicU64 = AtomicU64::new(0);
+static MOUSE_LL_MOVE_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// 窗口移动/缩放模态拖拽中（WM_ENTERSIZEMOVE..EXITSIZEMOVE）：
+/// 期间暂停轮询回 UI 与钩子滚轮处理，拖完一次性同步尺寸
+static WINDOW_MOVING: AtomicBool = AtomicBool::new(false);
+static WINDOW_MOVE_COUNT: AtomicU64 = AtomicU64::new(0);
+static DRAG_POLL_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 static HOOK_INSTALL_TRIES: AtomicU64 = AtomicU64::new(0);
 static WHEEL_SEEN: AtomicU64 = AtomicU64::new(0);
 static WHEEL_ACCEPTED: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +104,7 @@ static MIDDLE_LAST_Y10: AtomicI32 = AtomicI32::new(0);
 /// 输入诊断（状态栏/诊断包）：钩子安装与滚轮/中键计数，实机定位用
 pub fn input_diagnostics() -> String {
     format!(
-        "钩子[尝试{} GETMESSAGE{} MOUSE_LL{} 窗口{} 画布激活{} 矩形已知{}] 滚轮[见{} 受{} 最近delta{}] 中键[见{}]",
+        "钩子[尝试{} GETMESSAGE{} MOUSE_LL{}(专用线程) 窗口{} 画布激活{} 矩形已知{}] LL事件[总{} 移动{}] 窗口拖动[次{} 进行中{} 轮询抑制{}] 滚轮[见{} 受{} 最近delta{}] 中键[见{}]",
         HOOK_INSTALL_TRIES.load(Ordering::Relaxed),
         if INPUT_HOOK_INSTALLED.load(Ordering::Relaxed) {
             "✓"
@@ -114,6 +131,15 @@ pub fn input_diagnostics() -> String {
         } else {
             "✗"
         },
+        MOUSE_LL_EVENTS.load(Ordering::Relaxed),
+        MOUSE_LL_MOVE_EVENTS.load(Ordering::Relaxed),
+        WINDOW_MOVE_COUNT.load(Ordering::Relaxed),
+        if WINDOW_MOVING.load(Ordering::Relaxed) {
+            "是"
+        } else {
+            "否"
+        },
+        DRAG_POLL_SUPPRESSED.load(Ordering::Relaxed),
         WHEEL_SEEN.load(Ordering::Relaxed),
         WHEEL_ACCEPTED.load(Ordering::Relaxed),
         WHEEL_LAST_DELTA.load(Ordering::Relaxed),
@@ -274,7 +300,18 @@ struct MsllHookStruct {
 /// 必达（GETMESSAGE 钩子在 WinUI 指针管线下可能截不到滚轮）。
 /// 只记录不吞消息（返回 CallNextHookEx），避免影响其他应用。
 unsafe extern "system" fn mouse_ll_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed) {
+    if code >= 0 {
+        MOUSE_LL_EVENTS.fetch_add(1, Ordering::Relaxed);
+        if wp as u32 == WM_MOUSEMOVE {
+            MOUSE_LL_MOVE_EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // 窗口拖动中只计数放行：滚轮/中键处理暂停，回调最短路径，
+    // 不给系统鼠标管线添堵（拖完自动恢复，事件不积压）
+    if code >= 0
+        && !WINDOW_MOVING.load(Ordering::Relaxed)
+        && WHEEL_CANVAS_ACTIVE.load(Ordering::Relaxed)
+    {
         let info = unsafe { &*(lp as *const MsllHookStruct) };
         if wp as u32 == WM_MOUSEWHEEL {
             let delta = ((info.mouse_data >> 16) & 0xffff) as u16 as i16 as i32;
@@ -307,6 +344,11 @@ pub fn take_wheel_event() -> Option<(i32, f64, f64)> {
         WHEEL_CURSOR_Y10.load(Ordering::Relaxed) as f64 / 10.0,
     ))
 }
+/// 窗口移动/缩放模态拖拽中（后台轮询抑制回 UI 用）
+pub fn window_moving() -> bool {
+    WINDOW_MOVING.load(Ordering::Relaxed)
+}
+
 pub fn wheel_pending() -> bool {
     WHEEL_DELTA_ACC.load(Ordering::Relaxed) != 0
 }
@@ -578,9 +620,31 @@ pub struct DragTickResult {
     pub client_h_dip: f64,
     /// beta.21 滚轮停稳到期唤醒（app 全量渲染）
     pub settle_due: bool,
+    /// beta.6 窗口移动/缩放模态拖拽中：后台轮询据此抑制回
+    /// UI（不整树重建、不消费滚轮/键盘队列，拖完一次性同步）
+    pub window_moving: bool,
 }
 
 pub fn sample_edge_drag() -> DragTickResult {
+    // beta.6 窗口拖动中：不采样分隔条/中键、不消费滚轮键盘
+    // 队列（留待拖完），只报 moving 让后台轮询抑制回 UI；
+    // 客户区尺寸报 0，prev_client 不更新，拖完首帧 size
+    // 变化一次性触发重排（旧版 resize 拖动中每 16/60ms 回
+    // UI 整树重建 + install 重试，是拖窗口卡的嫌疑之一）
+    if WINDOW_MOVING.load(Ordering::Relaxed) {
+        DRAG_POLL_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        return DragTickResult {
+            active_mode: 0,
+            changed: None,
+            wheel: None,
+            key: None,
+            middle_pan: None,
+            client_w_dip: 0.0,
+            client_h_dip: 0.0,
+            settle_due: false,
+            window_moving: true,
+        };
+    }
     let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
     if hwnd.is_null() {
         return DragTickResult {
@@ -592,6 +656,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             client_w_dip: 0.0,
             client_h_dip: 0.0,
             settle_due: false,
+            window_moving: false,
         };
     }
     unsafe {
@@ -607,6 +672,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 client_w_dip: 0.0,
                 client_h_dip: 0.0,
                 settle_due: false,
+                window_moving: false,
             };
         }
         let mut pt = POINT { x: 0, y: 0 };
@@ -725,6 +791,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                     client_w_dip: cw,
                     client_h_dip: ch,
                     settle_due: false,
+                    window_moving: false,
                 };
             }
             return DragTickResult {
@@ -736,6 +803,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 client_w_dip: cw,
                 client_h_dip: ch,
                 settle_due: false,
+                window_moving: false,
             };
         }
         if hit != 0 {
@@ -751,6 +819,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             client_w_dip: cw,
             client_h_dip: ch,
             settle_due: false,
+            window_moving: false,
         }
     }
 }
@@ -795,7 +864,12 @@ unsafe extern "system" fn tray_subclass_proc(
     _uid: usize,
     _ref: usize,
 ) -> LRESULT {
-    if umsg == WM_CLOSE {
+    if umsg == WM_ENTERSIZEMOVE {
+        WINDOW_MOVING.store(true, Ordering::SeqCst);
+        WINDOW_MOVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else if umsg == WM_EXITSIZEMOVE {
+        WINDOW_MOVING.store(false, Ordering::SeqCst);
+    } else if umsg == WM_CLOSE {
         if MINIMIZE_TO_TRAY.load(Ordering::Relaxed) && !FORCE_EXIT.load(Ordering::Relaxed) {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             return 0;
@@ -866,8 +940,65 @@ unsafe extern "system" fn enum_thread_wnd(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
+/// 钩子/托盘是否全部装好：app 轮询据此决定是否还要重试
+/// 安装（beta.6 成功后停重试，不再每 DragPollTick 调用）
+pub fn hooks_all_installed() -> bool {
+    INPUT_HOOK_INSTALLED.load(Ordering::Relaxed)
+        && MOUSE_LL_INSTALLED.load(Ordering::Relaxed)
+        && TRAY_INSTALLED.load(Ordering::Relaxed)
+}
+
+/// beta.6 WH_MOUSE_LL 专用线程：本线程装钩子 + 消息循环
+/// （LL 钩子回调经安装线程消息队列派发，必须有泵）。
+/// 回调只写原子队列（滚轮 delta/中键计数），与 UI 线程
+/// 无锁共享；UI 整树重建再忙也不拖住系统鼠标管线。
+/// 滚轮光标中心缩放/中键平移口径不变（push_wheel 原逻辑）。
+fn ensure_mouse_ll_thread() {
+    if MOUSE_LL_INSTALLED.load(Ordering::Relaxed)
+        || MOUSE_LL_THREAD_STARTED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("mouse-ll-hook".into())
+        .spawn(|| unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_hook), hinst, 0);
+            if hook.is_null() {
+                // 装失败：清标志，app 下次轮询可重试（不永久失效）
+                MOUSE_LL_THREAD_STARTED.store(false, Ordering::SeqCst);
+                return;
+            }
+            MOUSE_LL_INSTALLED.store(true, Ordering::SeqCst);
+            let mut msg: MSG = std::mem::zeroed();
+            loop {
+                let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                if r <= 0 {
+                    break; // WM_QUIT/错误：退出并卸钩
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(hook);
+            MOUSE_LL_INSTALLED.store(false, Ordering::SeqCst);
+            MOUSE_LL_THREAD_STARTED.store(false, Ordering::SeqCst);
+        })
+        .ok();
+}
+
 pub fn install_tray_hook_on_ui() {
+    // beta.6 快速路径：全部装好直接返回（旧版每 DragPollTick
+    // 都进来累加计数+查原子，虽便宜但无必要；未装好才重试）
+    if hooks_all_installed() {
+        return;
+    }
     HOOK_INSTALL_TRIES.fetch_add(1, Ordering::Relaxed);
+    // LL 钩子移专用线程（见 ensure_mouse_ll_thread）；
+    // WH_GETMESSAGE 是线程钩子必须装 UI 线程（Ctrl+S/Z/Y 与
+    // 滚轮消费靠它，回调只查原子+改消息，保留）
+    ensure_mouse_ll_thread();
     unsafe {
         // 输入钩子与托盘解耦：托盘/子类化失败也不能挡滚轮钩子；
         // 可重复调用重试（旧逻辑只在启动500ms装一次且绑托盘成功，
@@ -881,13 +1012,6 @@ pub fn install_tray_hook_on_ui() {
             );
             if !hook.is_null() {
                 INPUT_HOOK_INSTALLED.store(true, Ordering::Relaxed);
-            }
-        }
-        if !MOUSE_LL_INSTALLED.load(Ordering::Relaxed) {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_hook), hinst, 0);
-            if !hook.is_null() {
-                MOUSE_LL_INSTALLED.store(true, Ordering::Relaxed);
             }
         }
         if TRAY_INSTALLED.load(Ordering::Relaxed) {

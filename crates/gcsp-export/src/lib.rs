@@ -5,7 +5,7 @@ use gcsp_core::formula::{parse_formula, to_excel_formula};
 use gcsp_core::{
     DiffRecord, DiffReportSummary, MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
     builtin_constants, diff_report_summary, evaluate_tree, is_summary_detail_row, parameter_vars,
-    summarize_by_list_item,
+    summarize_by_list_item, unassigned_material_totals_with_evals, unassigned_material_warning,
 };
 
 /// 计算书 sheet 名（与清单 sheet 并存）。
@@ -945,6 +945,18 @@ fn export_impl(
             &title_fmt,
         )
         .map_err(|e| e.to_string())?;
+    // beta.6 待指认明示（Hardy 评审 2）：标题下警告行，
+    // 合计含待指认量不得静默
+    let pending_warning =
+        unassigned_material_warning(&unassigned_material_totals_with_evals(doc, &evals));
+    let summary_header_row: u32 = if let Some(warn) = &pending_warning {
+        ws_summary
+            .merge_range(1, 0, 1, 4, warn, &warn_fmt)
+            .map_err(|e| e.to_string())?;
+        2
+    } else {
+        1
+    };
     for (col, (h, w)) in ["序号", "专业", "项目名称", "合计工程量", "单位"]
         .iter()
         .zip([8.0, 12.0, 32.0, 18.0, 10.0].iter())
@@ -954,10 +966,10 @@ fn export_impl(
             .set_column_width(col as u16, *w)
             .map_err(|e| e.to_string())?;
         ws_summary
-            .write_with_format(1, col as u16, *h, &header_fmt)
+            .write_with_format(summary_header_row, col as u16, *h, &header_fmt)
             .map_err(|e| e.to_string())?;
     }
-    let mut s_row: u32 = 2;
+    let mut s_row: u32 = summary_header_row + 1;
     for (idx, ((spec, name, unit), pre_sum)) in summary_items.iter().enumerate() {
         ws_summary
             .write_with_format(s_row, 0, (idx + 1) as i64, &center_fmt)
@@ -989,6 +1001,14 @@ fn export_impl(
         )
         .map_err(|e| e.to_string())?;
     ws_bill.set_row_height(0, 28).map_err(|e| e.to_string())?;
+    let bill_header_row: u32 = if let Some(warn) = &pending_warning {
+        ws_bill
+            .merge_range(1, 0, 1, 5, warn, &warn_fmt)
+            .map_err(|e| e.to_string())?;
+        2
+    } else {
+        1
+    };
     for (col, (h, w)) in ["序号", "项目编码", "项目名称", "项目特征", "单位", "工程量"]
         .iter()
         .zip([8.0, 16.0, 30.0, 44.0, 10.0, 16.0].iter())
@@ -998,12 +1018,16 @@ fn export_impl(
             .set_column_width(col as u16, *w)
             .map_err(|e| e.to_string())?;
         ws_bill
-            .write_with_format(1, col as u16, *h, &header_fmt)
+            .write_with_format(bill_header_row, col as u16, *h, &header_fmt)
             .map_err(|e| e.to_string())?;
     }
-    ws_bill.set_row_height(1, 24).map_err(|e| e.to_string())?;
-    ws_bill.set_freeze_panes(2, 0).map_err(|e| e.to_string())?;
-    let mut b_row: u32 = 2;
+    ws_bill
+        .set_row_height(bill_header_row, 24)
+        .map_err(|e| e.to_string())?;
+    ws_bill
+        .set_freeze_panes(bill_header_row + 1, 0)
+        .map_err(|e| e.to_string())?;
+    let mut b_row: u32 = bill_header_row + 1;
     for bill in bill_of_quantities_rows(doc) {
         ws_bill
             .write_with_format(b_row, 0, bill.seq as i64, &center_fmt)

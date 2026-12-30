@@ -262,6 +262,74 @@ pub fn summarize_all(doc: &ProjectDoc) -> ProjectSummary {
     }
 }
 
+/// 材质待指认墙体积合计（beta.6，Hardy 评审 2）：待指认段
+/// 默认勾选进总计（量可见可核），但汇总/导出必须明示含
+/// 待指认 X 段 Y m³，结算前须指认。口径：明细行（非汇总
+/// 子行）单位 m³ 且段记录材质标签含「待核对」，或无段记录
+/// 且行名含「材质待核对」且非抹灰行；段数按段 ID 去重
+/// （无段 ID 的分组行只计行数，段数以生成警告/备注为准）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UnassignedMaterialTotals {
+    pub segment_count: usize,
+    pub row_count: usize,
+    pub volume_m3: f64,
+}
+
+pub fn unassigned_material_totals_with_evals(
+    doc: &ProjectDoc,
+    evals: &[EvalRowOutput],
+) -> UnassignedMaterialTotals {
+    let mut totals = UnassignedMaterialTotals::default();
+    let mut seg_ids = std::collections::HashSet::new();
+    for (row, ev) in doc.rows.iter().zip(evals.iter()) {
+        if row.kind != RowKind::Item || is_summary_detail_row(row) || row.unit != "m³" {
+            continue;
+        }
+        let seg_pending = row
+            .seg
+            .as_ref()
+            .is_some_and(|seg| seg.material_label.contains("待核对"));
+        let name_pending =
+            row.seg.is_none() && row.name.contains("材质待核对") && !row.name.contains("抹灰");
+        if !seg_pending && !name_pending {
+            continue;
+        }
+        totals.row_count += 1;
+        if let Some(seg) = &row.seg {
+            if !seg.id.trim().is_empty() {
+                seg_ids.insert(seg.id.clone());
+            }
+        }
+        if let Ok(v) = ev.subtotal {
+            if v.is_finite() {
+                totals.volume_m3 += v;
+            }
+        }
+    }
+    totals.segment_count = seg_ids.len();
+    totals
+}
+
+pub fn unassigned_material_totals(doc: &ProjectDoc) -> UnassignedMaterialTotals {
+    unassigned_material_totals_with_evals(doc, &evaluate_tree(doc))
+}
+
+/// 汇总/导出明示文案：无待指认量时 None。
+pub fn unassigned_material_warning(totals: &UnassignedMaterialTotals) -> Option<String> {
+    if totals.row_count == 0 {
+        return None;
+    }
+    let seg_txt = if totals.segment_count > 0 {
+        format!("{}段", totals.segment_count)
+    } else {
+        format!("{}行（段数见计算书备注）", totals.row_count)
+    };
+    Some(format!(
+        "⚠ 含材质待指认墙 {seg_txt} {:.3}m³（已计入下列合计、未计入砌体/混凝土分部，结算前须指认材质后重算）",
+        totals.volume_m3
+    ))
+}
+
 // ---- 汇总渲染缓存（beta.6）：内容哈希键 + 按维度缓存，供 app 虚拟化列表复用 ----
 
 /// FNV-1a 64 位增量哈希（确定性、跨运行一致；仅作缓存键，非加密用途）。
