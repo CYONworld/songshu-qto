@@ -1,4 +1,13 @@
-//! 计算书十列列宽单一口径（v1.2.1 从 gcsp-app 移入 core 以便单测）。
+//! 计算书十一列列宽单一口径（v1.2.1 从 gcsp-app 移入 core 以便单测；
+//! beta.7 由十列改十一列，新增「部位」列）。
+//!
+//! 显示列序（11 列）：编号/部位/项目名称/计算公式/件数/单位/
+//! 工程量/引用/来源/状态/备注。拖拽 id 即列序 pos，
+//! [`COL_POS_MIN_W`]/[`COL_POS_MAX_W`] 下标即 pos；
+//! [`COL_DRAG_MIN_W`]/[`COL_DRAG_MAX_W`] 是 settings 下标序
+//! （编号/名称/公式/单位/工程量/引用代码六列的持久化宽），
+//! 与 pos 不同序（部位/件数/来源/状态/备注宽单独存 settings），
+//! 调用方切勿混用两种下标。
 //!
 //! 表头、内容行、列界高亮、拖拽命中必须共用同一组
 //! [`table_col_widths`] 结果，并把表头/行容器显式宽锁定为
@@ -12,34 +21,51 @@
 /// 单位/工程量/引用代码）。公式列下限与 dynamic_table_cols 显示
 /// 钳制一致取 220：旧版拖宽下限/起始宽用 settings 原始值（可为
 /// 180），显示却钳到 220，往右拖前 40px 显示纹丝不动（死区）。
+/// beta.7 十一列后此数组仍为 settings 六列口径，不随显示列序变。
 pub const COL_DRAG_MIN_W: [f64; 6] = [56.0, 110.0, 220.0, 86.0, 78.0, 64.0];
 pub const COL_DRAG_MAX_W: [f64; 6] = [140.0, 360.0, 680.0, 140.0, 180.0, 140.0];
-/// beta.37 十列拖宽钳制（显示列序：编号/名称/公式/件数/单位/
+/// 十一列拖宽钳制（显示列序：编号/部位/名称/公式/件数/单位/
 /// 工程量/引用代码/来源/状态/备注），拖拽 id 即列序 pos。
-/// 十列右界全部可拖（旧版只到引用代码，来源到备注无拖拽线）。
-pub const COL_POS_MIN_W: [f64; 10] = [56.0, 110.0, 220.0, 44.0, 86.0, 78.0, 64.0, 70.0, 64.0, 80.0];
-pub const COL_POS_MAX_W: [f64; 10] = [
-    140.0, 360.0, 1400.0, 120.0, 140.0, 180.0, 140.0, 320.0, 180.0, 420.0,
+/// 十一列右界全部可拖（旧版只到引用代码，来源到备注无拖拽线）。
+/// 部位列（pos 1）默认宽 [`LOCATION_COL_DEFAULT_W`]。
+pub const COL_POS_MIN_W: [f64; 11] = [
+    56.0, 64.0, 110.0, 220.0, 44.0, 86.0, 78.0, 64.0, 70.0, 64.0, 80.0,
 ];
+pub const COL_POS_MAX_W: [f64; 11] = [
+    140.0, 320.0, 360.0, 1400.0, 120.0, 140.0, 180.0, 140.0, 320.0, 180.0, 420.0,
+];
+/// 部位列默认宽（beta.7，settings 未拖过时）。
+pub const LOCATION_COL_DEFAULT_W: f64 = 110.0;
 
 /// beta.36 表格右侧滚动条预留：行区在 ScrollViewer 内，表头不在。
 /// v1.2.2 预留 14→18：WinUI 滚动条实际约 16 DIP + 行 Button
-/// 边框 2，14 时行容器比视口宽、右部被压/裁（Hardy 实测）。十列总宽统一按「中央区宽-预留」
+/// 边框 2，14 时行容器比视口宽、右部被压/裁（Hardy 实测）。十一列总宽统一按「中央区宽-预留」
 /// 计算，表头与行区共用同一组像素宽，件数往后的列界在表头/行/
 /// 高亮竖线/拖拽命中四处严格对齐（beta.34 公式列改 Star 剩余宽
-/// 后命中仍按 cw[2] 固定宽算，件数后全部错位；行区 Star 又被
+/// 后命中仍按固定宽算，件数后全部错位；行区 Star 又被
 /// 滚动条压窄，与表头再差一截）。
 pub const TABLE_SCROLL_RESERVE: f64 = 18.0;
 /// 备注列宽范围；0=自动（宽屏 160/窄屏 110）。
 pub const NOTE_COL_MIN_W: f64 = 80.0;
 pub const NOTE_COL_MAX_W: f64 = 420.0;
 
-/// 计算书十列实际显示宽（单一口径）：编号/名称/公式/件数/单位/
-/// 工程量/引用代码/来源/状态/备注。公式列默认 = 剩余宽（下限
-/// 220），拖过公式/件数后列界后固化为显式宽；隐藏列（引用/
-/// 来源/备注）宽 0，其列界与相邻列重合，命中时跳过（见
-/// col_boundary_at）。渲染（dynamic_table_cols）、表头列界命中、
-/// 高亮竖线、拖拽起始宽全部共用此结果，不再各算一份。
+/// 计算书十一列实际显示宽（单一口径）：编号/部位/名称/公式/件数/
+/// 单位/工程量/引用代码/来源/状态/备注。公式列（pos 3）默认 =
+/// 剩余宽（下限 220），拖过公式/件数后列界后固化为显式宽；
+/// 隐藏列（部位/引用/来源/备注）宽 0，其列界与相邻列重合，
+/// 命中时跳过（见 app col_boundary_at）。渲染
+/// （dynamic_table_cols）、表头列界命中、高亮竖线、拖拽起始宽
+/// 全部共用此结果，不再各算一份。
+///
+/// 参数：`cw` 为 settings 六列宽（编号/名称/公式/单位/工程量/
+/// 引用）；其余 `*_w_setting` 为 0 表示未拖过、用默认宽；
+/// `show_*` 为列显隐开关（部位可隐藏开关由 app 接 settings，
+/// 语义同引用/来源/备注：隐藏即宽 0、公式列吸收剩余宽）。
+/// beta.7 新增的 `show_location`/`location_w_setting` 追加在
+/// 参数表尾部，前十一个参数位置与十列版一致，调用方只需在
+/// 尾部补两参并把返回值改 `[f64; 11]`（公式列下标 2→3、
+/// 末列下标 9→10，其余 pos 依次后移一位，见模块头列序）。
+#[allow(clippy::too_many_arguments)]
 pub fn table_col_widths(
     cw: &[f64; 6],
     table_w: f64,
@@ -52,7 +78,9 @@ pub fn table_col_widths(
     count_w_setting: f64,
     source_w_setting: f64,
     status_w_setting: f64,
-) -> [f64; 10] {
+    show_location: bool,
+    location_w_setting: f64,
+) -> [f64; 11] {
     let note_w = if !show_note {
         0.0
     } else if note_w_setting > 0.0 {
@@ -64,10 +92,17 @@ pub fn table_col_widths(
     };
     let mut w = [
         cw[0].clamp(COL_DRAG_MIN_W[0], COL_DRAG_MAX_W[0]),
+        if !show_location {
+            0.0
+        } else if location_w_setting > 0.0 {
+            location_w_setting.clamp(COL_POS_MIN_W[1], COL_POS_MAX_W[1])
+        } else {
+            LOCATION_COL_DEFAULT_W
+        },
         cw[1].clamp(COL_DRAG_MIN_W[1], COL_DRAG_MAX_W[1]),
         0.0, // 公式列：显式宽或剩余宽，下方填
         if count_w_setting > 0.0 {
-            count_w_setting.clamp(COL_POS_MIN_W[3], COL_POS_MAX_W[3])
+            count_w_setting.clamp(COL_POS_MIN_W[4], COL_POS_MAX_W[4])
         } else {
             64.0
         },
@@ -81,14 +116,14 @@ pub fn table_col_widths(
         if !show_source {
             0.0
         } else if source_w_setting > 0.0 {
-            source_w_setting.clamp(COL_POS_MIN_W[7], COL_POS_MAX_W[7])
+            source_w_setting.clamp(COL_POS_MIN_W[8], COL_POS_MAX_W[8])
         } else if narrow {
             104.0
         } else {
             150.0
         },
         if status_w_setting > 0.0 {
-            status_w_setting.clamp(COL_POS_MIN_W[8], COL_POS_MAX_W[8])
+            status_w_setting.clamp(COL_POS_MIN_W[9], COL_POS_MAX_W[9])
         } else if narrow {
             72.0
         } else {
@@ -97,21 +132,21 @@ pub fn table_col_widths(
         note_w,
     ];
     if formula_w_setting > 0.0 {
-        // beta.37 公式宽已固化（拖过公式/件数后列界）：十列全显式，
+        // beta.37 公式宽已固化（拖过公式/件数后列界）：十一列全显式，
         // 总宽可超/欠中央区（溢出裁剪、欠宽右侧留白），各列界
         // 拖动 1:1 跟随光标；「重置尺寸」恢复公式剩余宽自动。
-        w[2] = formula_w_setting.clamp(COL_POS_MIN_W[2], COL_POS_MAX_W[2]);
+        w[3] = formula_w_setting.clamp(COL_POS_MIN_W[3], COL_POS_MAX_W[3]);
     } else {
         let fixed: f64 = w.iter().sum();
-        w[2] = (table_w - TABLE_SCROLL_RESERVE - fixed).max(COL_DRAG_MIN_W[2]);
+        w[3] = (table_w - TABLE_SCROLL_RESERVE - fixed).max(COL_DRAG_MIN_W[2]);
     }
     w
 }
 
-/// 十列右界位置（累计宽）：表头/行/高亮/命中共用。
+/// 十一列右界位置（累计宽）：表头/行/高亮/命中共用。
 /// 隐藏列宽 0，其右界与左邻列右界重合。
-pub fn table_col_boundaries(w: &[f64; 10]) -> [f64; 10] {
-    let mut out = [0.0; 10];
+pub fn table_col_boundaries(w: &[f64; 11]) -> [f64; 11] {
+    let mut out = [0.0; 11];
     let mut acc = 0.0;
     for (i, x) in w.iter().enumerate() {
         acc += x;
@@ -120,8 +155,8 @@ pub fn table_col_boundaries(w: &[f64; 10]) -> [f64; 10] {
     out
 }
 
-/// 十列总宽 = 末列右界。表头与每行容器显式宽都锁定为此值。
-pub fn table_total_width(w: &[f64; 10]) -> f64 {
+/// 十一列总宽 = 末列右界。表头与每行容器显式宽都锁定为此值。
+pub fn table_total_width(w: &[f64; 11]) -> f64 {
     w.iter().sum()
 }
 
@@ -135,7 +170,27 @@ mod tests {
         show_source: bool,
         show_note: bool,
         formula: f64,
-    ) -> [f64; 10] {
+    ) -> [f64; 11] {
+        widths_loc(
+            table_w,
+            show_ref,
+            show_source,
+            show_note,
+            formula,
+            true,
+            0.0,
+        )
+    }
+
+    fn widths_loc(
+        table_w: f64,
+        show_ref: bool,
+        show_source: bool,
+        show_note: bool,
+        formula: f64,
+        show_location: bool,
+        location_w: f64,
+    ) -> [f64; 11] {
         table_col_widths(
             &[72.0, 220.0, 300.0, 86.0, 110.0, 90.0],
             table_w,
@@ -148,16 +203,65 @@ mod tests {
             0.0,
             0.0,
             0.0,
+            show_location,
+            location_w,
         )
     }
 
     #[test]
+    fn eleven_columns_location_default_110() {
+        // beta.7 列序：编号/部位/名称/公式/件数/单位/工程量/引用/来源/状态/备注
+        let w = widths(1400.0, true, true, true, 0.0);
+        assert_eq!(w.len(), 11);
+        assert_eq!(w[0], 72.0, "编号");
+        assert_eq!(w[1], LOCATION_COL_DEFAULT_W, "部位默认 110");
+        assert_eq!(w[2], 220.0, "项目名称");
+        assert!(w[3] >= 220.0, "公式剩余宽");
+        assert_eq!(w[4], 64.0, "件数");
+        assert_eq!(w[5], 86.0, "单位");
+        assert_eq!(w[6], 110.0, "工程量");
+        assert_eq!(w[7], 90.0, "引用");
+        assert_eq!(w[8], 150.0, "来源");
+        assert_eq!(w[9], 92.0, "状态");
+        assert_eq!(w[10], 160.0, "备注");
+        // 拖过的部位宽钳制在 pos 钳制内
+        assert_eq!(
+            widths_loc(1400.0, true, true, true, 0.0, true, 200.0)[1],
+            200.0
+        );
+        assert_eq!(
+            widths_loc(1400.0, true, true, true, 0.0, true, 10.0)[1],
+            COL_POS_MIN_W[1]
+        );
+        assert_eq!(
+            widths_loc(1400.0, true, true, true, 0.0, true, 9999.0)[1],
+            COL_POS_MAX_W[1]
+        );
+    }
+
+    #[test]
+    fn location_hidden_zero_width_formula_absorbs() {
+        // 部位可隐藏：语义同引用/来源/备注——宽 0、列界与编号右界
+        // 重合、公式列吸收剩余宽，总宽口径不变
+        let shown = widths_loc(1400.0, true, true, true, 0.0, true, 0.0);
+        let hidden = widths_loc(1400.0, true, true, true, 0.0, false, 0.0);
+        assert_eq!(hidden[1], 0.0);
+        let b = table_col_boundaries(&hidden);
+        assert_eq!(b[1], b[0], "隐藏部位列界与编号重合，命中跳过");
+        assert!(
+            (hidden[3] - shown[3] - LOCATION_COL_DEFAULT_W).abs() < 1e-9,
+            "公式列吸收部位宽"
+        );
+        assert!((table_total_width(&hidden) - (1400.0 - TABLE_SCROLL_RESERVE)).abs() < 1e-9);
+    }
+
+    #[test]
     fn auto_formula_total_is_center_minus_scroll_reserve() {
-        // 公式自动剩余宽时十列总宽恰为中央区宽-滚动条预留，
+        // 公式自动剩余宽时十一列总宽恰为中央区宽-滚动条预留，
         // 表头显式总宽与行区（扣滚动条）一致，不再被分摊多余宽。
         let w = widths(1400.0, true, true, true, 0.0);
         assert!((table_total_width(&w) - (1400.0 - TABLE_SCROLL_RESERVE)).abs() < 1e-9);
-        assert!((table_col_boundaries(&w)[9] - table_total_width(&w)).abs() < 1e-9);
+        assert!((table_col_boundaries(&w)[10] - table_total_width(&w)).abs() < 1e-9);
     }
 
     #[test]
@@ -179,24 +283,24 @@ mod tests {
     #[test]
     fn hidden_columns_have_zero_width_and_coincident_boundaries() {
         let w = widths(1200.0, false, false, false, 0.0);
-        assert_eq!(w[6], 0.0); // 引用代码隐藏
-        assert_eq!(w[7], 0.0); // 来源隐藏
-        assert_eq!(w[9], 0.0); // 备注隐藏
+        assert_eq!(w[7], 0.0); // 引用代码隐藏
+        assert_eq!(w[8], 0.0); // 来源隐藏
+        assert_eq!(w[10], 0.0); // 备注隐藏
         let b = table_col_boundaries(&w);
-        assert_eq!(b[6], b[5]);
-        assert_eq!(b[7], b[5]);
-        assert_eq!(b[9], b[8]);
+        assert_eq!(b[7], b[6]);
+        assert_eq!(b[8], b[6]);
+        assert_eq!(b[10], b[9]);
     }
 
     #[test]
     fn explicit_formula_width_total_is_plain_sum() {
-        // 拖过列界固化公式宽后十列全显式，总宽可超中央区，
+        // 拖过列界固化公式宽后十一列全显式，总宽可超中央区，
         // 表头/行仍同总宽同列界（右侧裁剪一致）。
         let w = widths(900.0, true, true, true, 800.0);
-        assert_eq!(w[2], 800.0);
+        assert_eq!(w[3], 800.0);
         assert!((table_total_width(&w) - w.iter().sum::<f64>()).abs() < 1e-9);
         let b = table_col_boundaries(&w);
-        for i in 1..10 {
+        for i in 1..11 {
             assert!(b[i] >= b[i - 1], "列界须单调不减: {b:?}");
         }
     }

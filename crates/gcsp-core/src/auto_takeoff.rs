@@ -3586,6 +3586,9 @@ pub fn build_auto_takeoff(
                 // 引用代码供组末汇总行公式引用子行（单源追溯：
                 // 改子行公式/量测，汇总随之联动）
                 row.var_name = format!("{var_prefix}房{generated_room_seq}{kind_txt}");
+                // 部位（beta.7）：逐间子行部位即房间名，比分幅/楼层更精确，
+                // 生成收尾的统一带入只填空部位、不覆盖此处
+                row.location = name_tag.clone();
                 row.note = format!("{mark_prefix}；{}", row.note);
                 // 房间墙面行用到层高：缺参数时标待补（地面/踢脚不用层高，不标）
                 if row.name.ends_with("墙面") {
@@ -3730,6 +3733,32 @@ pub fn build_auto_takeoff(
         out.tie_column_count *= floor_count;
         out.tie_column_volume_m3 *= floor_count as f64;
         out.tie_column_masonry_deduction_m3 *= floor_count as f64;
+    }
+
+    // 部位带入（beta.7）：明细行部位为空时由分幅名（scope_tag
+    // 去内部哈希）/楼层名带入，两者都有且不同时「分幅·楼层」
+    // 并列（与根分部名同口径）；分幅与楼层皆无则留空，不拿
+    // drawing_id 等标识冒充部位。逐间子行已填房间名不覆盖；
+    // 分组行不填（部位是明细行属性）。app 层可再按区域细化。
+    let scope_display = scope_tag
+        .split('#')
+        .next()
+        .unwrap_or(&scope_tag)
+        .trim()
+        .to_string();
+    let auto_location = match (scope_display.is_empty(), floor.is_empty()) {
+        (false, false) if scope_display != floor => format!("{scope_display}·{floor}"),
+        (false, _) => scope_display,
+        (true, false) => floor.clone(),
+        (true, true) => String::new(),
+    };
+    if !auto_location.is_empty() {
+        for row in body
+            .iter_mut()
+            .filter(|r| r.kind == RowKind::Item && r.location.trim().is_empty())
+        {
+            row.location = auto_location.clone();
+        }
     }
 
     // 每幅一个根分部：分部名带 tag/楼层/同型层数（如有），
@@ -4263,6 +4292,71 @@ mod tests {
 
         // 全部生成行带统一标记
         assert!(doc.rows.iter().all(|r| r.note.contains(AUTO_TAKEOFF_MARK)));
+    }
+
+    #[test]
+    fn auto_rows_location_from_scope_floor_and_room() {
+        // beta.7 部位带入：分幅名（去内部哈希）·楼层；逐间子行
+        // 部位为房间名；分幅/楼层皆无时留空不臆造
+        let mut input = gold_input();
+        input.params.scope_tag = "平面图幅1#697b92d9".into();
+        input.params.floor = "一层".into();
+        input.rooms = vec![AutoRoomInput::new("客厅", 24.0, 20.0)];
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        let wall = out
+            .rows
+            .iter()
+            .find(|r| r.kind == RowKind::Item && r.name.contains("砌体墙"))
+            .expect("应有砌体墙行");
+        assert_eq!(wall.location, "平面图幅1·一层");
+        let room_detail = out
+            .rows
+            .iter()
+            .find(|r| r.name == "客厅地面")
+            .expect("应有逐间子行");
+        assert_eq!(room_detail.location, "客厅", "逐间子行部位为房间名");
+        let room_summary = out
+            .rows
+            .iter()
+            .find(|r| r.name == "地面汇总")
+            .expect("应有地面汇总行");
+        assert_eq!(room_summary.location, "平面图幅1·一层");
+        assert!(
+            out.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::Group)
+                .all(|r| r.location.is_empty()),
+            "分组行不填部位"
+        );
+
+        // 只有楼层：部位=楼层；只有分幅且与楼层同名：不重复并列
+        let mut input = gold_input();
+        input.params.floor = "二层".into();
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!(
+            out.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::Item)
+                .all(|r| r.location == "二层")
+        );
+        let mut input = gold_input();
+        input.params.scope_tag = "一层".into();
+        input.params.floor = "一层".into();
+        let out = build_auto_takeoff(&input, &[]).unwrap();
+        assert!(
+            out.rows
+                .iter()
+                .filter(|r| r.kind == RowKind::Item)
+                .all(|r| r.location == "一层")
+        );
+
+        // 分幅/楼层皆无（金样原样）：部位留空，金标量不变
+        let out = build_auto_takeoff(&gold_input(), &[]).unwrap();
+        assert!(out.rows.iter().all(|r| r.location.is_empty()));
+        assert!(
+            (out.wall_volume_m3 - 23.3136).abs() < 0.01,
+            "金标 23.31 不变"
+        );
     }
 
     #[test]

@@ -423,6 +423,9 @@ pub struct AppSettings {
     /// v1.2.0 引用代码列默认隐藏（更多▾列开关可开，宽度让给备注）
     #[serde(default = "def_false")]
     pub show_ref_col: bool,
+    /// beta.7 部位列显隐（默认显示，旧设置无此字段默认开）
+    #[serde(default = "def_true")]
+    pub show_location_col: bool,
     #[serde(default = "def_true")]
     pub show_source_col: bool,
     #[serde(default = "def_true")]
@@ -440,6 +443,10 @@ pub struct AppSettings {
     pub formula_col_width: f64,
     #[serde(default)]
     pub count_col_width: f64,
+    /// beta.7 部位列宽：0=自动（core 默认 110），拖部位列
+    /// 右界写入；旧设置无此字段默认 0。
+    #[serde(default)]
+    pub location_col_width: f64,
     #[serde(default)]
     pub source_col_width: f64,
     #[serde(default)]
@@ -466,11 +473,13 @@ impl Default for AppSettings {
             col_widths: def_cols(),
             show_constants: false,
             show_ref_col: false,
+            show_location_col: true,
             show_source_col: true,
             show_note_col: true,
             note_col_width: 0.0,
             formula_col_width: 0.0,
             count_col_width: 0.0,
+            location_col_width: 0.0,
             source_col_width: 0.0,
             status_col_width: 0.0,
             drag_preview_line: true,
@@ -513,6 +522,9 @@ pub fn load_settings() -> AppSettings {
     }
     if cfg.count_col_width > 0.0 {
         cfg.count_col_width = cfg.count_col_width.clamp(44.0, 120.0);
+    }
+    if cfg.location_col_width > 0.0 {
+        cfg.location_col_width = cfg.location_col_width.clamp(64.0, 320.0);
     }
     if cfg.source_col_width > 0.0 {
         cfg.source_col_width = cfg.source_col_width.clamp(70.0, 320.0);

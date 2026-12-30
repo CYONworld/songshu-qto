@@ -21,6 +21,7 @@ use gcsp_cad::{
     view_transform,
 };
 use gcsp_core::auto_takeoff::WallMaterial;
+use gcsp_core::fill::{FillColumn, fill_values_for};
 use gcsp_core::formula::{apply_completion, formula_completions};
 use gcsp_core::table_layout::{
     COL_DRAG_MAX_W, COL_DRAG_MIN_W, COL_POS_MAX_W, COL_POS_MIN_W, TABLE_SCROLL_RESERVE,
@@ -114,6 +115,61 @@ const SUMMARY_PAGE_SIZE: usize = 60;
 /// beta.8 计算书表格窗口化：每页只构建 80 行 View（此前全行构建，
 /// 大工程整树重建是拖拽分隔条卡顿主因之一）
 const TABLE_PAGE_SIZE: usize = 80;
+
+/// 十一列列名（显示列序），状态提示/填充说明共用。
+const TABLE_COL_NAMES: [&str; 11] = [
+    "编号",
+    "部位",
+    "项目名称",
+    "计算公式",
+    "件数",
+    "单位",
+    "工程量",
+    "引用",
+    "来源",
+    "状态",
+    "备注",
+];
+
+/// beta.7 可下拉填充的列 pos → core FillColumn（白名单在 core：
+/// 编号/工程量/引用/来源/状态无变体即禁止填充，无填充柄、
+/// 点击只选行）。
+fn fill_column_of(pos: u8) -> Option<FillColumn> {
+    FillColumn::from_table_pos(pos as usize)
+}
+
+/// 填充白名单读：只读目标单列字段（公式原样、引用不调）。
+fn fill_cell_value(row: &CalcRow, pos: u8) -> String {
+    match pos {
+        1 => row.location.clone(),
+        2 => row.name.clone(),
+        3 => row.formula.clone(),
+        4 => row.count_expr.clone(),
+        5 => row.unit.clone(),
+        10 => row.note.clone(),
+        _ => String::new(),
+    }
+}
+
+/// 填充白名单写：只写目标单列字段，绝不动行层级/列结构/其他
+/// 字段；填公式/件数/单位后目标行回待核对（状态本身不填充，
+/// manual_override 一并清，否则 effective 状态仍显手动覆盖）。
+fn fill_cell_write(row: &mut CalcRow, pos: u8, value: String) {
+    match pos {
+        1 => row.location = value,
+        2 => row.name = value,
+        3 => row.formula = value,
+        4 => row.count_expr = value,
+        5 => row.unit = value,
+        10 => row.note = value,
+        _ => return,
+    }
+    if matches!(pos, 3 | 4 | 5) {
+        row.review_status = ReviewStatus::Pending;
+        row.manual_override = false;
+    }
+}
+
 /// beta.23 渲染根治：滚轮停稳判定 300ms（连续事件重置计时），
 /// 期间绝不全量重绘，只变换已有位图（Border composition scale/
 /// translation，不触发布局）；预览位图低清 640x400 快速版，
@@ -1098,6 +1154,22 @@ enum AppMsg {
     LocateSelectedSource,
 
     EditName(String),
+    /// beta.7 部位列编辑（CalcRow.location，与名称编辑同机制）
+    EditLocation(String),
+    /// beta.7 不计标志切换（行下标）：不计入合计/汇总，撤销一步
+    ToggleRowExclude(usize),
+    /// beta.7 单元格选中（行下标, 列 pos, Shift=设第二种子行）
+    SelectCell(usize, u8, bool),
+    /// beta.7 填充柄拖拽：按下/移动/松手（窗口客户区 y DIP）、取消
+    FillDragStart(f64),
+    FillDragMoved(f64),
+    FillDragReleased(f64),
+    FillDragCancel,
+    /// beta.7 填充柄指针捕获丢失/取消：只取消拖拽预览，
+    /// 不清单元格选中（正常松手后也会触发捕获丢失）
+    FillDragAbort,
+    /// beta.7 填充拖拽移动事件合并丢弃（16ms 节流）
+    FillDragCoalesced,
     EditVarName(String),
     EditFormula(String),
     /// beta.22 件数（count_expr）/项目编码/项目特征界面可填
@@ -1362,6 +1434,26 @@ fn msg_new_proj_name(s: Rc<str>) -> AppMsg {
 }
 fn msg_edit_name(s: Rc<str>) -> AppMsg {
     AppMsg::EditName(s.to_string())
+}
+fn msg_edit_location(s: Rc<str>) -> AppMsg {
+    AppMsg::EditLocation(s.to_string())
+}
+/// beta.7 填充柄拖拽移动合并（16ms，与表头列宽拖拽同口径）：
+/// 高回报率鼠标不逐条整树重建；目标行数只在变化时更新状态，
+/// 松手坐标补齐末段，不丢位移。
+fn msg_fill_moved(info: PointerEventInfo) -> AppMsg {
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_FILL_MOVE_MS: AtomicU64 = AtomicU64::new(0);
+        static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now_ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = LAST_FILL_MOVE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < 16 {
+            return AppMsg::FillDragCoalesced;
+        }
+        LAST_FILL_MOVE_MS.store(now_ms, Ordering::Relaxed);
+    }
+    AppMsg::FillDragMoved(info.window_y)
 }
 fn msg_edit_var_name(s: Rc<str>) -> AppMsg {
     AppMsg::EditVarName(s.to_string())
@@ -1657,10 +1749,11 @@ fn msg_col_moved(info: PointerEventInfo) -> AppMsg {
     AppMsg::ColDragMoved(info.x, info.is_left_button_pressed)
 }
 
-fn dynamic_table_cols(w: &[f64; 10]) -> [GridLength; 10] {
-    // beta.36 十列全 Pixel（公式列剩余宽已在 table_col_widths 算成
-    // 像素），表头/行区同宽，列界与拖拽命中严格对齐；不再用 Star
-    // 让表头与 ScrollViewer 内行区各自分剩余宽。
+fn dynamic_table_cols(w: &[f64; 11]) -> [GridLength; 11] {
+    // beta.36 十列全 Pixel（公式列剩余宽已算成像素），beta.7
+    // 扩十一列（部位插入编号后）：表头/行区同宽，列界与拖拽
+    // 命中严格对齐；不再用 Star 让表头与 ScrollViewer 内行区
+    // 各自分剩余宽。
     std::array::from_fn(|i| GridLength::Pixel(w[i]))
 }
 
@@ -1851,6 +1944,10 @@ fn geo_row(
         CalcRow::item_from_measurement(1, Specialty::Civil, name, formula, unit, note, meas);
     row.source_label = Some(source);
     row.floor = floor.to_string();
+    // beta.7 部位默认带楼层（手填后重新生成不覆盖，见自动算量入口）
+    if row.location.trim().is_empty() {
+        row.location = floor.to_string();
+    }
     row
 }
 
@@ -2598,6 +2695,46 @@ fn status_lamp_view(status: ReviewStatus, locked: bool) -> StackPanel {
         ))
 }
 
+/// beta.7 不计徽标：灰底灰字小 chip，与状态灯并排显示；
+/// 不计行同时整行灰字（windows-reactor TextBlock 无删除线
+/// API，灰字+徽标为视觉标记）。
+fn exclude_badge(pal: &ThemePalette) -> Border {
+    Border::new()
+        .background(Brush::Solid(pal.btn_hover_bg))
+        .border_brush(Brush::Solid(pal.border))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(3.0))
+        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .content(
+            TextBlock::new()
+                .text("不计")
+                .foreground(Brush::Solid(pal.text_mut))
+                .font_size(11.0)
+                .text_wrapping(TextWrapping::NoWrap),
+        )
+}
+
+/// 状态灯 +（不计徽标）横排，状态列单元格共用。
+fn status_cell_view(
+    status: ReviewStatus,
+    locked: bool,
+    excluded: bool,
+    pal: &ThemePalette,
+) -> View {
+    if excluded {
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((status_lamp_view(status, locked), exclude_badge(pal)))
+            .into()
+    } else {
+        status_lamp_view(status, locked).into()
+    }
+}
+
 fn instant_select_row(
     bg: Color,
     is_sel: bool,
@@ -2671,6 +2808,7 @@ fn instant_select_row(
 struct DraftRow {
     specialty: Specialty,
     var_name: String,
+    location: String,
     name: String,
     formula: String,
     count_expr: String,
@@ -2686,6 +2824,7 @@ impl Default for DraftRow {
         Self {
             specialty: Specialty::Civil,
             var_name: String::new(),
+            location: String::new(),
             name: String::new(),
             formula: String::new(),
             count_expr: "1".into(),
@@ -2867,6 +3006,22 @@ struct GcspApp {
     /// beta.31 表头列界悬停 (settings 列索引)：高亮竖线+左右拖拽
     /// 光标；拖拽中以 col_drag 为准，悬停只在未拖拽时更新
     col_hover: Option<usize>,
+    /// beta.7 单元格选中 (行下标, 列 pos)：点击可填充列单元格
+    /// 设置，右下角填充柄拖拽向下填充；编号/引用/工程量/来源/
+    /// 状态无单元格选中（点击只选行）。与 selected_row_idx 同步
+    /// （选中格所在行即编辑行），普通选行时清除。
+    cell_sel: Option<(usize, u8)>,
+    /// beta.7 Shift+点同列另一格设的第二种子行（两行种子，
+    /// core fill_values_for：文本列数字递增、公式/件数/单位
+    /// 原样复制）；None=单种子复制。
+    cell_seed2: Option<usize>,
+    /// beta.7 填充柄拖拽中 (按下窗口 y, 当前预览目标行数)：
+    /// 预览只高亮不写入，松手一次写入整批（撤销一步），
+    /// Esc/捕获丢失取消。
+    fill_drag: Option<(f64, usize)>,
+    /// beta.7 计算书当前可见行序缓存（view 渲染时写入）：填充
+    /// 目标按可见行序向下取（筛选/只看本分部时不填隐藏行）。
+    table_visible_cache: std::cell::RefCell<Vec<usize>>,
     /// beta.31 C5 自动算量结果说明（生成/未生成原因）：结果面板
     /// 显示、✕ 关闭；不再塞进状态栏长文案
     auto_result: Option<String>,
@@ -3174,12 +3329,30 @@ impl GcspApp {
 
     /// beta.22 单元格开始编辑时记一次撤销快照：同一 (行,字段) 连续
     /// 打字不重复记；撤销回到编辑前，重做栈在新编辑时清空，
-    /// 不会覆盖新录内容。字段:0名称1公式2件数3代码4备注5编码6特征7单位
+    /// 不会覆盖新录内容。字段:0名称1公式2件数3代码4备注5编码
+    /// 6特征7单位8编号9部位。beta.7 在可填充字段打字即把填充
+    /// 单元格选中同步到该格（选中行内点编辑框无消息，靠打字/
+    /// 下拉选择定位填充柄所在列）。
     fn begin_cell_edit(&mut self, field: u8) {
         self.edit_field = field;
         let Some(idx) = self.selected_row_idx.filter(|&i| i < self.doc.rows.len()) else {
             return;
         };
+        let cell_pos = match field {
+            9 => Some(1u8),
+            0 => Some(2),
+            1 => Some(3),
+            2 => Some(4),
+            7 => Some(5),
+            4 => Some(10),
+            _ => None,
+        };
+        if let Some(pos) = cell_pos {
+            if self.doc.rows[idx].kind == RowKind::Item && self.cell_sel != Some((idx, pos)) {
+                self.cell_sel = Some((idx, pos));
+                self.cell_seed2 = None;
+            }
+        }
         if self.doc.rows[idx].locked {
             return;
         }
@@ -3895,6 +4068,7 @@ impl GcspApp {
             self.draft = DraftRow {
                 specialty: row.specialty,
                 var_name: row.var_name,
+                location: row.location,
                 name: row.name,
                 formula: row.formula,
                 count_expr: row.count_expr,
@@ -3929,6 +4103,8 @@ impl GcspApp {
                     collapsed: existing.collapsed,
                     specialty: self.draft.specialty,
                     var_name: self.draft.var_name.trim().to_string(),
+                    location: self.draft.location.clone(),
+                    exclude_from_total: existing.exclude_from_total,
                     name: self.draft.name.clone(),
                     formula: self.draft.formula.clone(),
                     count_expr: self.draft.count_expr.clone(),
@@ -4821,31 +4997,42 @@ impl GcspApp {
                 .any(|r| r.source_measurement_id.is_some())
     }
 
-    /// 列宽压缩：公式列自动剩余宽且中央区放不下「固定列+公式
-    /// 下限 220」时，只把固定 settings 列（编号/名称/单位/工程
-    /// 量/引用）下限以上部分按同一比例缩至下限。公式宽已固化
-    /// （beta.37 拖过列界）时不压缩，十列显式宽原样显示。
-    fn eff_col_widths(&self) -> [f64; 6] {
-        let user = self.settings.col_widths;
-        if self.settings.formula_col_width > 0.0 {
-            return user;
-        }
-        // 以未压缩宽试算：公式列是否被压到下限以下
-        let trial = table_col_widths(
-            &user,
+    /// beta.7 十一列实际显示宽（渲染/命中/高亮/单元格覆盖层
+    /// 共用单一口径，core table_col_widths）：编号/部位/名称/
+    /// 公式/件数/单位/工程量/引用/来源/状态/备注。cw 为
+    /// settings 六列 effective 宽（窄屏压缩后），部位显隐/宽
+    /// 走 settings 独立字段，与引用/来源/备注同机制。
+    fn table_widths_with(&self, cw: &[f64; 6]) -> [f64; 11] {
+        table_col_widths(
+            cw,
             self.eff_center_w(),
             self.is_narrow(),
             self.eff_show_source_col(),
             self.settings.show_ref_col,
             self.settings.show_note_col,
             self.settings.note_col_width,
-            0.0,
+            self.settings.formula_col_width,
             self.settings.count_col_width,
             self.settings.source_col_width,
             self.settings.status_col_width,
-        );
+            self.settings.show_location_col,
+            self.settings.location_col_width,
+        )
+    }
+
+    /// 列宽压缩：公式列自动剩余宽且中央区放不下「固定列+公式
+    /// 下限 220」时，只把固定 settings 列（编号/名称/单位/工程
+    /// 量/引用）下限以上部分按同一比例缩至下限（部位列不参与
+    /// 压缩）。公式宽已固化（拖过列界）时不压缩，显式宽原样。
+    fn eff_col_widths(&self) -> [f64; 6] {
+        let user = self.settings.col_widths;
+        if self.settings.formula_col_width > 0.0 {
+            return user;
+        }
+        // 以未压缩宽试算：公式列是否被压到下限以下
+        let trial = self.table_widths_with(&user);
         let raw_formula =
-            self.eff_center_w() - TABLE_SCROLL_RESERVE - (trial.iter().sum::<f64>() - trial[2]);
+            self.eff_center_w() - TABLE_SCROLL_RESERVE - (trial.iter().sum::<f64>() - trial[3]);
         if raw_formula >= COL_DRAG_MIN_W[2] {
             return user;
         }
@@ -4870,27 +5057,13 @@ impl GcspApp {
         out
     }
 
-    /// 十列实际显示宽（渲染/命中/高亮共用单一口径，见
-    /// table_col_widths）。
-    fn eff_table_widths(&self) -> [f64; 10] {
-        table_col_widths(
-            &self.eff_col_widths(),
-            self.eff_center_w(),
-            self.is_narrow(),
-            self.eff_show_source_col(),
-            self.settings.show_ref_col,
-            self.settings.show_note_col,
-            self.settings.note_col_width,
-            self.settings.formula_col_width,
-            self.settings.count_col_width,
-            self.settings.source_col_width,
-            self.settings.status_col_width,
-        )
+    /// 十一列实际显示宽（渲染/命中/高亮共用，见 table_widths_with）。
+    fn eff_table_widths(&self) -> [f64; 11] {
+        self.table_widths_with(&self.eff_col_widths())
     }
 
     /// 表头列界命中：x 为表头覆盖层内坐标，返回 (显示列序 pos,
-    /// 该列当前显示宽)。容差 ±7px。beta.37 十列右界全部可拖
-    /// （含件数/来源/状态/备注，旧版只到引用代码）；隐藏列
+    /// 该列当前显示宽)。容差 ±7px。十一列右界全部可拖；隐藏列
     /// （宽 0）列界与相邻列重合必须跳过，否则会误拖不可见列。
     /// 多条列界同在容差内时取最近者。
     fn col_boundary_at(&self, x: f64) -> Option<(usize, f64)> {
@@ -4911,13 +5084,12 @@ impl GcspApp {
     }
 
     /// 拖宽实时应用：列界 1:1 跟随光标（1px 取整）。
-    /// - 编号/名称（公式列之前）：改 settings 宽，公式剩余宽
-    ///   吸收，列界跟随；窄屏压缩时按压缩比反算。
-    /// - 公式列及件数往后各列：beta.37 先把公式当前剩余宽固化
-    ///   为显式宽（窄屏压缩中的固定列宽一并固化防跳变），此后
-    ///   十列全显式，拖哪列哪列变宽、列界随光标移动。旧版公式
-    ///   列吸收增量，件数后列界纹丝不动、列向左长，用户看作
-    ///   拖拽方向反了；来源到备注更是无列界可拖。
+    /// - 公式列之前（编号/部位/名称）：改 settings 宽，公式
+    ///   剩余宽吸收，列界跟随；窄屏压缩时编号/名称按压缩比
+    ///   反算（部位不参与压缩，直接写）。
+    /// - 公式列及件数往后各列：先把公式当前剩余宽固化为显式
+    ///   宽（窄屏压缩中的固定列宽一并固化防跳变），此后十一
+    ///   列全显式，拖哪列哪列变宽、列界随光标移动。
     fn apply_col_drag_to(&mut self, x: f64) {
         let Some((pos, start_x, start_w)) = self.col_drag else {
             return;
@@ -4925,24 +5097,32 @@ impl GcspApp {
         let desired = (start_w + (x - start_x))
             .clamp(COL_POS_MIN_W[pos], COL_POS_MAX_W[pos])
             .round();
-        if pos < 2 {
-            // settings 下标与 pos 相同（编号 0/名称 1）
-            let eff = self.eff_col_widths()[pos];
-            let cur = self.settings.col_widths[pos];
-            let w = if eff < cur - 0.5 && cur > COL_DRAG_MIN_W[pos] + 0.5 {
-                let factor = (eff - COL_DRAG_MIN_W[pos]) / (cur - COL_DRAG_MIN_W[pos]);
+        if pos < 3 {
+            if pos == 1 {
+                // 部位列独立 settings 宽
+                if (desired - self.settings.location_col_width).abs() >= 0.5 {
+                    self.settings.location_col_width = desired;
+                }
+                return;
+            }
+            // pos 0=编号→settings[0]，pos 2=名称→settings[1]
+            let si = if pos == 0 { 0 } else { 1 };
+            let eff = self.eff_col_widths()[si];
+            let cur = self.settings.col_widths[si];
+            let w = if eff < cur - 0.5 && cur > COL_DRAG_MIN_W[si] + 0.5 {
+                let factor = (eff - COL_DRAG_MIN_W[si]) / (cur - COL_DRAG_MIN_W[si]);
                 if factor > 0.05 {
-                    COL_DRAG_MIN_W[pos] + (desired - COL_DRAG_MIN_W[pos]) / factor
+                    COL_DRAG_MIN_W[si] + (desired - COL_DRAG_MIN_W[si]) / factor
                 } else {
                     desired
                 }
             } else {
                 desired
             }
-            .clamp(COL_DRAG_MIN_W[pos], COL_DRAG_MAX_W[pos])
+            .clamp(COL_DRAG_MIN_W[si], COL_DRAG_MAX_W[si])
             .round();
-            if (w - self.settings.col_widths[pos]).abs() >= 0.5 {
-                self.settings.col_widths[pos] = w;
+            if (w - self.settings.col_widths[si]).abs() >= 0.5 {
+                self.settings.col_widths[si] = w;
             }
             return;
         }
@@ -4954,18 +5134,155 @@ impl GcspApp {
             for i in [0usize, 1, 3, 4, 5] {
                 self.settings.col_widths[i] = eff[i].round();
             }
-            self.settings.formula_col_width = widths[2].round();
+            if self.settings.location_col_width <= 0.0 && widths[1] > 0.0 {
+                self.settings.location_col_width = widths[1].round();
+            }
+            self.settings.formula_col_width = widths[3].round();
         }
         match pos {
-            2 => self.settings.formula_col_width = desired,
-            3 => self.settings.count_col_width = desired,
-            4 => self.settings.col_widths[3] = desired,
-            5 => self.settings.col_widths[4] = desired,
-            6 => self.settings.col_widths[5] = desired,
-            7 => self.settings.source_col_width = desired,
-            8 => self.settings.status_col_width = desired,
+            3 => self.settings.formula_col_width = desired,
+            4 => self.settings.count_col_width = desired,
+            5 => self.settings.col_widths[3] = desired,
+            6 => self.settings.col_widths[4] = desired,
+            7 => self.settings.col_widths[5] = desired,
+            8 => self.settings.source_col_width = desired,
+            9 => self.settings.status_col_width = desired,
             _ => self.settings.note_col_width = desired,
         }
+    }
+
+    // ---------- beta.7 Excel 式下拉填充 ----------
+    /// 填充种子行（按行序升序）：Shift 选的第二种子优先
+    /// （两行种子），否则单种子复制。递增语义在 core：仅
+    /// 部位/名称/备注文本列两行种子数字递增，公式/件数/单位
+    /// 原样循环复制绝不递增（改量必须人工改公式），故不做
+    /// 「选中格+上一行」自动种子，避免件数被交替复制。
+    fn fill_seed_rows(&self) -> Option<(u8, Vec<usize>)> {
+        let (sel_row, pos) = self.cell_sel?;
+        fill_column_of(pos)?;
+        let row_ok = |i: usize| {
+            self.doc
+                .rows
+                .get(i)
+                .map(|r| r.kind == RowKind::Item)
+                .unwrap_or(false)
+        };
+        if !row_ok(sel_row) {
+            return None;
+        }
+        if let Some(seed2) = self.cell_seed2.filter(|&i| i != sel_row && row_ok(i)) {
+            let mut rows = vec![sel_row, seed2];
+            rows.sort_unstable();
+            return Some((pos, rows));
+        }
+        Some((pos, vec![sel_row]))
+    }
+
+    /// 填充目标行：末种子行之后按当前可见行序向下 count 行
+    /// （筛选/只看本分部时不填隐藏行；可见缓存无种子行时退到
+    /// 文档行序）。分部/锁定行占位但不写入（见 apply_fill）。
+    fn fill_target_rows(&self, seed_rows: &[usize], count: usize) -> Vec<usize> {
+        let last = *seed_rows.iter().max().unwrap_or(&0);
+        let visible = self.table_visible_cache.borrow();
+        if let Some(p) = visible.iter().position(|&i| i == last) {
+            return visible.iter().skip(p + 1).take(count).copied().collect();
+        }
+        drop(visible);
+        (last + 1..self.doc.rows.len()).take(count).collect()
+    }
+
+    /// 填充柄拖拽位移 → 目标行数（行高口径与渲染一致，选中
+    /// 行略高忽略；上限为末种子行后可见行数）。
+    fn fill_count_for_dy(&self, dy: f64) -> usize {
+        if dy <= 0.0 {
+            return 0;
+        }
+        let Some((_, seed_rows)) = self.fill_seed_rows() else {
+            return 0;
+        };
+        let row_h = self.settings.row_height.clamp(MIN_ROW_H, MAX_ROW_H);
+        let want = (dy / row_h).round() as usize;
+        let avail = self.fill_target_rows(&seed_rows, usize::MAX).len();
+        want.min(avail)
+    }
+
+    /// 松手写入整批：core fill_values_for 按种子生成目标值
+    /// （文本复制/数字递增/公式原样不调引用由 core 口径），
+    /// 按目标位置对齐赋值——锁定/分部行跳过不写但占递增步
+    /// 位，序列与行位置一致。整批一次 push_undo，Ctrl+Z 一
+    /// 次撤销；只写白名单单列字段。
+    fn apply_fill(&mut self, count: usize) {
+        let Some((pos, seed_rows)) = self.fill_seed_rows() else {
+            return;
+        };
+        let Some(column) = fill_column_of(pos) else {
+            return;
+        };
+        let targets = self.fill_target_rows(&seed_rows, count);
+        let writable = targets
+            .iter()
+            .filter(|&&i| {
+                self.doc
+                    .rows
+                    .get(i)
+                    .map(|r| r.kind == RowKind::Item && !r.locked)
+                    .unwrap_or(false)
+            })
+            .count();
+        if writable == 0 {
+            self.status_text = format!(
+                "填充未写入：目标 {} 行均为分部/锁定行（锁定行跳过不写）",
+                targets.len()
+            );
+            return;
+        }
+        let seeds: Vec<String> = seed_rows
+            .iter()
+            .map(|&i| fill_cell_value(&self.doc.rows[i], pos))
+            .collect();
+        let mut values = fill_values_for(column, &seeds, targets.len());
+        // core 返回长度兜底：不足以末值/种子复制补齐，超出截断
+        if values.len() < targets.len() {
+            let pad = values
+                .last()
+                .cloned()
+                .unwrap_or_else(|| seeds.last().cloned().unwrap_or_default());
+            values.resize(targets.len(), pad);
+        }
+        values.truncate(targets.len());
+        self.push_undo();
+        let mut written = 0usize;
+        for (k, &idx) in targets.iter().enumerate() {
+            let Some(row) = self.doc.rows.get_mut(idx) else {
+                continue;
+            };
+            if row.kind != RowKind::Item || row.locked {
+                continue;
+            }
+            fill_cell_write(row, pos, values[k].clone());
+            written += 1;
+        }
+        self.is_dirty = true;
+        self.recalc_cache();
+        if let Some(sel) = self.selected_row_idx.filter(|&i| i < self.doc.rows.len()) {
+            self.load_row_into_draft(sel);
+        }
+        let skipped = targets.len() - written;
+        self.status_text = format!(
+            "已向下填充「{}」{} 行{}；Ctrl+Z 一次撤销整批{}",
+            TABLE_COL_NAMES[pos as usize],
+            written,
+            if skipped > 0 {
+                format!("（跳过分部/锁定 {skipped} 行）")
+            } else {
+                String::new()
+            },
+            if matches!(pos, 3 | 4 | 5) {
+                "，目标行已回待核对"
+            } else {
+                ""
+            }
+        );
     }
 
     /// beta.31 C5 状态栏精简文本：只显示选中分部小计、错误数、
@@ -6445,6 +6762,9 @@ impl GcspApp {
             );
             row.source_label = Some(format!("{d_id} / 平法标注「{}」", ann.raw));
             row.floor = active_floor.clone();
+            if row.location.trim().is_empty() {
+                row.location = active_floor.clone();
+            }
             rows.push(row);
         }
         let item_cnt = selected.len();
@@ -7591,6 +7911,21 @@ impl GcspApp {
                 // 定位精确（不解析备注坐标、不靠图层启发式）。
                 // 保留的人工覆盖/锁定旧行已有 seg，不覆盖。
                 let seg_mark = auto_takeoff_mark_prefix(&d_id, &seg_scope_tag);
+                // beta.7 部位带入：自动生成行 location 为空时填
+                // 分幅楼层（无楼层退分幅名/区域名）；core 已带或
+                // 人工手填（保留行）不覆盖。整图无楼层则留空待填。
+                let auto_location = if !input.params.floor.trim().is_empty() {
+                    input.params.floor.trim().to_string()
+                } else {
+                    seg_scope_name.trim().to_string()
+                };
+                if !auto_location.is_empty() {
+                    for row in &mut self.doc.rows {
+                        if row.location.trim().is_empty() && row.note.contains(&seg_mark) {
+                            row.location = auto_location.clone();
+                        }
+                    }
+                }
                 let mut seg_filled = 0usize;
                 let mut seg_manual_total = 0.0f64;
                 let mut seg_confirmed_n = 0usize;
@@ -8244,6 +8579,10 @@ impl Component for GcspApp {
             diff_held: Vec::new(),
             col_drag: None,
             col_hover: None,
+            cell_sel: None,
+            cell_seed2: None,
+            fill_drag: None,
+            table_visible_cache: std::cell::RefCell::new(Vec::new()),
             auto_result: None,
             auto_preview: None,
             pending_ignored_groups: HashSet::new(),
@@ -8325,6 +8664,10 @@ impl Component for GcspApp {
                 | AppMsg::ColDragReleased(_)
                 | AppMsg::ColDragExited
                 | AppMsg::ColDragCoalesced
+                // beta.7 填充柄拖拽预览同理不触发自动保存序列化
+                | AppMsg::FillDragStart(_)
+                | AppMsg::FillDragMoved(_)
+                | AppMsg::FillDragCoalesced
         );
         // 评审顺序4：右栏页签自动跟随（新结果/新待确认不被藏在别的页签里）
         let prev_pending = self.cad_pending.is_some();
@@ -8669,6 +9012,7 @@ impl Component for GcspApp {
 
             AppMsg::Undo => {
                 self.edit_session = None;
+                self.fill_drag = None;
                 if let Some(prev) = self.undo_stack.pop() {
                     self.redo_stack.push(self.doc.clone());
                     self.doc = prev;
@@ -8695,6 +9039,7 @@ impl Component for GcspApp {
             }
             AppMsg::Redo => {
                 self.edit_session = None;
+                self.fill_drag = None;
                 if let Some(next) = self.redo_stack.pop() {
                     self.undo_stack.push(self.doc.clone());
                     self.doc = next;
@@ -8994,6 +9339,13 @@ impl Component for GcspApp {
             AppMsg::XlsxExported(Err(e)) => self.status_text = e,
 
             AppMsg::SelectRow(idx) => {
+                // beta.7 普通选行（点编号/工程量/来源/状态等不可
+                // 填充区）清除单元格选中，填充柄不残留在旧行
+                if self.cell_sel.map(|(r, _)| r) != Some(idx) {
+                    self.cell_sel = None;
+                    self.cell_seed2 = None;
+                    self.fill_drag = None;
+                }
                 if idx < self.doc.rows.len() && self.selected_row_idx != Some(idx) {
                     self.selected_row_idx = Some(idx);
                     self.load_row_into_draft(idx);
@@ -9355,7 +9707,26 @@ impl Component for GcspApp {
                 match which {
                     0 => self.settings.show_ref_col = !self.settings.show_ref_col,
                     1 => self.settings.show_source_col = !self.settings.show_source_col,
-                    _ => self.settings.show_note_col = !self.settings.show_note_col,
+                    3 => {
+                        self.settings.show_location_col = !self.settings.show_location_col;
+                        if !self.settings.show_location_col
+                            && self.cell_sel.map(|(_, pos)| pos) == Some(1)
+                        {
+                            self.cell_sel = None;
+                            self.cell_seed2 = None;
+                            self.fill_drag = None;
+                        }
+                    }
+                    _ => {
+                        self.settings.show_note_col = !self.settings.show_note_col;
+                        if !self.settings.show_note_col
+                            && self.cell_sel.map(|(_, pos)| pos) == Some(10)
+                        {
+                            self.cell_sel = None;
+                            self.cell_seed2 = None;
+                            self.fill_drag = None;
+                        }
+                    }
                 }
                 tray::save_settings(&self.settings);
             }
@@ -9620,6 +9991,146 @@ impl Component for GcspApp {
                 self.draft.name = s;
                 self.sync_draft_and_recalc(false);
             }
+            AppMsg::EditLocation(s) => {
+                self.begin_cell_edit(9);
+                self.draft.location = s;
+                self.sync_draft_and_recalc(false);
+            }
+            AppMsg::ToggleRowExclude(idx) => {
+                // beta.7 不计标志：走撤销栈一步，字段随工程保存
+                // （core serde default，旧文件默认计入）
+                match self.doc.rows.get(idx) {
+                    None => {}
+                    Some(row) if row.kind != RowKind::Item => {
+                        self.status_text = "分部行无不计标志（只对明细行）".into();
+                    }
+                    Some(row) if row.locked => {
+                        self.status_text = format!("行「{}」已锁定，先解锁再改不计标志", row.name);
+                    }
+                    Some(_) => {
+                        self.push_undo();
+                        let row = &mut self.doc.rows[idx];
+                        row.exclude_from_total = !row.exclude_from_total;
+                        let (name, excluded) = (row.name.clone(), row.exclude_from_total);
+                        self.is_dirty = true;
+                        self.recalc_cache();
+                        self.status_text = if excluded {
+                            format!("行「{name}」已标为不计（不进小计/汇总/导出合计，Ctrl+Z 撤销）")
+                        } else {
+                            format!("行「{name}」已恢复计入合计（Ctrl+Z 撤销）")
+                        };
+                    }
+                }
+            }
+            AppMsg::SelectCell(idx, pos, shift) => {
+                // beta.7 单元格选中：只接受可填充列明细行；Shift
+                // +点同列另一格设第二种子（两行种子数字递增）
+                let cell_ok = fill_column_of(pos).is_some()
+                    && self
+                        .doc
+                        .rows
+                        .get(idx)
+                        .map(|r| r.kind == RowKind::Item)
+                        .unwrap_or(false);
+                let mut seed2_set = false;
+                if cell_ok && shift {
+                    if let Some((sel_row, sel_pos)) = self.cell_sel {
+                        if sel_pos == pos && sel_row != idx {
+                            self.cell_seed2 = Some(idx);
+                            seed2_set = true;
+                            self.status_text = format!(
+                                "已设两行种子「{}」（第 {}、{} 行）：拖填充柄向下填充（部位/名称/备注数字递增，公式/件数/单位原样复制），Esc 清除",
+                                TABLE_COL_NAMES[pos as usize],
+                                sel_row.min(idx) + 1,
+                                sel_row.max(idx) + 1
+                            );
+                        }
+                    }
+                }
+                if cell_ok && !seed2_set {
+                    self.cell_sel = Some((idx, pos));
+                    self.cell_seed2 = None;
+                    self.fill_drag = None;
+                    if self.selected_row_idx != Some(idx) {
+                        self.selected_row_idx = Some(idx);
+                        self.load_row_into_draft(idx);
+                        let vis_before = self
+                            .cached_evals
+                            .iter()
+                            .take(idx)
+                            .filter(|e| e.visible)
+                            .count();
+                        self.table_page = vis_before / TABLE_PAGE_SIZE;
+                    }
+                    let seed_note = "；Shift+点同列另一格可设两行种子（文本列数字递增）";
+                    self.status_text = format!(
+                        "已选「{}」格：拖右下角蓝方块向下填充{}；编号/引用/工程量/来源/状态不可填充",
+                        TABLE_COL_NAMES[pos as usize], seed_note
+                    );
+                }
+            }
+            AppMsg::FillDragStart(window_y) => {
+                if self.fill_seed_rows().is_some() {
+                    self.fill_drag = Some((window_y, 0));
+                }
+            }
+            AppMsg::FillDragMoved(window_y) => {
+                if let Some((start_y, cur)) = self.fill_drag {
+                    let count = self.fill_count_for_dy(window_y - start_y);
+                    if count != cur {
+                        self.fill_drag = Some((start_y, count));
+                        if count > 0 {
+                            if let Some((pos, seed_rows)) = self.fill_seed_rows() {
+                                let targets = self.fill_target_rows(&seed_rows, count);
+                                let skipped = targets
+                                    .iter()
+                                    .filter(|&&i| {
+                                        self.doc
+                                            .rows
+                                            .get(i)
+                                            .map(|r| r.kind != RowKind::Item || r.locked)
+                                            .unwrap_or(true)
+                                    })
+                                    .count();
+                                self.status_text = format!(
+                                    "填充预览：「{}」向下 {} 行{}，松手写入，Esc 取消",
+                                    TABLE_COL_NAMES[pos as usize],
+                                    count,
+                                    if skipped > 0 {
+                                        format!("（含跳过分部/锁定 {skipped} 行）")
+                                    } else {
+                                        String::new()
+                                    }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            AppMsg::FillDragReleased(window_y) => {
+                if let Some((start_y, _)) = self.fill_drag.take() {
+                    // 松手坐标补齐合并丢弃的末段位移
+                    let count = self.fill_count_for_dy(window_y - start_y);
+                    if count > 0 {
+                        self.apply_fill(count);
+                    }
+                }
+            }
+            AppMsg::FillDragCancel => {
+                if self.fill_drag.take().is_some() {
+                    self.status_text = "已取消填充（未写入）".into();
+                } else if self.cell_sel.is_some() {
+                    self.cell_sel = None;
+                    self.cell_seed2 = None;
+                    self.status_text = "已清除单元格选中".into();
+                }
+            }
+            AppMsg::FillDragAbort => {
+                if self.fill_drag.take().is_some() {
+                    self.status_text = "填充已中断（未写入）".into();
+                }
+            }
+            AppMsg::FillDragCoalesced => {} // 事件合并丢弃，无状态变化
             AppMsg::EditVarName(s) => {
                 if !self.selected_is_group() {
                     self.begin_cell_edit(3);
@@ -9667,6 +10178,13 @@ impl Component for GcspApp {
                     match self.selected_row_idx {
                         Some(i) if i + 1 < len => {
                             self.selected_row_idx = Some(i + 1);
+                            // beta.7 单元格选中随回车下移同列
+                            if let Some((r, pos)) = self.cell_sel {
+                                if r == i {
+                                    self.cell_sel = Some((i + 1, pos));
+                                    self.cell_seed2 = None;
+                                }
+                            }
                             self.load_row_into_draft(i + 1);
                             self.locate_row_in_table(i + 1);
                         }
@@ -9679,7 +10197,8 @@ impl Component for GcspApp {
                     crate::tray::send_tab_key();
                 } else {
                     // Tab 下一格：字段序循环，状态栏提示当前格
-                    const FIELDS: [&str; 7] = [
+                    const FIELDS: [&str; 8] = [
+                        "部位",
                         "项目名称",
                         "计算公式",
                         "件数",
@@ -9688,7 +10207,7 @@ impl Component for GcspApp {
                         "项目编码",
                         "项目特征",
                     ];
-                    self.edit_field = (self.edit_field + 1) % 7;
+                    self.edit_field = (self.edit_field + 1) % 8;
                     self.status_text = format!(
                         "Tab → {}（点该格继续录入；回车下一行）",
                         FIELDS[self.edit_field as usize]
@@ -9794,6 +10313,13 @@ impl Component for GcspApp {
                     copy.locked = false;
                     self.doc.rows.insert(i + 1, copy);
                     self.selected_row_idx = Some(i + 1);
+                    // beta.7 复制行成为选中行，单元格选中跟随新行
+                    if let Some((r, pos)) = self.cell_sel {
+                        if r == i {
+                            self.cell_sel = Some((i + 1, pos));
+                        }
+                    }
+                    self.cell_seed2 = None;
                     self.recalc_cache();
                     self.load_row_into_draft(i + 1);
                 }
@@ -9806,6 +10332,12 @@ impl Component for GcspApp {
                     self.push_undo();
                     self.doc.rows.swap(i, i - 1);
                     self.selected_row_idx = Some(i - 1);
+                    if let Some((r, pos)) = self.cell_sel {
+                        if r == i {
+                            self.cell_sel = Some((i - 1, pos));
+                        }
+                    }
+                    self.cell_seed2 = None;
                     self.recalc_cache();
                     self.load_row_into_draft(i - 1);
                 }
@@ -9818,6 +10350,12 @@ impl Component for GcspApp {
                     self.push_undo();
                     self.doc.rows.swap(i, i + 1);
                     self.selected_row_idx = Some(i + 1);
+                    if let Some((r, pos)) = self.cell_sel {
+                        if r == i {
+                            self.cell_sel = Some((i + 1, pos));
+                        }
+                    }
+                    self.cell_seed2 = None;
                     self.recalc_cache();
                     self.load_row_into_draft(i + 1);
                 }
@@ -9831,6 +10369,10 @@ impl Component for GcspApp {
                         self.push_undo();
                         let removed_name = self.doc.rows[i].name.clone();
                         self.doc.rows.remove(i);
+                        // beta.7 删除后行下标整体前移，单元格选中失效清除
+                        self.cell_sel = None;
+                        self.cell_seed2 = None;
+                        self.fill_drag = None;
                         if self.focus_group_idx == Some(i) {
                             self.focus_group_idx = None;
                             self.focus_only = false;
@@ -12209,15 +12751,16 @@ impl Component for GcspApp {
         let row_h = self.settings.row_height.clamp(MIN_ROW_H, MAX_ROW_H);
         let show_source_col = self.eff_show_source_col();
         // beta.36 十列像素宽单一口径（公式剩余宽/隐藏列 0/滚动条
-        // 预留），与列界命中、高亮竖线共用 eff_table_widths
+        // 预留），beta.7 扩十一列，与列界命中、高亮竖线、单元格
+        // 覆盖层共用 eff_table_widths
         let table_widths = self.eff_table_widths();
         let cols = dynamic_table_cols(&table_widths);
         // v1.2.1 表头/行容器显式总宽锁定：表头无滚动条、比行区宽
         // 一个滚动条预留，Grid 会把多余宽分摊进像素列，表头列界
         // 逐列右移与行错位（v1.2.0 实测）。显式总宽+左对齐后
-        // 多余宽只留表格右侧，十列界表头/行严格垂直对齐。
+        // 多余宽只留表格右侧，十一列界表头/行严格垂直对齐。
         let table_total_w = table_total_width(&table_widths);
-        debug_assert!((table_col_boundaries(&table_widths)[9] - table_total_w).abs() < 1e-9);
+        debug_assert!((table_col_boundaries(&table_widths)[10] - table_total_w).abs() < 1e-9);
         let handle_col = |id: u8| {
             if self.active_drag_edge == id {
                 pal.sel_bar
@@ -13231,6 +13774,7 @@ impl Component for GcspApp {
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("[注释]", pal.text_acc)).on_click(context.message(AppMsg::AppendFormulaToken("[注释]"))),
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("()", pal.text_acc)).on_click(context.message(AppMsg::AppendFormulaToken("()"))),
                             Button::new().resource_overrides(btn_feedback(&pal)).background(Brush::Solid(pal.btn_bg)).content(btn_txt("保存为模板", pal.text_pri)).on_click(context.message(AppMsg::SaveCurrentFormulaAsTemplate)),
+                            Button::new().resource_overrides(if self.settings.show_location_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_location_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_location_col { "部位列✓" } else { "部位列" }, if self.settings.show_location_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(3))),
                             Button::new().resource_overrides(if self.settings.show_ref_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_ref_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_ref_col { "引用列✓" } else { "引用列" }, if self.settings.show_ref_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(0))),
                             Button::new().resource_overrides(if self.settings.show_source_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_source_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_source_col { "来源列✓" } else { "来源列" }, if self.settings.show_source_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(1))),
                             Button::new().resource_overrides(if self.settings.show_note_col { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if self.settings.show_note_col { pal.btn_active_bg } else { pal.btn_bg })).content(btn_txt(if self.settings.show_note_col { "备注列✓" } else { "备注列" }, if self.settings.show_note_col { pal.sel_text } else { pal.text_pri })).on_click(context.message(AppMsg::ToggleTableColumn(2))),
@@ -13265,6 +13809,11 @@ impl Component for GcspApp {
                         btns.push(Button::new().resource_overrides(if r.locked { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if r.locked { pal.btn_active_bg } else { pal.btn_bg }))
                             .content(btn_txt_small(if r.locked { "解锁" } else { "锁定" }, if r.locked { pal.sel_text } else { pal.text_pri }))
                             .on_click(context.message(AppMsg::ToggleRowLocked(sel_idx_for_status))).into());
+                        // beta.7 不计标志切换（状态区小按钮，选中档
+                        // 浅蓝表示已不计；行内灰字+不计徽标同步）
+                        btns.push(Button::new().resource_overrides(if r.exclude_from_total { btn_feedback_sel(&pal) } else { btn_feedback(&pal) }).background(Brush::Solid(if r.exclude_from_total { pal.btn_active_bg } else { pal.btn_bg }))
+                            .content(btn_txt_small(if r.exclude_from_total { "✓不计" } else { "不计" }, if r.exclude_from_total { pal.sel_text } else { pal.text_pri }))
+                            .on_click(context.message(AppMsg::ToggleRowExclude(sel_idx_for_status))).into());
                         StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(btns).into()
                     }
                     Some(r) => {
@@ -13445,7 +13994,7 @@ impl Component for GcspApp {
                     Some(idx) => {
                         // beta.36 高亮竖线与渲染/命中同口径十列宽
                         // （含公式剩余宽、隐藏列 0），竖线压在真实列界上
-                        let pos = idx.min(9); // beta.37 拖拽 id 即显示列序
+                        let pos = idx.min(10); // 拖拽 id 即显示列序（beta.7 十一列）
                         let boundary_x = table_col_boundaries(&table_widths)[pos];
                         let line_w = if self.col_drag.is_some() { 3.0 } else { 2.0 };
                         Border::new()
@@ -13466,15 +14015,16 @@ impl Component for GcspApp {
                     Border::new().background(Brush::Solid(pal.header_bg)).border_brush(Brush::Solid(pal.border)).border_thickness(Thickness::uniform(1.0)),
                     Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                         lined_cell(0, "编号", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                        lined_cell(1, "项目名称", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                        lined_cell(2, "计算公式", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                        lined_cell(3, "件数", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
-                        lined_cell(4, "单位", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
-                        lined_cell(5, "工程量", pal.text_acc, HorizontalAlignment::Right, pal.grid_line, true),
-                        lined_cell(6, "引用", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
-                        lined_cell(7, if show_source_col { "来源" } else { "" }, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                        lined_cell(8, "状态", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
-                        lined_cell(9, "备注", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, false),
+                        lined_cell(1, if self.settings.show_location_col { "部位" } else { "" }, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                        lined_cell(2, "项目名称", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                        lined_cell(3, "计算公式", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                        lined_cell(4, "件数", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
+                        lined_cell(5, "单位", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
+                        lined_cell(6, "工程量", pal.text_acc, HorizontalAlignment::Right, pal.grid_line, true),
+                        lined_cell(7, "引用", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
+                        lined_cell(8, if show_source_col { "来源" } else { "" }, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                        lined_cell(9, "状态", pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
+                        lined_cell(10, "备注", pal.text_acc, HorizontalAlignment::Left, pal.grid_line, false),
                     )),
                     col_highlight,
                     // beta.4 拖表头竖线调列宽：透明覆盖层捕获指针，按列界
@@ -13576,10 +14126,34 @@ impl Component for GcspApp {
                             .into(),
                     );
                 }
+                // beta.7 可见行序缓存供填充目标计算（筛选时不填
+                // 隐藏行）；填充种子/预览高亮集本帧预计算，行循环
+                // 只查集，不逐行重算。
+                *self.table_visible_cache.borrow_mut() = visible_idx.clone();
+                let table_bounds = table_col_boundaries(&table_widths);
+                let fill_seeds_view = self.fill_seed_rows();
+                let fill_col_pos: Option<u8> = fill_seeds_view.as_ref().map(|(pos, _)| *pos);
+                let fill_seed_set: HashSet<usize> = fill_seeds_view
+                    .as_ref()
+                    .map(|(_, rows)| rows.iter().copied().collect())
+                    .unwrap_or_default();
+                let fill_handle_row: Option<usize> = fill_seeds_view
+                    .as_ref()
+                    .and_then(|(_, rows)| rows.iter().max().copied());
+                let fill_preview_rows: HashSet<usize> = match (&fill_seeds_view, self.fill_drag) {
+                    (Some((_, seeds)), Some((_, count))) if count > 0 => {
+                        self.fill_target_rows(seeds, count).into_iter().collect()
+                    }
+                    _ => HashSet::new(),
+                };
                 for &idx in &visible_idx[page_start..page_end] {
                     let row = &self.doc.rows[idx];
                     let ev = &evals[idx];
                     let is_sel = self.selected_row_idx == Some(idx);
+                    // beta.7 行视图 + 行高先组装，循环尾统一叠加
+                    // 单元格选中边框/填充预览/点击覆盖层/填充柄
+                    let row_view: View;
+                    let this_h: f64;
 
                     if row.kind == RowKind::Group {
                         let bg = if is_sel { pal.row_sel } else { match row.level { 0 => pal.grp0_bg, 1 => pal.grp1_bg, _ => pal.grp2_bg } };
@@ -13605,32 +14179,36 @@ impl Component for GcspApp {
                         if is_sel {
                             let eg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 col0,
-                                themed_text_box(&pal).text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
-                                lined_cell(2, &xj_formula, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(3, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(4, &u_txt, pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(5, &q_txt, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
-                                lined_cell(6, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(7, "", pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(8, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                themed_text_box(&pal).placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(9),
+                                themed_text_box(&pal).placeholder_text("部位").text(self.draft.location.as_str()).on_text_changed(context.callback(msg_edit_location)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
+                                themed_text_box(&pal).text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
+                                lined_cell(3, &xj_formula, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(4, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(5, &u_txt, pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(6, &q_txt, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
+                                lined_cell(7, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(8, "", pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(9, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                themed_text_box(&pal).placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(10),
                             ));
                             let sel_h = row_h.max(38.0);
-                            row_views.push(Grid::new().height(sel_h).min_height(sel_h).max_height(sel_h).children((Border::new().background(Brush::Solid(bg)), Border::new().background(Brush::Solid(pal.sel_bar)).width(3.0).horizontal_alignment(HorizontalAlignment::Left), eg.height(sel_h).min_height(sel_h).max_height(sel_h), Border::new().background(Brush::Solid(pal.grid_line)).height(1.0).vertical_alignment(VerticalAlignment::Bottom))).into());
+                            this_h = sel_h;
+                            row_view = Grid::new().height(sel_h).min_height(sel_h).max_height(sel_h).children((Border::new().background(Brush::Solid(bg)), Border::new().background(Brush::Solid(pal.sel_bar)).width(3.0).horizontal_alignment(HorizontalAlignment::Left), eg.height(sel_h).min_height(sel_h).max_height(sel_h), Border::new().background(Brush::Solid(pal.grid_line)).height(1.0).vertical_alignment(VerticalAlignment::Bottom))).into();
                         } else {
                             let rg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 col0,
-                                lined_cell(1, row.name.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(2, &xj_formula, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(3, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(4, &u_txt, pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(5, &q_txt, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
-                                lined_cell(6, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(7, "", pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(8, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(9, &note_diff_display(&row.note), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, false),
+                                lined_cell(1, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(2, row.name.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(3, &xj_formula, pal.text_acc, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(4, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(5, &u_txt, pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(6, &q_txt, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
+                                lined_cell(7, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(8, "", pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(9, "", pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(10, &note_diff_display(&row.note), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, false),
                             ));
-                            row_views.push(instant_select_row(bg, false, pal.sel_bar, pal.grid_line, row_h, rg, context.message(AppMsg::SelectRow(idx))).into());
+                            this_h = row_h;
+                            row_view = instant_select_row(bg, false, pal.sel_bar, pal.grid_line, row_h, rg, context.message(AppMsg::SelectRow(idx))).into();
                         }
                     } else {
                         let bg = if is_sel { pal.row_sel } else if idx % 2 == 0 { pal.row_even } else { pal.row_odd };
@@ -13643,16 +14221,21 @@ impl Component for GcspApp {
                         };
                         let row_status = row.effective_review_status(ev.subtotal.is_err());
                         let source_txt = row_source_short(row);
+                        // beta.7 不计行整行灰字（+状态列不计徽标）
+                        let excl = row.exclude_from_total;
+                        let name_fg = if excl { pal.text_mut } else { pal.text_pri };
+                        let qty_fg = if excl { pal.text_mut } else { pal.text_qty };
                         if is_sel {
                             let eg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 themed_text_box(&pal).placeholder_text(ev.tree_code.as_str()).text(self.draft.custom_code.as_str()).on_text_changed(context.callback(msg_edit_custom_code)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(0),
-                                themed_text_box(&pal).placeholder_text("名称").text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
-                                themed_text_box(&pal).placeholder_text("计算公式").text(self.draft.formula.as_str()).on_text_changed(context.callback(msg_edit_formula)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
-                                themed_text_box(&pal).placeholder_text("件数").text(self.draft.count_expr.as_str()).on_text_changed(context.callback(msg_edit_count)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(3),
-                                ComboBox::new().items_source(UNIT_OPTIONS).selected_index(cur_unit_idx).horizontal_alignment(HorizontalAlignment::Stretch).vertical_alignment(VerticalAlignment::Center).on_selection_changed(context.callback(AppMsg::SelectUnitDropdown)).margin(Thickness::uniform(2.0)).grid_column(4),
-                                lined_cell(5, &qty_s, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
-                                themed_text_box(&pal).placeholder_text("代码").text(self.draft.var_name.as_str()).on_text_changed(context.callback(msg_edit_var_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(6),
-                                Grid::new().grid_column(7).children((
+                                themed_text_box(&pal).placeholder_text("部位").text(self.draft.location.as_str()).on_text_changed(context.callback(msg_edit_location)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(1),
+                                themed_text_box(&pal).placeholder_text("名称").text(self.draft.name.as_str()).on_text_changed(context.callback(msg_edit_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(2),
+                                themed_text_box(&pal).placeholder_text("计算公式").text(self.draft.formula.as_str()).on_text_changed(context.callback(msg_edit_formula)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(3),
+                                themed_text_box(&pal).placeholder_text("件数").text(self.draft.count_expr.as_str()).on_text_changed(context.callback(msg_edit_count)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(4),
+                                ComboBox::new().items_source(UNIT_OPTIONS).selected_index(cur_unit_idx).horizontal_alignment(HorizontalAlignment::Stretch).vertical_alignment(VerticalAlignment::Center).on_selection_changed(context.callback(AppMsg::SelectUnitDropdown)).margin(Thickness::uniform(2.0)).grid_column(5),
+                                lined_cell(6, &qty_s, qty_fg, HorizontalAlignment::Right, pal.grid_line, true),
+                                themed_text_box(&pal).placeholder_text("代码").text(self.draft.var_name.as_str()).on_text_changed(context.callback(msg_edit_var_name)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(7),
+                                Grid::new().grid_column(8).children((
                                     // 无来源（无测量ID且无墙段）纯文本淡灰—，不可点击
                                     if row.source_measurement_id.is_none() && row.seg.is_none() {
                                         <TextBlock as Into<View>>::into(TextBlock::new().text("—").foreground(Brush::Solid(pal.text_mut)).font_size(11.5).horizontal_alignment(HorizontalAlignment::Center).vertical_alignment(VerticalAlignment::Center))
@@ -13664,25 +14247,27 @@ impl Component for GcspApp {
                                     },
                                     Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
                                 )),
-                                Grid::new().grid_column(8).children((
-                                    status_lamp_view(row_status, row.locked),
+                                Grid::new().grid_column(9).children((
+                                    status_cell_view(row_status, row.locked, excl, &pal),
                                     Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
                                 )),
-                                themed_text_box(&pal).placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(9),
+                                themed_text_box(&pal).placeholder_text("备注").text(self.draft.note.as_str()).on_text_changed(context.callback(msg_edit_note)).vertical_alignment(VerticalAlignment::Center).margin(Thickness::uniform(2.0)).grid_column(10),
                             ));
                             let sel_h = row_h.max(38.0);
-                            row_views.push(Grid::new().height(sel_h).min_height(sel_h).max_height(sel_h).children((Border::new().background(Brush::Solid(bg)), Border::new().background(Brush::Solid(pal.sel_bar)).width(3.0).horizontal_alignment(HorizontalAlignment::Left), eg.height(sel_h).min_height(sel_h).max_height(sel_h), Border::new().background(Brush::Solid(pal.grid_line)).height(1.0).vertical_alignment(VerticalAlignment::Bottom))).into());
+                            this_h = sel_h;
+                            row_view = Grid::new().height(sel_h).min_height(sel_h).max_height(sel_h).children((Border::new().background(Brush::Solid(bg)), Border::new().background(Brush::Solid(pal.sel_bar)).width(3.0).horizontal_alignment(HorizontalAlignment::Left), eg.height(sel_h).min_height(sel_h).max_height(sel_h), Border::new().background(Brush::Solid(pal.grid_line)).height(1.0).vertical_alignment(VerticalAlignment::Bottom))).into();
                         } else {
                             let rg = Grid::new().columns(cols).width(table_total_w).horizontal_alignment(HorizontalAlignment::Left).children((
                                 lined_cell(0, ev.tree_code.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(1, row.name.as_str(), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(1, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(2, row.name.as_str(), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
                                 // beta.31 C2 公式列显示代入值；代号公式在 fx 栏/选中编辑框
-                                lined_cell(2, formula_display.get(&idx).map(|s| s.as_str()).unwrap_or(row.formula.as_str()), pal.text_pri, HorizontalAlignment::Left, pal.grid_line, true),
-                                lined_cell(3, row.count_expr.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(4, row.unit.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
-                                lined_cell(5, &qty_s, pal.text_qty, HorizontalAlignment::Right, pal.grid_line, true),
-                                lined_cell(6, row.var_name.as_str(), pal.text_acc, HorizontalAlignment::Center, pal.grid_line, true),
-                                Grid::new().grid_column(7).children((
+                                lined_cell(3, formula_display.get(&idx).map(|s| s.as_str()).unwrap_or(row.formula.as_str()), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(4, row.count_expr.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(5, row.unit.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
+                                lined_cell(6, &qty_s, qty_fg, HorizontalAlignment::Right, pal.grid_line, true),
+                                lined_cell(7, row.var_name.as_str(), if excl { pal.text_mut } else { pal.text_acc }, HorizontalAlignment::Center, pal.grid_line, true),
+                                Grid::new().grid_column(8).children((
                                     // 无来源（无测量ID且无墙段）纯文本淡灰—，不可点击
                                     if row.source_measurement_id.is_none() && row.seg.is_none() {
                                         <TextBlock as Into<View>>::into(TextBlock::new().text("—").foreground(Brush::Solid(pal.text_mut)).font_size(11.5).horizontal_alignment(HorizontalAlignment::Center).vertical_alignment(VerticalAlignment::Center))
@@ -13694,19 +14279,204 @@ impl Component for GcspApp {
                                     },
                                     Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
                                 )),
-                                Grid::new().grid_column(8).children((
+                                Grid::new().grid_column(9).children((
                                     Button::new().resource_overrides(btn_feedback(&pal)).padding(Thickness::uniform(0.0)).horizontal_alignment(HorizontalAlignment::Stretch)
                                         .background(Brush::Solid(Color::transparent()))
-                                        .content(status_lamp_view(row_status, row.locked))
+                                        .content(status_cell_view(row_status, row.locked, excl, &pal))
                                         .on_click(context.message(AppMsg::SetRowReviewStatus(idx,
                                             if row.review_status == ReviewStatus::Verified { ReviewStatus::Pending } else { ReviewStatus::Verified }))),
                                     Border::new().background(Brush::Solid(pal.grid_line)).width(1.0).horizontal_alignment(HorizontalAlignment::Right),
                                 )),
-                                lined_cell(9, &note_display, if row.manual_override { pal.warn } else { pal.text_mut }, HorizontalAlignment::Left, pal.grid_line, false),
+                                lined_cell(10, &note_display, if row.manual_override && !excl { pal.warn } else { pal.text_mut }, HorizontalAlignment::Left, pal.grid_line, false),
                             ));
-                            row_views.push(instant_select_row(bg, false, pal.sel_bar, pal.grid_line, row_h, rg, context.message(AppMsg::SelectRow(idx))).into());
+                            this_h = row_h;
+                            row_view = instant_select_row(bg, false, pal.sel_bar, pal.grid_line, row_h, rg, context.message(AppMsg::SelectRow(idx))).into();
                         }
                     }
+                    // beta.7 覆盖层：填充预览浅蓝 / 种子格工程蓝
+                    // 边框 / 可填充列点击选格 / 右下角填充柄。
+                    // 预览与边框不挡指针；点击覆盖层只盖可填充
+                    // 列跨度（部位..单位 + 备注两段），编号/工程
+                    // 量/引用/来源/状态仍走整行选行与内嵌按钮，
+                    // 不破坏窗口拖拽/滚轮/列宽拖拽（表头覆盖层
+                    // 独立）与来源/状态按钮。选中行有编辑框，不
+                    // 盖点击层（在编辑框打字同步选中格，见
+                    // begin_cell_edit），只叠边框与填充柄。
+                    let mut layers: Vec<View> = vec![row_view];
+                    if row.kind == RowKind::Item {
+                        if let Some(pos) = fill_col_pos {
+                            let cell_x = if pos == 0 {
+                                0.0
+                            } else {
+                                table_bounds[(pos - 1) as usize]
+                            };
+                            let cell_w = table_widths[pos as usize];
+                            if cell_w > 0.0 && fill_preview_rows.contains(&idx) {
+                                layers.push(
+                                    Border::new()
+                                        .background(Brush::Solid(Color::argb(
+                                            70,
+                                            pal.sel_bar.r,
+                                            pal.sel_bar.g,
+                                            pal.sel_bar.b,
+                                        )))
+                                        .border_brush(Brush::Solid(pal.sel_border))
+                                        .border_thickness(Thickness::uniform(1.0))
+                                        .width(cell_w)
+                                        .height(this_h)
+                                        .horizontal_alignment(HorizontalAlignment::Left)
+                                        .vertical_alignment(VerticalAlignment::Top)
+                                        .margin(Thickness::new(cell_x, 0.0, 0.0, 0.0))
+                                        .is_hit_test_visible(false)
+                                        .into(),
+                                );
+                            }
+                            if cell_w > 0.0 && fill_seed_set.contains(&idx) {
+                                let is_handle_row = fill_handle_row == Some(idx);
+                                layers.push(
+                                    Border::new()
+                                        .background(Brush::Solid(Color::transparent()))
+                                        .border_brush(Brush::Solid(if is_handle_row {
+                                            pal.sel_bar
+                                        } else {
+                                            pal.sel_border
+                                        }))
+                                        .border_thickness(Thickness::uniform(2.0))
+                                        .width(cell_w)
+                                        .height(this_h)
+                                        .horizontal_alignment(HorizontalAlignment::Left)
+                                        .vertical_alignment(VerticalAlignment::Top)
+                                        .margin(Thickness::new(cell_x, 0.0, 0.0, 0.0))
+                                        .is_hit_test_visible(false)
+                                        .into(),
+                                );
+                            }
+                        }
+                        if !is_sel {
+                            // 可填充列跨度 A：部位(1)..单位(5)
+                            let span_a_x = table_bounds[0];
+                            let span_a_w = table_bounds[5] - table_bounds[0];
+                            if span_a_w > 0.0 {
+                                let bounds = table_bounds;
+                                layers.push(
+                                    Border::new()
+                                        .background(Brush::Solid(Color::transparent()))
+                                        .width(span_a_w)
+                                        .height(this_h)
+                                        .horizontal_alignment(HorizontalAlignment::Left)
+                                        .vertical_alignment(VerticalAlignment::Top)
+                                        .margin(Thickness::new(span_a_x, 0.0, 0.0, 0.0))
+                                        .on_pointer_pressed(context.callback(
+                                            move |info: PointerEventInfo| {
+                                                let ax = span_a_x + info.x;
+                                                let pos = (1..=5u8)
+                                                    .find(|&pp| ax < bounds[pp as usize])
+                                                    .unwrap_or(5);
+                                                AppMsg::SelectCell(
+                                                    idx,
+                                                    pos,
+                                                    info.modifiers
+                                                        .contains(InputModifiers::SHIFT),
+                                                )
+                                            },
+                                        ))
+                                        .into(),
+                                );
+                            }
+                            // 可填充列跨度 B：备注(10)
+                            let span_b_x = table_bounds[9];
+                            let span_b_w = table_bounds[10] - table_bounds[9];
+                            if span_b_w > 0.0 {
+                                layers.push(
+                                    Border::new()
+                                        .background(Brush::Solid(Color::transparent()))
+                                        .width(span_b_w)
+                                        .height(this_h)
+                                        .horizontal_alignment(HorizontalAlignment::Left)
+                                        .vertical_alignment(VerticalAlignment::Top)
+                                        .margin(Thickness::new(span_b_x, 0.0, 0.0, 0.0))
+                                        .on_pointer_pressed(context.callback(
+                                            move |info: PointerEventInfo| {
+                                                AppMsg::SelectCell(
+                                                    idx,
+                                                    10,
+                                                    info.modifiers
+                                                        .contains(InputModifiers::SHIFT),
+                                                )
+                                            },
+                                        ))
+                                        .into(),
+                                );
+                            }
+                        }
+                        // 填充柄：末种子行选中格右下角小方块（14px
+                        // 命中区、8px 工程蓝方块，十字光标）；按下
+                        // 捕获指针拖拽预览，松手写入，捕获丢失取消
+                        if fill_handle_row == Some(idx) {
+                            if let Some(pos) = fill_col_pos {
+                                if table_widths[pos as usize] > 0.0 {
+                                    layers.push(
+                                        Border::new()
+                                            .background(Brush::Solid(Color::transparent()))
+                                            .width(14.0)
+                                            .height(14.0)
+                                            .horizontal_alignment(HorizontalAlignment::Left)
+                                            .vertical_alignment(VerticalAlignment::Top)
+                                            .margin(Thickness::new(
+                                                (table_bounds[pos as usize] - 14.0).max(0.0),
+                                                (this_h - 14.0).max(0.0),
+                                                0.0,
+                                                0.0,
+                                            ))
+                                            .capture_pointer_on_press(true)
+                                            .pointer_cursor(InputSystemCursorShape::Cross)
+                                            .content(
+                                                Border::new()
+                                                    .background(Brush::Solid(pal.sel_bar))
+                                                    .border_brush(Brush::Solid(pal.surface_bg))
+                                                    .border_thickness(Thickness::uniform(1.0))
+                                                    .width(8.0)
+                                                    .height(8.0)
+                                                    .horizontal_alignment(
+                                                        HorizontalAlignment::Right,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::Bottom,
+                                                    ),
+                                            )
+                                            .on_pointer_pressed(context.callback(
+                                                |info: PointerEventInfo| {
+                                                    AppMsg::FillDragStart(info.window_y)
+                                                },
+                                            ))
+                                            .on_pointer_moved(context.callback(msg_fill_moved))
+                                            .on_pointer_released(context.callback(
+                                                |info: PointerEventInfo| {
+                                                    AppMsg::FillDragReleased(info.window_y)
+                                                },
+                                            ))
+                                            .on_pointer_capture_lost(
+                                                context.message(AppMsg::FillDragAbort),
+                                            )
+                                            .on_pointer_canceled(
+                                                context.message(AppMsg::FillDragAbort),
+                                            )
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    row_views.push(
+                        Grid::new()
+                            .width(table_total_w)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .height(this_h)
+                            .min_height(this_h)
+                            .max_height(this_h)
+                            .children(layers)
+                            .into(),
+                    );
                 }
 
                 let table_pager: View = if table_pages > 1 {
@@ -13738,7 +14508,12 @@ impl Component for GcspApp {
                 let key_sender = context.sender();
                 let calc_view: View = Border::new()
                     .on_key_up(RoutedCallback::new(move |info: KeyEventInfo| {
-                        if info.key == VirtualKey::ENTER {
+                        if info.key == VirtualKey::ESCAPE {
+                            // beta.7 Esc 取消填充拖拽预览（未写入）；
+                            // 未拖拽时清除单元格选中
+                            let _ = key_sender.send(AppMsg::FillDragCancel);
+                            true
+                        } else if info.key == VirtualKey::ENTER {
                             key_sender.send(AppMsg::TableKeyNav(true));
                             true
                         } else if info.key == VirtualKey::TAB {
@@ -13773,11 +14548,12 @@ impl Component for GcspApp {
             WorkspaceTab::Summary => {
                 // 汇总 + 导出 + 检查结果页
                 let mut unit_totals: BTreeMap<(String, String, String), f64> = BTreeMap::new();
-                let (mut n_pending, mut n_verified, mut n_manual, mut n_error, mut n_formula, mut n_locked, mut n_items) =
-                    (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                let (mut n_pending, mut n_verified, mut n_manual, mut n_error, mut n_formula, mut n_locked, mut n_items, mut n_excluded) =
+                    (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
                 for (row, ev) in self.doc.rows.iter().zip(evals.iter()) {
                     if row.kind != RowKind::Item { continue; }
                     n_items += 1;
+                    if row.exclude_from_total { n_excluded += 1; }
                     if row.locked { n_locked += 1; }
                     match row.effective_review_status(ev.subtotal.is_err()) {
                         ReviewStatus::Pending => n_pending += 1,
@@ -13786,14 +14562,18 @@ impl Component for GcspApp {
                         ReviewStatus::Error => n_error += 1,
                         ReviewStatus::FormulaOnly => n_formula += 1,
                     }
-                    if let Ok(v) = ev.subtotal {
-                        let u = if row.unit.trim().is_empty() { "无单位".into() } else { row.unit.trim().to_string() };
-                        *unit_totals.entry((row.item_code.trim().to_string(), row.name.clone(), u)).or_insert(0.0) += v;
+                    // beta.7 汇总页手工聚合与 core/导出统一口径：
+                    // 不计行、汇总子行均不进合计
+                    if gcsp_core::counts_toward_total(row) {
+                        if let Ok(v) = ev.subtotal {
+                            let u = if row.unit.trim().is_empty() { "无单位".into() } else { row.unit.trim().to_string() };
+                            *unit_totals.entry((row.item_code.trim().to_string(), row.name.clone(), u)).or_insert(0.0) += v;
+                        }
                     }
                 }
                 let mut summary_items: Vec<View> = vec![
                     TextBlock::new().text(format!("工程汇总 · {}", self.doc.project_name)).foreground(fg_pri.clone()).font_size(16.0).into(),
-                    TextBlock::new().text(format!("明细 {n_items} 项：待核对 {n_pending} · 已核对 {n_verified} · 手动覆盖 {n_manual} · 错误 {n_error} · 仅公式可推导 {n_formula} · 已锁定 {n_locked}"))
+                    TextBlock::new().text(format!("明细 {n_items} 项：待核对 {n_pending} · 已核对 {n_verified} · 手动覆盖 {n_manual} · 错误 {n_error} · 仅公式可推导 {n_formula} · 已锁定 {n_locked} · 不计 {n_excluded}"))
                         .foreground(fg_mut.clone()).font_size(12.5).text_wrapping(TextWrapping::Wrap).into(),
                     TextBlock::new().text(format!("图纸 {} 张 · 量测来源 {} 条 · 映射模板 {} 条 · 自定义模板 {} 个 · 工程参数 {} 个",
                         self.doc.drawings.len(), self.doc.measurements.len(), self.doc.mappings.len(), self.doc.custom_templates.len(), self.doc.parameters.len()))

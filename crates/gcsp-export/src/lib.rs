@@ -4,8 +4,9 @@ pub use pdf::export_to_pdf;
 use gcsp_core::formula::{parse_formula, to_excel_formula};
 use gcsp_core::{
     DiffRecord, DiffReportSummary, MeasurementDiff, ProjectDoc, ReviewStatus, RowKind,
-    builtin_constants, diff_report_summary, evaluate_tree, is_summary_detail_row, parameter_vars,
-    summarize_by_list_item, unassigned_material_totals_with_evals, unassigned_material_warning,
+    builtin_constants, counts_toward_total, diff_report_summary, evaluate_tree,
+    is_summary_detail_row, parameter_vars, summarize_by_list_item,
+    unassigned_material_totals_with_evals, unassigned_material_warning,
 };
 
 /// 计算书 sheet 名（与清单 sheet 并存）。
@@ -65,6 +66,11 @@ pub struct AuditRow {
     /// 树状编号，如 "1.2.3"，与计算书 sheet 对应定位
     pub tree_code: String,
     pub name: String,
+    /// 部位（beta.7，行 location 原样）
+    pub location: String,
+    /// 不计入总量标志（beta.7）：true 时 quantity 仍列示但未进
+    /// 分组小计/分类汇总/清单总量
+    pub exclude_from_total: bool,
     pub specialty: String,
     /// 来源标签：行 source_label → 来源量测 label → 空（无图纸来源）
     pub source_label: String,
@@ -119,6 +125,8 @@ pub fn audit_rows(doc: &ProjectDoc) -> Vec<AuditRow> {
             seq: out.len() + 1,
             tree_code: ev.tree_code.clone(),
             name: row.name.clone(),
+            location: row.location.clone(),
+            exclude_from_total: row.exclude_from_total,
             specialty: row.specialty.label().to_string(),
             source_label,
             source_measurement_id: row.source_measurement_id.clone().unwrap_or_default(),
@@ -634,6 +642,12 @@ fn export_impl(
         .set_border(FormatBorder::Thin)
         .set_num_format("0.000")
         .set_align(FormatAlign::Right);
+    // 不计入总量行工程量：灰字保留数值显示，与计入行蓝字区分（beta.7）
+    let excluded_qty_fmt = Format::new()
+        .set_font_color(Color::RGB(0x94A3B8))
+        .set_border(FormatBorder::Thin)
+        .set_num_format("0.000")
+        .set_align(FormatAlign::Right);
     let warn_fmt = Format::new()
         .set_bold()
         .set_font_color(Color::RGB(0xB45309))
@@ -697,15 +711,18 @@ fn export_impl(
             0,
             0,
             0,
-            9,
+            10,
             &format!("{} - 工程量计算书", doc.project_name),
             &title_fmt,
         )
         .map_err(|e| e.to_string())?;
     ws_detail.set_row_height(0, 28).map_err(|e| e.to_string())?;
 
+    // beta.7 明细表加「部位」列（编号后，与计算书 11 列序一致）；
+    // 「人工覆盖」列改「标志」，同时标人工覆盖/不计入总量
     let headers = [
         "编号",
+        "部位",
         "项目名称",
         "计算公式（含注释）",
         "单位",
@@ -713,10 +730,12 @@ fn export_impl(
         "引用代码",
         "备注",
         "来源追溯",
-        "人工覆盖",
+        "标志",
         "核对状态",
     ];
-    let widths = [11.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 13.0, 16.0];
+    let widths = [
+        11.0, 16.0, 28.0, 48.0, 8.0, 16.0, 12.0, 28.0, 32.0, 18.0, 16.0,
+    ];
     for (col, (h, w)) in headers.iter().zip(widths.iter()).enumerate() {
         ws_detail
             .set_column_width(col as u16, *w)
@@ -775,44 +794,49 @@ fn export_impl(
             } else {
                 "XJ[0][小计]".into()
             };
+            // 明细表 11 列：编号/部位/名称/公式/单位/工程量/引用/
+            // 备注/来源/标志/状态（beta.7 部位列插入后整体后移）
             ws_detail
                 .write_with_format(excel_row, 0, ev.tree_code.as_str(), gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
-                .write_with_format(excel_row, 1, &format!("{indent}{}", row.name), gfmt)
+                .write_with_format(excel_row, 1, row.location.as_str(), gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
-                .write_with_format(excel_row, 2, &xj_text, gfmt)
+                .write_with_format(excel_row, 2, &format!("{indent}{}", row.name), gfmt)
+                .map_err(|e| e.to_string())?;
+            ws_detail
+                .write_with_format(excel_row, 3, &xj_text, gfmt)
                 .map_err(|e| e.to_string())?;
             if let Some((v, ref u)) = ev.single_unit_sum {
                 ws_detail
-                    .write_with_format(excel_row, 3, u.as_str(), gfmt)
+                    .write_with_format(excel_row, 4, u.as_str(), gfmt)
                     .map_err(|e| e.to_string())?;
                 ws_detail
-                    .write_with_format(excel_row, 4, v, gfmt)
+                    .write_with_format(excel_row, 5, v, gfmt)
                     .map_err(|e| e.to_string())?;
             } else {
                 ws_detail
-                    .write_with_format(excel_row, 3, "", gfmt)
+                    .write_with_format(excel_row, 4, "", gfmt)
                     .map_err(|e| e.to_string())?;
                 ws_detail
-                    .write_with_format(excel_row, 4, "", gfmt)
+                    .write_with_format(excel_row, 5, "", gfmt)
                     .map_err(|e| e.to_string())?;
             }
             ws_detail
-                .write_with_format(excel_row, 5, "", gfmt)
+                .write_with_format(excel_row, 6, "", gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
-                .write_with_format(excel_row, 6, row.note.as_str(), gfmt)
-                .map_err(|e| e.to_string())?;
-            ws_detail
-                .write_with_format(excel_row, 7, "", gfmt)
+                .write_with_format(excel_row, 7, row.note.as_str(), gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
                 .write_with_format(excel_row, 8, "", gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
                 .write_with_format(excel_row, 9, "", gfmt)
+                .map_err(|e| e.to_string())?;
+            ws_detail
+                .write_with_format(excel_row, 10, "", gfmt)
                 .map_err(|e| e.to_string())?;
             ws_detail
                 .set_row_height(excel_row, 22)
@@ -822,18 +846,22 @@ fn export_impl(
         }
 
         let r1 = excel_row + 1;
-        let e_cell = format!("E{r1}");
+        // 工程量列为 F（部位列插入后由 E 后移，公式引用同步）
+        let e_cell = format!("F{r1}");
         ws_detail
             .write_with_format(excel_row, 0, ev.tree_code.as_str(), &left_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 1, &format!("{indent}{}", row.name), &left_fmt)
+            .write_with_format(excel_row, 1, row.location.as_str(), &left_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 2, row.formula.as_str(), &left_fmt)
+            .write_with_format(excel_row, 2, &format!("{indent}{}", row.name), &left_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 3, row.unit.as_str(), &center_fmt)
+            .write_with_format(excel_row, 3, row.formula.as_str(), &left_fmt)
+            .map_err(|e| e.to_string())?;
+        ws_detail
+            .write_with_format(excel_row, 4, row.unit.as_str(), &center_fmt)
             .map_err(|e| e.to_string())?;
 
         let mult_suffix = match ev.count_value {
@@ -854,8 +882,10 @@ fn export_impl(
         let mut f_qty = Formula::new(&formula_str);
         if let Ok(v) = ev.subtotal {
             f_qty = f_qty.set_result(format!("{v}"));
-            // 分类汇总只计结算行：逐间子行已含在汇总行内，同计双计
-            if !is_summary_detail_row(row) {
+            // 分类汇总只计计入总量的结算行：逐间子行已含在汇总行内
+            // （同计双计）、勾「不计入总量」行不进汇总（beta.7，
+            // 统一口径 counts_toward_total）；行量本身照常列示
+            if counts_toward_total(row) {
                 *summary_items
                     .entry((
                         row.specialty.label().to_string(),
@@ -866,15 +896,24 @@ fn export_impl(
             }
         }
         ws_detail
-            .write_with_format(excel_row, 4, f_qty, &qty_fmt)
+            .write_with_format(
+                excel_row,
+                5,
+                f_qty,
+                if row.exclude_from_total {
+                    &excluded_qty_fmt
+                } else {
+                    &qty_fmt
+                },
+            )
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 5, row.var_name.as_str(), &center_fmt)
+            .write_with_format(excel_row, 6, row.var_name.as_str(), &center_fmt)
             .map_err(|e| e.to_string())?;
         ws_detail
-            .write_with_format(excel_row, 6, row.note.as_str(), &left_fmt)
+            .write_with_format(excel_row, 7, row.note.as_str(), &left_fmt)
             .map_err(|e| e.to_string())?;
-        // v1.2.0: 来源追溯列（优先可读标签，其次量测 ID 对应标签）+ 人工覆盖列
+        // v1.2.0: 来源追溯列（优先可读标签，其次量测 ID 对应标签）
         let source_text = row
             .source_label
             .clone()
@@ -889,15 +928,23 @@ fn export_impl(
             .or_else(|| row.source_measurement_id.clone())
             .unwrap_or_default();
         ws_detail
-            .write_with_format(excel_row, 7, source_text.as_str(), &source_fmt)
+            .write_with_format(excel_row, 8, source_text.as_str(), &source_fmt)
             .map_err(|e| e.to_string())?;
+        // 标志列（beta.7）：人工覆盖 / 不计入总量，两者可并存
+        let mut flags: Vec<&str> = Vec::new();
         if row.manual_override {
+            flags.push("⚠ 人工覆盖");
+        }
+        if row.exclude_from_total {
+            flags.push("不计入总量");
+        }
+        if flags.is_empty() {
             ws_detail
-                .write_with_format(excel_row, 8, "⚠ 人工覆盖", &warn_fmt)
+                .write_with_format(excel_row, 9, "", &center_fmt)
                 .map_err(|e| e.to_string())?;
         } else {
             ws_detail
-                .write_with_format(excel_row, 8, "", &center_fmt)
+                .write_with_format(excel_row, 9, flags.join("；").as_str(), &warn_fmt)
                 .map_err(|e| e.to_string())?;
         }
         // 核对状态列：求值出错显示「错误」，人工覆盖其次，其余用存储状态；锁定加后缀
@@ -915,7 +962,7 @@ fn export_impl(
             ReviewStatus::FormulaOnly => &status_formula_fmt,
         };
         ws_detail
-            .write_with_format(excel_row, 9, status_text.as_str(), status_fmt)
+            .write_with_format(excel_row, 10, status_text.as_str(), status_fmt)
             .map_err(|e| e.to_string())?;
 
         var_cell_map.insert(ev.seq_label.clone(), e_cell.clone());
@@ -946,9 +993,30 @@ fn export_impl(
         )
         .map_err(|e| e.to_string())?;
     // beta.6 待指认明示（Hardy 评审 2）：标题下警告行，
-    // 合计含待指认量不得静默
-    let pending_warning =
-        unassigned_material_warning(&unassigned_material_totals_with_evals(doc, &evals));
+    // 合计含待指认量不得静默。beta.7 同行并列不计入总量明示：
+    // 勾「不计入总量」的明细行未进下列合计，须明示行数防误读
+    // 为漏算（行量见计算书明细「标志」列）
+    let excluded_row_count = doc
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Item && r.exclude_from_total)
+        .count();
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(w) =
+        unassigned_material_warning(&unassigned_material_totals_with_evals(doc, &evals))
+    {
+        warnings.push(w);
+    }
+    if excluded_row_count > 0 {
+        warnings.push(format!(
+            "含不计入总量行 {excluded_row_count} 行（行量见计算书明细，未计入下列合计）"
+        ));
+    }
+    let pending_warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("；"))
+    };
     let summary_header_row: u32 = if let Some(warn) = &pending_warning {
         ws_summary
             .merge_range(1, 0, 1, 4, warn, &warn_fmt)
@@ -1114,7 +1182,7 @@ fn export_impl(
             0,
             0,
             0,
-            18,
+            20,
             &format!("{} - 审计表", doc.project_name),
             &title_fmt,
         )
@@ -1140,10 +1208,13 @@ fn export_impl(
         "参数快照",
         "更新时间",
         "核对时间",
+        // beta.7 追加：部位与计入总量标志（追加在尾部不扰动既有列序）
+        "部位",
+        "计入总量",
     ];
     let audit_widths = [
         7.0, 11.0, 26.0, 9.0, 34.0, 15.0, 15.0, 11.0, 30.0, 10.0, 44.0, 10.0, 9.0, 15.0, 26.0,
-        11.0, 30.0, 17.0, 17.0,
+        11.0, 30.0, 17.0, 17.0, 16.0, 16.0,
     ];
     for (col, (h, w)) in audit_headers.iter().zip(audit_widths.iter()).enumerate() {
         ws_audit
@@ -1248,6 +1319,18 @@ fn export_impl(
         ws_audit
             .write_with_format(a_row, 18, r.verified_at.as_str(), &center_fmt)
             .map_err(|e| e.to_string())?;
+        ws_audit
+            .write_with_format(a_row, 19, r.location.as_str(), &left_fmt)
+            .map_err(|e| e.to_string())?;
+        if r.exclude_from_total {
+            ws_audit
+                .write_with_format(a_row, 20, "否·不计入总量", &warn_fmt)
+                .map_err(|e| e.to_string())?;
+        } else {
+            ws_audit
+                .write_with_format(a_row, 20, "是", &center_fmt)
+                .map_err(|e| e.to_string())?;
+        }
         a_row += 1;
     }
 
@@ -1966,6 +2049,80 @@ mod tests {
                 "PDF 缺 {id} 明细结果 {qty:.3} m³"
             );
         }
+    }
+
+    #[test]
+    fn exclude_from_total_export_bill_audit_xlsx_pdf_and_restore() {
+        // beta.7 对账：同名同单位两行，一行勾不计入总量——
+        // 清单/分类汇总只含计入行，明细/审计/PDF 行量保留并标记，
+        // 取消后清单恢复含该行
+        let mut counted = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "6", "1", "m³", "");
+        counted.location = "一层".into();
+        counted.item_code = "010401001001".into();
+        counted.item_feature = "240厚".into();
+        let mut excluded = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "10", "1", "m³", "");
+        excluded.location = "A区".into();
+        excluded.item_code = "010401001001".into();
+        excluded.item_feature = "240厚".into();
+        excluded.exclude_from_total = true;
+        let mut doc = ProjectDoc {
+            project_name: "不计对账".into(),
+            rows: vec![
+                CalcRow::group(0, Specialty::Civil, "砌体工程"),
+                counted,
+                excluded,
+            ],
+            ..Default::default()
+        };
+
+        // 清单聚合：同清单项只计 6，不计行不并入
+        let bill = bill_of_quantities_rows(&doc);
+        assert_eq!(bill.len(), 1, "{bill:?}");
+        assert!((bill[0].quantity - 6.0).abs() < 1e-9, "清单只含计入行");
+        assert_eq!(bill[0].row_count, 1);
+
+        // 审计表：两行都在，部位/不计标志/行量齐全
+        let audit = audit_rows(&doc);
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].location, "一层");
+        assert!(!audit[0].exclude_from_total);
+        assert_eq!(audit[1].location, "A区");
+        assert!(audit[1].exclude_from_total);
+        assert_eq!(audit[1].quantity, Some(10.0), "不计行量保留列示");
+
+        // xlsx：明细带部位列与不计标记，汇总/清单带不计明示行
+        let path = std::env::temp_dir().join("gcsp_export_exclude_total_test.xlsx");
+        export_to_xlsx(&doc, &path).expect("export exclude");
+        let strings = xlsx_entry_text(&path, "xl/sharedStrings.xml");
+        for expected in [
+            "部位",
+            "A区",
+            "不计入总量",
+            "含不计入总量行 1 行",
+            "否·不计入总量",
+        ] {
+            assert!(strings.contains(expected), "sharedStrings 缺 {expected}");
+        }
+
+        // PDF：明细含部位与不计标记（UTF-16BE hex 写入内容流）
+        let pdf_path = std::env::temp_dir().join("gcsp_export_exclude_total_test.pdf");
+        export_to_pdf(&doc, &pdf_path).expect("export pdf exclude");
+        let pdf_text = String::from_utf8_lossy(&std::fs::read(&pdf_path).unwrap()).into_owned();
+        let hex = |t: &str| {
+            t.chars()
+                .map(|c| format!("{:04X}", c as u32))
+                .collect::<String>()
+        };
+        assert!(pdf_text.contains(&hex("部位：A区")), "PDF 缺部位");
+        assert!(pdf_text.contains(&hex("（不计入总量）")), "PDF 缺不计标记");
+        assert!(pdf_text.contains(&hex("10.000 m³")), "PDF 不计行量保留显示");
+
+        // 取消不计 → 清单恢复 6+10
+        doc.rows[2].exclude_from_total = false;
+        let bill = bill_of_quantities_rows(&doc);
+        assert_eq!(bill.len(), 1);
+        assert!((bill[0].quantity - 16.0).abs() < 1e-9, "取消后清单恢复");
+        assert_eq!(bill[0].row_count, 2);
     }
 
     /// 读回 xlsx（zip）中某个条目的文本内容。

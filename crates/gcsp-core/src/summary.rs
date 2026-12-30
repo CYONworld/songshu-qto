@@ -1,13 +1,15 @@
 //! 工程量汇总聚合（beta.5）：按楼层 / 专业 / 清单项聚合计算行工程量。
 //!
 //! 只统计明细行（Item）求值成功的工程量；不同单位永不相加（键中含单位）。
-//! 汇总子行（逐间明细，见 [`crate::SUMMARY_DETAIL_MARK`]）不参与聚合：
+//! 汇总子行（逐间明细，见 [`crate::SUMMARY_DETAIL_MARK`]）与勾
+//! 「不计入总量」（`exclude_from_total`，beta.7）的行不参与聚合
+//! （统一口径 [`crate::counts_toward_total`]）：
 //! 同组汇总行已含子行之和且是结算行，子行同计即双计（beta.31 C1）；
 //! 子行仍在计算书/审计表附表中逐间列示。子行公式出错会经汇总行
 //! 引用传导为汇总行求值错误，不会静默丢失。
 //! 楼层取值顺序：行 `floor` 字段 → 来源量测所属图纸的 `floor` →「未分楼层」。
 
-use crate::{EvalRowOutput, ProjectDoc, RowKind, Specialty, evaluate_tree, is_summary_detail_row};
+use crate::{EvalRowOutput, ProjectDoc, RowKind, Specialty, counts_toward_total, evaluate_tree};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -127,8 +129,8 @@ fn summarize_with_evals(
     let mut map: BTreeMap<Key, SummaryEntry> = BTreeMap::new();
 
     for (idx, (row, ev)) in doc.rows.iter().zip(evals.iter()).enumerate() {
-        // 汇总子行不聚合（汇总行已含其和，防双计，见模块头）
-        if row.kind != RowKind::Item || is_summary_detail_row(row) {
+        // 汇总子行/不计入总量行不聚合（见模块头与 counts_toward_total）
+        if !counts_toward_total(row) {
             continue;
         }
         let want_floor = matches!(
@@ -282,7 +284,9 @@ pub fn unassigned_material_totals_with_evals(
     let mut totals = UnassignedMaterialTotals::default();
     let mut seg_ids = std::collections::HashSet::new();
     for (row, ev) in doc.rows.iter().zip(evals.iter()) {
-        if row.kind != RowKind::Item || is_summary_detail_row(row) || row.unit != "m³" {
+        // 不计入总量/汇总子行的待指认量未进合计，警告文案「已计入
+        // 下列合计」不得把它算进来（beta.7）
+        if !counts_toward_total(row) || row.unit != "m³" {
             continue;
         }
         let seg_pending = row
@@ -368,7 +372,7 @@ impl Fnv1a {
 }
 
 /// 汇总输入内容哈希：只覆盖影响汇总结果的字段——
-/// 计算行（类型/专业/变量名/名称/公式/系数/单位/备注/楼层/清单编码/特征/来源量测）、
+/// 计算行（类型/专业/变量名/名称/公式/系数/单位/备注/楼层/清单编码/特征/来源量测/不计入总量标志）、
 /// 量测（id/图纸/值）、图纸（id/楼层）、工程参数（名/值）、小数位设置。
 /// 项目名、锁定、核对状态、折叠、覆盖原因等不影响汇总的改动不会使缓存失效。
 /// 确定性哈希（FNV-1a），同一内容跨运行同键；仅作缓存失效判断，
@@ -394,6 +398,9 @@ pub fn summary_content_hash(doc: &ProjectDoc) -> u64 {
         h.str(&row.item_code);
         h.str(&row.item_feature);
         h.opt_str(&row.source_measurement_id);
+        // 不计入总量标志影响聚合结果，必须进哈希（beta.7）；
+        // 部位不影响汇总维度，不进哈希
+        h.u64(row.exclude_from_total as u64);
     }
     h.u64(doc.measurements.len() as u64);
     for m in &doc.measurements {
@@ -762,6 +769,61 @@ mod tests {
         let evals = evaluate_tree(&doc);
         assert!((evals[1].group_totals["m²"] - 39.0).abs() < 1e-9);
         assert!((evals[0].group_totals["m²"] - 39.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exclude_from_total_not_summarized_and_restores() {
+        // beta.7 对账：不计行不进楼层/专业/清单任一维度汇总，
+        // 待指认警告也不含它；取消后恢复；内容哈希随标志变化
+        // （汇总缓存失效）
+        let mut counted = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "6", "1", "m³", "");
+        counted.floor = "一层".into();
+        counted.location = "一层".into();
+        let mut excluded =
+            CalcRow::item(1, Specialty::Civil, "", "材质待核对墙", "10", "1", "m³", "");
+        excluded.floor = "一层".into();
+        excluded.location = "A区".into();
+        excluded.exclude_from_total = true;
+        let mut doc = ProjectDoc {
+            rows: vec![
+                CalcRow::group(0, Specialty::Civil, "土建"),
+                counted,
+                excluded,
+            ],
+            ..Default::default()
+        };
+        for dim in [
+            SummaryDimension::Floor,
+            SummaryDimension::Specialty,
+            SummaryDimension::ListItem,
+            SummaryDimension::FloorSpecialty,
+            SummaryDimension::FloorListItem,
+        ] {
+            let entries = summarize(&doc, dim);
+            let total: f64 = entries.iter().map(|e| e.quantity).sum();
+            assert!(
+                (total - 6.0).abs() < 1e-9,
+                "{dim:?} 只含计入行 6：{entries:?}"
+            );
+            assert!(
+                entries.iter().all(|e| !e.row_indices.contains(&2)),
+                "{dim:?} 不计行下标不得入聚合"
+            );
+        }
+        assert_eq!(
+            unassigned_material_totals(&doc).row_count,
+            0,
+            "不计的待指认量未进合计，警告不得含它"
+        );
+        let hash_excluded = summary_content_hash(&doc);
+        // 取消不计 → 汇总与待指认警告恢复，哈希变化使缓存失效
+        doc.rows[2].exclude_from_total = false;
+        assert_ne!(summary_content_hash(&doc), hash_excluded);
+        let by_item = summarize_by_list_item(&doc);
+        let total: f64 = by_item.iter().map(|e| e.quantity).sum();
+        assert!((total - 16.0).abs() < 1e-9, "取消后恢复 6+10：{by_item:?}");
+        assert_eq!(unassigned_material_totals(&doc).row_count, 1);
+        assert!((unassigned_material_totals(&doc).volume_m3 - 10.0).abs() < 1e-9);
     }
 
     #[test]

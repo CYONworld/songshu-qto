@@ -8,7 +8,7 @@
 //!
 //! 内容：标题/项目名/导出日期、工程量清单表（序号/编码/名称/单位/
 //! 工程量，复用 [`crate::bill_of_quantities_rows`] 聚合）、计算式明细
-//! （名称/公式/结果/来源追溯/状态，取数与 xlsx 计算书一致）、工程
+//! （名称含部位/公式/结果含不计入总量标记/来源追溯/状态，取数与 xlsx 计算书一致）、工程
 //! 参数表。A4 纵向，多页分页、表头重复、页脚页码（第 X 页 / 共 Y 页）。
 
 use crate::bill_of_quantities_rows;
@@ -689,6 +689,10 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
                     };
                 }
                 let mut name = format!("{indent}{}", row.name);
+                // 部位（beta.7）：名称格内第二行列示，不新增列挤压版式
+                if !row.location.trim().is_empty() {
+                    name.push_str(&format!("\n部位：{}", row.location.trim()));
+                }
                 if !row.note.trim().is_empty() {
                     name.push_str(&format!("\n备注：{}", row.note.trim()));
                 }
@@ -698,12 +702,18 @@ fn build_pages(doc: &ProjectDoc, now: &NowParts) -> Vec<String> {
                     formula.push_str(&format!("\n× ({count})"));
                 }
                 let (result, result_color) = match &ev.subtotal {
-                    Ok(v) => (
-                        format!("{} {}", fmt_qty(*v, doc.total_decimals), row.unit.trim())
-                            .trim()
-                            .to_string(),
-                        BLACK,
-                    ),
+                    Ok(v) => {
+                        // 不计入总量行（beta.7）：行量照常列示并明示
+                        // 未进清单/小计合计，灰字区分计入行
+                        let mut text =
+                            format!("{} {}", fmt_qty(*v, doc.total_decimals), row.unit.trim())
+                                .trim()
+                                .to_string();
+                        if row.exclude_from_total {
+                            text.push_str("\n（不计入总量）");
+                        }
+                        (text, if row.exclude_from_total { GRAY } else { BLACK })
+                    }
                     Err(e) => (format!("错误：{e}"), RED),
                 };
                 // 来源追溯：与 xlsx 计算书一致（标签优先，量测 ID 兜底）

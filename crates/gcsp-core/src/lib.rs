@@ -3,6 +3,7 @@ pub mod check;
 pub mod diff;
 pub mod door_window;
 pub mod feedback;
+pub mod fill;
 pub mod formula;
 pub mod openings;
 pub mod package;
@@ -42,6 +43,7 @@ pub use feedback::{
     MAX_CHECK_THRESHOLD, MAX_FEEDBACK_RECORDS, MAX_THRESHOLD_SHIFT, MIN_CHECK_THRESHOLD,
     MIN_FEEDBACK_SAMPLES, adjust_threshold, should_default_check,
 };
+pub use fill::{FillColumn, fill_values, fill_values_for};
 pub use openings::{
     MountedOpening, OpeningGrouping, OpeningIssue, OpeningIssueKind, OpeningRect,
     WallDeductionOptions, WallFormulaResult, WallSegment, build_wall_deduction_formula,
@@ -1486,6 +1488,11 @@ pub struct CalcRow {
     pub specialty: Specialty,
     pub var_name: String,
     pub name: String,
+    /// 部位（beta.7，如「一层」「A区」「客厅」）：计算书 11 列
+    /// 第二列，拖拽填充可递增（见 [`crate::fill`]）；自动算量
+    /// 生成行由分幅/楼层名带入。旧文件无此字段默认空
+    #[serde(default)]
+    pub location: String,
     pub formula: String,
     #[serde(default = "default_count")]
     pub count_expr: String,
@@ -1507,6 +1514,12 @@ pub struct CalcRow {
     /// 锁定后不应被编辑/重导静默覆盖，旧文件默认未锁定
     #[serde(default)]
     pub locked: bool,
+    /// 不计入总量（beta.7）：true 时行量仍求值显示、公式仍可被
+    /// 引用，但不进分组小计/分类汇总/清单/导出总量（见
+    /// [`counts_toward_total`]）；取消勾选即恢复计入。旧文件默认
+    /// false（计入，与旧口径一致）
+    #[serde(default)]
+    pub exclude_from_total: bool,
     /// 楼层（如 "一层" / "B1"），汇总按楼层聚合用；空时回退来源图纸楼层。旧文件默认空
     #[serde(default)]
     pub floor: String,
@@ -1545,6 +1558,15 @@ pub fn is_summary_detail_row(row: &CalcRow) -> bool {
     row.kind == RowKind::Item && row.note.contains(SUMMARY_DETAIL_MARK)
 }
 
+/// 一行是否计入总量（beta.7 单一口径）：明细行、未勾「不计入
+/// 总量」、且非汇总子行。分组小计（[`evaluate_tree`]）、分类
+/// 汇总（[`crate::summarize`]）、清单与导出总量（gcsp-export）
+/// 全部以此判定，禁止各处自创条件。不计行本身仍求值显示、
+/// 变量仍可被下方公式引用（引用行计入与否看引用行自身标志）。
+pub fn counts_toward_total(row: &CalcRow) -> bool {
+    row.kind == RowKind::Item && !row.exclude_from_total && !is_summary_detail_row(row)
+}
+
 impl Default for CalcRow {
     fn default() -> Self {
         Self {
@@ -1554,6 +1576,7 @@ impl Default for CalcRow {
             specialty: Specialty::Civil,
             var_name: String::new(),
             name: String::new(),
+            location: String::new(),
             formula: String::new(),
             count_expr: default_count(),
             unit: String::new(),
@@ -1564,6 +1587,7 @@ impl Default for CalcRow {
             override_reason: String::new(),
             review_status: ReviewStatus::Pending,
             locked: false,
+            exclude_from_total: false,
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
@@ -1589,6 +1613,7 @@ impl CalcRow {
             specialty,
             var_name: String::new(),
             name: name.into(),
+            location: String::new(),
             formula: String::new(),
             count_expr: String::new(),
             unit: String::new(),
@@ -1599,6 +1624,7 @@ impl CalcRow {
             override_reason: String::new(),
             review_status: ReviewStatus::Pending,
             locked: false,
+            exclude_from_total: false,
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
@@ -1624,6 +1650,7 @@ impl CalcRow {
             specialty,
             var_name: var_name.into(),
             name: name.into(),
+            location: String::new(),
             formula: formula.into(),
             count_expr: count_expr.into(),
             unit: unit.into(),
@@ -1634,6 +1661,7 @@ impl CalcRow {
             override_reason: String::new(),
             review_status: ReviewStatus::Pending,
             locked: false,
+            exclude_from_total: false,
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
@@ -1658,6 +1686,7 @@ impl CalcRow {
             specialty,
             var_name: String::new(),
             name: name.into(),
+            location: String::new(),
             formula: formula.into(),
             count_expr: "1".into(),
             unit: unit.into(),
@@ -1668,6 +1697,7 @@ impl CalcRow {
             override_reason: String::new(),
             review_status: ReviewStatus::Pending,
             locked: false,
+            exclude_from_total: false,
             floor: String::new(),
             item_code: String::new(),
             item_feature: String::new(),
@@ -2019,7 +2049,8 @@ pub fn filter_visible_rows(
             continue;
         }
         let hay = format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
+            row.location,
             row.name,
             row.formula,
             row.var_name,
@@ -2237,9 +2268,11 @@ pub fn evaluate_tree(doc: &ProjectDoc) -> Vec<EvalRowOutput> {
             if doc.rows[j].level <= g_lvl {
                 break;
             }
-            // 汇总子行不进分组小计：同组汇总行已含子行之和，
-            // 两者同计即双计（beta.31 C1，见 SUMMARY_DETAIL_MARK）
-            if doc.rows[j].kind == RowKind::Item && !is_summary_detail_row(&doc.rows[j]) {
+            // 汇总子行不进分组小计（同组汇总行已含子行之和，
+            // 两者同计即双计，beta.31 C1）；勾「不计入总量」的行
+            // 同样不进小计（beta.7，行量保留显示）。统一口径见
+            // counts_toward_total
+            if counts_toward_total(&doc.rows[j]) {
                 if let Ok(val) = outputs[j].subtotal {
                     let u = if doc.rows[j].unit.trim().is_empty() {
                         "无单位".to_string()
@@ -2330,6 +2363,9 @@ mod tests {
         assert!(doc.mappings.is_empty() && doc.custom_templates.is_empty());
         assert!(doc.parameters.is_empty(), "旧文件无参数表默认空");
         assert_eq!(doc.rows[1].floor, "");
+        // beta.7 旧文件无 location/exclude_from_total：部位空、计入总量
+        assert_eq!(doc.rows[1].location, "", "旧文件无部位默认空");
+        assert!(!doc.rows[1].exclude_from_total, "旧文件默认计入总量");
         assert_eq!(doc.rows[1].item_code, "");
         assert_eq!(doc.rows[1].item_feature, "");
         assert_eq!(doc.drawings[0].building, "");
@@ -2337,6 +2373,61 @@ mod tests {
         // 旧文件无分幅字段：分幅清单为空、未选定分幅（整图），不报错
         assert!(doc.drawings[0].sheet_scopes.is_empty(), "旧文件分幅默认空");
         assert_eq!(doc.drawings[0].active_sheet_scope, None);
+    }
+
+    #[test]
+    fn exclude_from_total_group_subtotal_keeps_row_value_and_restores() {
+        // beta.7 对账：不计行行量保留显示、不进分组小计；取消后恢复。
+        // 部位随行持久化往返，且可被筛选搜索命中
+        let mut excluded =
+            CalcRow::item(1, Specialty::Civil, "V备选", "备选墙", "10", "1", "m³", "");
+        excluded.location = "A区".into();
+        excluded.exclude_from_total = true;
+        let mut counted = CalcRow::item(1, Specialty::Civil, "", "砌体墙", "6", "1", "m³", "");
+        counted.location = "一层".into();
+        let mut doc = ProjectDoc {
+            rows: vec![
+                CalcRow::group(0, Specialty::Civil, "砌体工程"),
+                counted,
+                excluded,
+                // 引用不计行变量的结算行：引用本身照常求值计入
+                CalcRow::item(
+                    1,
+                    Specialty::Civil,
+                    "",
+                    "引用行",
+                    "V备选[备选墙]*0.5",
+                    "1",
+                    "m³",
+                    "",
+                ),
+            ],
+            ..Default::default()
+        };
+        let evals = evaluate_tree(&doc);
+        assert_eq!(evals[2].subtotal, Ok(10.0), "不计行行量保留显示");
+        assert!(
+            (evals[0].group_totals["m³"] - 11.0).abs() < 1e-9,
+            "小计只含 6+引用行 5，不含不计行 10：{:?}",
+            evals[0].group_totals
+        );
+        assert!(!counts_toward_total(&doc.rows[2]));
+        assert!(counts_toward_total(&doc.rows[1]));
+        // 部位可搜索
+        let hits = filter_visible_rows(&doc.rows, &evals, None, "a区", None);
+        assert!(hits.contains(&2), "按部位搜索应命中不计行：{hits:?}");
+        // 持久化往返：部位/不计标志不丢
+        let back = ProjectDoc::from_json_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.rows[2].location, "A区");
+        assert!(back.rows[2].exclude_from_total);
+        // 取消不计 → 小计恢复含该行
+        doc.rows[2].exclude_from_total = false;
+        let evals = evaluate_tree(&doc);
+        assert!(
+            (evals[0].group_totals["m³"] - 21.0).abs() < 1e-9,
+            "取消后小计恢复 6+10+5：{:?}",
+            evals[0].group_totals
+        );
     }
 
     #[test]
