@@ -42,6 +42,22 @@ static TRAY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static DRAG_MODE: AtomicU8 = AtomicU8::new(0);
 static PREV_LBTN: AtomicBool = AtomicBool::new(false);
+/// beta.10 填充柄拖拽中：轮询采样光标Y+左键，松手提交不依赖
+/// WinUI 指针捕获（预览整树重建会丢捕获，旧版 Abort 未写入）
+static FILL_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub fn set_fill_drag_active(on: bool) {
+    FILL_DRAG_ACTIVE.store(on, Ordering::Relaxed);
+}
+pub fn fill_drag_active() -> bool {
+    FILL_DRAG_ACTIVE.load(Ordering::Relaxed)
+}
+fn fill_cursor_sample() -> Option<(f64, bool)> {
+    if !fill_drag_active() {
+        return None;
+    }
+    let lbtn = (unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000) != 0;
+    Some((0.0, lbtn))
+}
 
 // beta.19 滚轮/键盘：WH_GETMESSAGE 线程钩子（只挂界面线程，子窗口
 // 消息也能截到；WinUI 3 鼠标输入发给内部子窗口，顶层子类化收不到，
@@ -635,6 +651,8 @@ pub struct DragTickResult {
     /// beta.6 窗口移动/缩放模态拖拽中：后台轮询据此抑制回
     /// UI（不整树重建、不消费滚轮/键盘队列，拖完一次性同步）
     pub window_moving: bool,
+    /// beta.10 填充拖拽采样 (客户区DIP光标Y, 左键按下)；Y=0未知用已存行数
+    pub fill_cursor: Option<(f64, bool)>,
 }
 
 pub fn sample_edge_drag() -> DragTickResult {
@@ -655,6 +673,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             client_h_dip: 0.0,
             settle_due: false,
             window_moving: true,
+            fill_cursor: fill_cursor_sample(),
         };
     }
     let hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed) as HWND;
@@ -669,6 +688,7 @@ pub fn sample_edge_drag() -> DragTickResult {
             client_h_dip: 0.0,
             settle_due: false,
             window_moving: false,
+            fill_cursor: fill_cursor_sample(),
         };
     }
     unsafe {
@@ -685,6 +705,7 @@ pub fn sample_edge_drag() -> DragTickResult {
                 client_h_dip: 0.0,
                 settle_due: false,
                 window_moving: false,
+                fill_cursor: fill_cursor_sample(),
             };
         }
         let mut pt = POINT { x: 0, y: 0 };
@@ -804,6 +825,11 @@ pub fn sample_edge_drag() -> DragTickResult {
                     client_h_dip: ch,
                     settle_due: false,
                     window_moving: false,
+                    fill_cursor: if fill_drag_active() {
+                        Some((ly, lbtn))
+                    } else {
+                        None
+                    },
                 };
             }
             return DragTickResult {
@@ -816,6 +842,11 @@ pub fn sample_edge_drag() -> DragTickResult {
                 client_h_dip: ch,
                 settle_due: false,
                 window_moving: false,
+                fill_cursor: if fill_drag_active() {
+                    Some((ly, lbtn))
+                } else {
+                    None
+                },
             };
         }
         if hit != 0 {
@@ -832,6 +863,11 @@ pub fn sample_edge_drag() -> DragTickResult {
             client_h_dip: ch,
             settle_due: false,
             window_moving: false,
+            fill_cursor: if fill_drag_active() {
+                Some((ly, lbtn))
+            } else {
+                None
+            },
         }
     }
 }

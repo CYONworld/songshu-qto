@@ -2285,8 +2285,8 @@ impl ThemePalette {
                 // #EFF6FF、边框降饱和浅一号 #BFDBFE、hover/
                 // pressed 平滑阶梯，不再浅蓝底+粗蓝边
                 sel_bg: Color::argb(255, 239, 246, 255), // #EFF6FF
-                sel_border: Color::argb(255, 191, 219, 254), // #BFDBFE
-                sel_text: Color::argb(255, 29, 78, 216), // #1D4ED8
+                sel_border: Color::argb(255, 239, 246, 255), // beta.10 扁平：边同选中底 #EFF6FF，无粗边框
+                sel_text: Color::argb(255, 29, 78, 216),     // #1D4ED8
                 sel_hover_bg: Color::argb(255, 224, 237, 254), // 平滑加深
                 sel_pressed_bg: Color::argb(255, 207, 227, 253),
                 cta_bg: Color::argb(255, 37, 99, 235), // #2563EB
@@ -2298,7 +2298,7 @@ impl ThemePalette {
                 danger_pressed_bg: Color::argb(255, 254, 202, 202), // #FECACA,
                 danger_text: Color::argb(255, 220, 38, 38),       // #DC2626
                 danger_border: Color::argb(255, 252, 165, 165),   // #FCA5A5 柔和
-                emphasis_border: Color::argb(255, 147, 197, 253), // #93C5FD
+                emphasis_border: Color::argb(255, 219, 234, 254), // beta.10 扁平淡边 #DBEAFE
                 amber_bg: Color::argb(255, 255, 251, 235),        // #FFFBEB
                 amber_border: Color::argb(255, 252, 211, 77),     // #FCD34D beta.9 不黄边粗框
                 amber_text: Color::argb(255, 180, 83, 9),         // #B45309
@@ -2855,7 +2855,7 @@ fn tree_node_row(
         } else {
             pal.text_pri
         }))
-        .font_size(12.0)
+        .font_size(13.0)
         .text_wrapping(TextWrapping::NoWrap)
         .text_trimming(TextTrimming::CharacterEllipsis)
         .max_lines(1)
@@ -2869,7 +2869,7 @@ fn tree_node_row(
         Grid::new()
             .columns([
                 GridLength::Pixel(indent),
-                GridLength::Pixel(18.0),
+                GridLength::Pixel(24.0),
                 GridLength::Star(1.0),
             ])
             .children((
@@ -2896,9 +2896,9 @@ fn tree_node_row(
             .into(),
     );
     Grid::new()
-        .height(28.0)
-        .min_height(28.0)
-        .max_height(28.0)
+        .height(30.0)
+        .min_height(30.0)
+        .max_height(30.0)
         .children(layers)
         .into()
 }
@@ -3410,6 +3410,7 @@ impl GcspApp {
             };
             let mut last_sent: Option<(f64, f64, f64, f64)> = None;
             let mut last_at = Instant::now() - Duration::from_millis(100);
+            let mut last_fill_y = f64::MIN;
             let poll_start = Instant::now();
             loop {
                 // beta.21 跟手：画布激活时8ms采样（旧60ms是滚轮/中键
@@ -3442,6 +3443,15 @@ impl GcspApp {
                     }
                 }
                 let tick = tray::sample_edge_drag();
+                // beta.10 填充拖拽轮询驱动：左键松开必回 UI 提交，
+                // 按下中光标Y变化回 UI 更新预览（不依赖指针捕获）
+                if let Some((fy, lbtn)) = tick.fill_cursor {
+                    let fy_changed = (fy - last_fill_y).abs() >= 2.0;
+                    last_fill_y = fy;
+                    if !lbtn || fy_changed {
+                        return AppMsg::DragPollTick(tick);
+                    }
+                }
                 // beta.6 窗口拖动中：不回 UI（不整树重建），
                 // 继续后台采样等拖完；prev_client/prev_active
                 // 不更新，拖完首帧尺寸变化一次性同步重排
@@ -8944,6 +8954,31 @@ impl Component for GcspApp {
                 // 布局并落盘+同步快照；关闭预览线时为 beta.8 节流实时
                 // 跟随（拖动中即应用布局字段）。
                 let mut fast = tick.active_mode != 0;
+                // beta.10 填充松手提交（轮询）：预览整树重建丢指针
+                // 捕获不再中断；表内/表外松手都按预览行数写入，
+                // 只有 Esc 取消。状态栏由 apply_fill 明示已填充N行。
+                if self.fill_drag.is_some() {
+                    fast = true;
+                    if let Some((fy, lbtn)) = tick.fill_cursor {
+                        if lbtn {
+                            if fy > 0.0 {
+                                self.update(AppMsg::FillDragMoved(fy), context);
+                            }
+                        } else if let Some((start_y, stored)) = self.fill_drag.take() {
+                            tray::set_fill_drag_active(false);
+                            let count = if fy > 0.0 {
+                                self.fill_count_for_dy(fy - start_y).max(stored)
+                            } else {
+                                stored
+                            };
+                            if count > 0 {
+                                self.apply_fill(count);
+                            }
+                        }
+                    }
+                } else if tray::fill_drag_active() {
+                    tray::set_fill_drag_active(false);
+                }
                 if self.active_drag_edge != tick.active_mode {
                     self.active_drag_edge = tick.active_mode;
                 }
@@ -10716,6 +10751,7 @@ impl Component for GcspApp {
             AppMsg::FillDragStart(window_y) => {
                 if self.fill_seed_rows().is_some() {
                     self.fill_drag = Some((window_y, 0));
+                    tray::set_fill_drag_active(true);
                 }
             }
             AppMsg::FillDragMoved(window_y) => {
@@ -10752,15 +10788,17 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::FillDragReleased(window_y) => {
-                if let Some((start_y, _)) = self.fill_drag.take() {
-                    // 松手坐标补齐合并丢弃的末段位移
-                    let count = self.fill_count_for_dy(window_y - start_y);
+                if let Some((start_y, stored)) = self.fill_drag.take() {
+                    tray::set_fill_drag_active(false);
+                    // 松手坐标补齐合并丢弃的末段位移，不少于预览行数
+                    let count = self.fill_count_for_dy(window_y - start_y).max(stored);
                     if count > 0 {
                         self.apply_fill(count);
                     }
                 }
             }
             AppMsg::FillDragCancel => {
+                tray::set_fill_drag_active(false);
                 if self.fill_drag.take().is_some() {
                     self.status_text = "已取消填充（未写入）".into();
                 } else if self.cell_sel.is_some() {
@@ -10770,9 +10808,8 @@ impl Component for GcspApp {
                 }
             }
             AppMsg::FillDragAbort => {
-                if self.fill_drag.take().is_some() {
-                    self.status_text = "填充已中断（未写入）".into();
-                }
+                // beta.10 捕获丢失不再中断填充：轮询采样左键松开
+                // 时提交预览行；只有 Esc 取消。
             }
             AppMsg::FillDragCoalesced => {} // 事件合并丢弃，无状态变化
             AppMsg::EditVarName(s) => {
@@ -13360,7 +13397,7 @@ impl Component for GcspApp {
         // 折叠常量区/公式模板区、压缩列宽、缩短工具栏文案、收缩画布；
         // 全部为 effective 值，用户 settings 不改写，拉宽自动恢复。
         let narrow = self.is_narrow();
-        let eff_show_constants = self.eff_show_constants() && self.tab != WorkspaceTab::Cad;
+        let eff_show_constants = self.tab != WorkspaceTab::Cad; // beta.10 常量区常驻可见（兔兔式），不再展开才见
         let eff_show_wizard = self.eff_show_wizard();
         let (eff_canvas_w, eff_canvas_h) = self.eff_canvas_size();
         tray::set_effective_wizard_visible(false);
@@ -14054,8 +14091,8 @@ impl Component for GcspApp {
                                 } else {
                                     None
                                 },
-                                format!("▦ {name}（{cnt}项）"),
-                                false,
+                                format!("📋 {name}（{cnt}项）"),
+                                is_cur,
                                 context.message(AppMsg::SelectCalcSheet(Some(id.clone()))),
                             ));
                         }
@@ -14078,7 +14115,7 @@ impl Component for GcspApp {
                                     is_sel,
                                     None,
                                     format!(
-                                        "{} {}",
+                                        "§ {} {}",
                                         ev.tree_code,
                                         row.name.split('#').next().unwrap_or(&row.name)
                                     ),
@@ -14092,47 +14129,76 @@ impl Component for GcspApp {
             }
         }
 
-        let mut const_views: Vec<View> = builtin_constants()
-            .into_iter()
-            .map(|(sym, val, unit)| {
-                instant_select_row(
-                    pal.surface_bg,
-                    false,
-                    pal.sel_bar,
-                    pal.grid_line,
-                    25.0,
-                    Grid::new()
-                        .columns([
-                            GridLength::Pixel(46.0),
-                            GridLength::Star(1.0),
-                            GridLength::Auto,
-                        ])
-                        .margin(Thickness::new(8.0, 0.0, 8.0, 0.0))
-                        .children((
-                            TextBlock::new()
-                                .text(sym)
-                                .foreground(fg_acc.clone())
-                                .font_size(12.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(0),
-                            TextBlock::new()
-                                .text(format!("{val:.3}"))
-                                .foreground(fg_pri.clone())
-                                .font_size(12.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(1),
-                            TextBlock::new()
-                                .text(unit)
-                                .foreground(fg_mut.clone())
-                                .font_size(11.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .grid_column(2),
-                        )),
-                    context.message(AppMsg::AppendFormulaToken(sym)),
-                )
-                .into()
-            })
-            .collect();
+        let mut const_views: Vec<View> = vec![
+            Grid::new()
+                .columns([
+                    GridLength::Pixel(54.0),
+                    GridLength::Star(1.0),
+                    GridLength::Auto,
+                ])
+                .margin(Thickness::new(8.0, 2.0, 8.0, 2.0))
+                .children((
+                    TextBlock::new()
+                        .text("常量代码")
+                        .foreground(fg_mut.clone())
+                        .font_size(11.5)
+                        .grid_column(0),
+                    TextBlock::new()
+                        .text("值")
+                        .foreground(fg_mut.clone())
+                        .font_size(11.5)
+                        .grid_column(1),
+                    TextBlock::new()
+                        .text("单位")
+                        .foreground(fg_mut.clone())
+                        .font_size(11.5)
+                        .grid_column(2),
+                ))
+                .into(),
+        ];
+        const_views.extend(
+            builtin_constants()
+                .into_iter()
+                .map(|(sym, val, unit)| {
+                    instant_select_row(
+                        pal.surface_bg,
+                        false,
+                        pal.sel_bar,
+                        pal.grid_line,
+                        25.0,
+                        Grid::new()
+                            .columns([
+                                GridLength::Pixel(54.0),
+                                GridLength::Star(1.0),
+                                GridLength::Auto,
+                            ])
+                            .margin(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                            .children((
+                                TextBlock::new()
+                                    .text(format!("@{sym}"))
+                                    .foreground(fg_acc.clone())
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(0),
+                                TextBlock::new()
+                                    .text(format!("{val:.3}"))
+                                    .foreground(fg_pri.clone())
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(1),
+                                TextBlock::new()
+                                    .text(unit)
+                                    .foreground(fg_mut.clone())
+                                    .font_size(11.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .grid_column(2),
+                            )),
+                        context.message(AppMsg::AppendFormulaToken(sym)),
+                    )
+                    .into()
+                })
+                .collect::<Vec<View>>(),
+        );
         // beta.9 常量区合并：内置 Φ 常量 + 用户常量（工程参数）
         // 同列左栏底部；点用户常量选中（底部删除作用于它），
         // 名称即公式变量名。新建/删除/导出在常量卡操作行。
@@ -15315,7 +15381,7 @@ impl Component for GcspApp {
                                 lined_cell(1, row.name.as_str(), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(2, row.location.as_str(), pal.text_mut, HorizontalAlignment::Left, pal.grid_line, true),
                                 // beta.31 C2 公式列显示代入值；代号公式在 fx 栏/选中编辑框
-                                lined_cell(3, formula_display.get(&idx).map(|s| s.as_str()).unwrap_or(row.formula.as_str()), name_fg, HorizontalAlignment::Left, pal.grid_line, true),
+                                lined_cell(3, formula_display.get(&idx).map(|s| s.as_str()).unwrap_or(row.formula.as_str()), if row.formula.contains('[') { pal.check_ok_text } else { name_fg }, HorizontalAlignment::Left, pal.grid_line, true),
                                 lined_cell(4, row.count_expr.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(5, row.unit.as_str(), pal.text_mut, HorizontalAlignment::Center, pal.grid_line, true),
                                 lined_cell(6, &qty_s, qty_fg, HorizontalAlignment::Right, pal.grid_line, true),
@@ -15508,12 +15574,6 @@ impl Component for GcspApp {
                                                     AppMsg::FillDragReleased(info.window_y)
                                                 },
                                             ))
-                                            .on_pointer_capture_lost(
-                                                context.message(AppMsg::FillDragAbort),
-                                            )
-                                            .on_pointer_canceled(
-                                                context.message(AppMsg::FillDragAbort),
-                                            )
                                             .into(),
                                     );
                                 }
