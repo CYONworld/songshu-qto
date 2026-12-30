@@ -80,6 +80,43 @@ impl GeoKind {
     }
 }
 
+/// 墙材质判定（beta.5）：仅 `kind == GeoKind::Wall` 时有意义。
+/// 判定须有可解释证据（图层名/S-结构参照轮廓重合/墙厚+与柱
+/// 相连等，见 `GeoCandidate::material_basis`），证据不足标
+/// [`WallMaterialClass::Unassigned`]（待指认），不得默认冒充砌体。
+/// 与 core `WallMaterial` 对应：Masonry→Masonry、
+/// ShearWall→ShearWall、ConcreteWall→Concrete、
+/// Unassigned→Unknown（单独分部标待核对，不进砌体量）。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
+pub enum WallMaterialClass {
+    /// 砌筑砖墙/砌块填充墙
+    Masonry,
+    /// 混凝土剪力墙
+    ShearWall,
+    /// 混凝土墙（非剪力墙名义，如混凝土/砼墙图层）
+    ConcreteWall,
+    /// 待指认：证据不足，不乱判（旧数据/非墙候选默认）
+    #[default]
+    Unassigned,
+}
+
+impl WallMaterialClass {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Masonry => "砌体",
+            Self::ShearWall => "混凝土剪力墙",
+            Self::ConcreteWall => "混凝土墙",
+            Self::Unassigned => "待指认",
+        }
+    }
+    /// 是否混凝土类（与 `is_concrete_wall` 同步口径）
+    pub fn is_concrete(&self) -> bool {
+        matches!(self, Self::ShearWall | Self::ConcreteWall)
+    }
+}
+
 /// 一个几何识别候选。`center`/`bounds` 为图纸原始坐标，
 /// `length_m`/`width_m`/`area_m2` 为米制：
 /// - 墙：length = 重叠段长，width = 双线间距（墙厚），area = length×width；
@@ -136,8 +173,30 @@ pub struct GeoCandidate {
     /// `classify_layer_category`）；图层指认确认后由
     /// `detect_geometry_candidates_assigned` 按用户指认回写。
     /// 合并墙段取长度加权多数。旧数据默认 false。
+    /// beta.5 起与 `material_class.is_concrete()` 同步（识别后处理
+    /// 统一回写；图层指认确认后同样同步）。
     #[serde(default)]
     pub is_concrete_wall: bool,
+    /// 墙材质判定（beta.5，见 [`WallMaterialClass`]）：识别后处理
+    /// 按图层/S-结构轮廓重合/墙厚+柱相连等证据判定；非墙候选与
+    /// 旧数据为 `Unassigned`。界面分组/算量映射以此为准，
+    /// `is_concrete_wall` 只作兼容标志。
+    #[serde(default)]
+    pub material_class: WallMaterialClass,
+    /// 材质判定依据（beta.5，人读文案，如「建筑墙图层[…]·厚
+    /// 200mm，无混凝土证据→砌体」「与S-结构参照墙轮廓重合
+    /// 98%→混凝土剪力墙」）：段卡/列表/状态栏直接显示。
+    /// 非墙候选与旧数据为空串。
+    #[serde(default)]
+    pub material_basis: String,
+    /// 排除原因（beta.5）：`Some` 表示默认不勾选、不按墙算量
+    /// （楼梯/看线/电梯井道等非墙图层、平面主体外孤立簇如
+    /// 标高表/示意图线条、S-结构参照与建筑墙重叠防重复）。
+    /// 候选保留供定位核对；用户图层指认确认后由
+    /// `detect_geometry_candidates_assigned` 清除。置信度同时
+    /// 封顶到默认勾选阈值以下。旧数据为 `None`。
+    #[serde(default)]
+    pub exclusion_reason: Option<String>,
 }
 
 impl Default for GeoCandidate {
@@ -159,6 +218,9 @@ impl Default for GeoCandidate {
             spec_width_mm: None,
             spec_height_mm: None,
             is_concrete_wall: false,
+            material_class: WallMaterialClass::Unassigned,
+            material_basis: String::new(),
+            exclusion_reason: None,
         }
     }
 }
@@ -198,20 +260,32 @@ impl GeoCandidate {
 
 /// beta.30 B8 识别结果分组键+标题：类别+图层+尺寸（mm取整，
 /// 墙厚按10mm档归并防碎组）。键带类别序号前缀，BTreeMap 排序即
-/// 类别→图层→尺寸。混凝土墙单列类别。
+/// 类别→图层→尺寸。beta.5 墙按材质分列：砌体/混凝土剪力墙/
+/// 混凝土墙/待指认/已排除（带 exclusion_reason 者单列最后，
+/// 旧数据无材质字段时按 is_concrete_wall 兼容归混凝土墙/墙体）。
 pub fn geo_group_key_title(c: &GeoCandidate) -> (String, String) {
     let mm = |m: f64| (m * 1000.0).round() as i64;
+    let wall_t = || ((mm(c.width_m) + 5) / 10) * 10;
     let (order, cat, size) = match c.kind {
-        GeoKind::Wall if c.is_concrete_wall => {
-            let t = ((mm(c.width_m) + 5) / 10) * 10;
-            (1, "混凝土墙", format!("{t}厚"))
-        }
+        GeoKind::Wall if c.exclusion_reason.is_some() => (5, "已排除", format!("{}厚", wall_t())),
         GeoKind::Wall => {
-            let t = ((mm(c.width_m) + 5) / 10) * 10;
-            (0, "墙体", format!("{t}厚"))
+            let t = wall_t();
+            match c.material_class {
+                WallMaterialClass::Masonry => (0, "砌体墙", format!("{t}厚")),
+                WallMaterialClass::ShearWall => (1, "混凝土剪力墙", format!("{t}厚")),
+                WallMaterialClass::ConcreteWall => (2, "混凝土墙", format!("{t}厚")),
+                WallMaterialClass::Unassigned if c.is_concrete_wall => {
+                    (2, "混凝土墙", format!("{t}厚"))
+                }
+                WallMaterialClass::Unassigned if c.material_basis.is_empty() => {
+                    // 旧数据无判定依据：保持旧「墙体」组名
+                    (0, "墙体", format!("{t}厚"))
+                }
+                WallMaterialClass::Unassigned => (3, "墙体（待指认）", format!("{t}厚")),
+            }
         }
         GeoKind::Column => (
-            2,
+            6,
             "柱子",
             format!(
                 "{}×{}",
@@ -220,14 +294,14 @@ pub fn geo_group_key_title(c: &GeoCandidate) -> (String, String) {
             ),
         ),
         GeoKind::Door => (
-            3,
+            7,
             "门",
             c.spec_code
                 .clone()
                 .unwrap_or_else(|| format!("宽{}", mm(c.length_m))),
         ),
         GeoKind::Window => (
-            4,
+            8,
             "窗",
             c.spec_code
                 .clone()
@@ -249,15 +323,21 @@ pub fn geo_group_key_title(c: &GeoCandidate) -> (String, String) {
 /// 距离口径（与 `center`/`bounds`/`endpoints` 同坐标系）：
 /// - 有 `endpoints`：点到中心线段的距离（投影钳制到段内，
 ///   退化为一点时即点距）——长墙点击其任意处都近，不被
-///   中心距误导；
+///   中心距误导；墙候选再减半墙厚（beta.5：按墙体计距，
+///   点在墙面双线上距离为 0，不被覆盖同点的柱/窗 bounds
+///   抢走——真图砖墙面线点击曾被柱/窗候选抢拾。半墙厚由
+///   bounds 短边推得，仅细长 bounds（长短比 ≥2）时适用，
+///   斜墙 bounds 两边都大时不减、仍按中心线距）；
 /// - 无 `endpoints`（柱/图块名候选/旧数据）：点到 `bounds`
 ///   矩形的距离（框内为 0，`bounds` 反转时先归一）；
 ///   `bounds` 退化为一点或非有限时改用点到 `center` 的距离。
 ///
-/// 同距（容差 `1e-9` 相对量级内）时墙（`GeoKind::Wall`，
-/// 含混凝土墙）优先于柱/门/窗——洞口与墙段重叠处点击
-/// 先拾墙；仍同距则中心距近者优先，再同则下标小者优先，
-/// 结果确定。明显更近的非墙候选仍胜过较远的墙。
+/// 同距（容差取 `max_dist` 的 2% 与相对量级较大者，beta.5：
+/// 真图坐标量级 ~9e6 时中心线距浮点误差已超旧 1e-9 容差，
+/// 墙优先规则失效）时墙（`GeoKind::Wall`，含混凝土墙）
+/// 优先于柱/门/窗——洞口与墙段重叠处点击先拾墙；仍同距
+/// 则中心距近者优先，再同则下标小者优先，结果确定。
+/// 明显更近的非墙候选仍胜过较远的墙。
 pub fn nearest_geo_candidate(
     cands: &[GeoCandidate],
     wx: f64,
@@ -285,7 +365,30 @@ pub fn nearest_geo_candidate(
             && b.0.is_finite()
             && b.1.is_finite()
         {
-            return seg_dist(a, b);
+            let d = seg_dist(a, b);
+            if c.kind == GeoKind::Wall {
+                // 按墙体计距：投影落段内时减半墙厚（bounds
+                // 短边/2，细长时）；段外延长方向不减（墙端面
+                // 以中心线端点为界）
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 0.0 {
+                    ((wx - a.0) * dx + (wy - a.1) * dy) / len2
+                } else {
+                    0.0
+                };
+                let bw = (c.bounds.2 - c.bounds.0).abs();
+                let bh = (c.bounds.3 - c.bounds.1).abs();
+                let (short, long) = (bw.min(bh), bw.max(bh));
+                if (0.0..=1.0).contains(&t)
+                    && short.is_finite()
+                    && short > 0.0
+                    && long >= 2.0 * short
+                {
+                    return (d - short / 2.0).max(0.0);
+                }
+            }
+            return d;
         }
         let (x0, y0, x1, y1) = c.bounds;
         if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
@@ -316,16 +419,23 @@ pub fn nearest_geo_candidate(
         let replace = match best {
             None => true,
             Some((bi, bd, bcd)) => {
-                let tol = 1e-9 * bd.max(d).max(1.0);
+                let tol = (max_dist * 0.02).max(1e-9 * bd.max(d).max(1.0));
                 if d < bd - tol {
                     true
                 } else if d > bd + tol {
                     false
                 } else {
-                    // 同距：墙优先，其次中心距，再下标（迭代序天然小者先）
+                    // 同距：墙优先，其次未排除者优先（beta.5：
+                    // 建筑墙与 S-参照/楼梯等排除候选重叠时点取
+                    // 必须定位到建筑墙，不得被排除候选抢拾），
+                    // 再中心距，再下标（迭代序天然小者先）
                     let wall = c.kind == GeoKind::Wall;
                     let best_wall = cands[bi].kind == GeoKind::Wall;
-                    (wall && !best_wall) || (wall == best_wall && center_d < bcd - tol)
+                    let live = c.exclusion_reason.is_none();
+                    let best_live = cands[bi].exclusion_reason.is_none();
+                    (wall && !best_wall)
+                        || (wall == best_wall && live && !best_live)
+                        || (wall == best_wall && live == best_live && center_d < bcd - tol)
                 }
             }
         };
@@ -556,6 +666,66 @@ pub(crate) fn is_nonstructural_layer(layer_name: &str) -> bool {
     ]
     .iter()
     .any(|k| up.contains(k))
+}
+
+/// beta.34 A6 结构参照图层：任一段（$0$ 分隔）以 S- / S_ 开头
+/// （S-WALL、S-核心筒、参照$0$S-WALL、真图
+/// `S-1#楼-…-2023$0$WALL`）。这类墙多为结构参照轮廓，与建筑
+/// 墙重叠，默认不勾防重复计量，用户确认指认后以指认为准。
+/// （beta.5 自 layer_assign 移入，口径不变。）
+pub fn is_structural_reference_layer(layer: &str) -> bool {
+    layer.split("$0$").any(|seg| {
+        let up = seg.trim().to_ascii_uppercase();
+        up.starts_with("S-") || up.starts_with("S_")
+    })
+}
+
+/// beta.34 A6 可疑墙图层：电梯/看线等非墙图层名（EVTR、电梯、
+/// 看线、井道、扶梯…）。已有明确墙层时这类墙候选默认不勾。
+/// （beta.5 自 layer_assign 移入，口径不变。）
+pub fn is_suspicious_wall_layer(layer: &str) -> bool {
+    let seg = layer.rsplit("$0$").next().unwrap_or(layer);
+    let up = seg.to_ascii_uppercase();
+    ["EVTR", "ELEV", "LIFT", "ESCALATOR"]
+        .iter()
+        .any(|k| up.contains(k))
+        || ["电梯", "看线", "井道", "扶梯", "楼梯井", "设备井", "管井"]
+            .iter()
+            .any(|k| seg.contains(k))
+}
+
+/// beta.5 非墙图层排除原因：楼梯/踏步/扶手/栏杆、电梯/看线/
+/// 井道、防火分区界线、消火栓/设备等图层上的双线不是墙
+/// （真图 STAIR 2 段、EVTR 7–16 段、看线、防火分区曾以
+/// 高置信入墙候选）。返回排除原因文案；平面图内楼梯间墙
+/// 通常画在 WALL 图层，不受影响。图层同时明确是墙类
+/// （如「楼梯间墙」含墙字分类为 Wall）时不排除——墙名优先。
+pub(crate) fn non_wall_layer_exclusion(layer: &str) -> Option<String> {
+    if classify_layer_category(layer).is_wall() {
+        return None;
+    }
+    let seg = layer.rsplit("$0$").next().unwrap_or(layer);
+    let up = seg.to_ascii_uppercase();
+    let stair = ["STAIR", "STEP", "RAIL"].iter().any(|k| up.contains(k))
+        || ["楼梯", "踏步", "台阶", "扶手", "栏杆"]
+            .iter()
+            .any(|k| seg.contains(k));
+    if stair {
+        return Some(format!(
+            "楼梯图层[{layer}]（踏步/扶手线，非楼梯间墙），默认排除不按墙算量"
+        ));
+    }
+    if is_suspicious_wall_layer(layer) {
+        return Some(format!(
+            "可疑非墙图层[{layer}]（电梯/看线/井道线），默认排除不按墙算量；确为井道墙请图层指认确认"
+        ));
+    }
+    if seg.contains("防火分区") || seg.contains("消火栓") || up.contains("EQUIP") {
+        return Some(format!(
+            "非墙图层[{layer}]（防火分区界线/设备线），默认排除不按墙算量"
+        ));
+    }
+    None
 }
 
 /// 墙图层否决判柱：来源图层中有墙类（普通墙/混凝土墙，含
@@ -810,6 +980,9 @@ fn make_candidate(
         spec_width_mm: None,
         spec_height_mm: None,
         is_concrete_wall,
+        material_class: WallMaterialClass::Unassigned,
+        material_basis: String::new(),
+        exclusion_reason: None,
     };
     // 墙段长度/墙厚合理性：超长封顶不默认勾选、归并待核对
     annotate_wall_candidate(&mut cand);
@@ -2566,8 +2739,23 @@ fn wall_span(c: &GeoCandidate, scale: f64) -> Option<WallSpan> {
 /// 两段墙是否可合并：同方向（同轴向，垂直墙不并）、墙厚接近、
 /// 横向中心线偏移小于墙厚量级（取半墙厚、下限 0.06m，平行双墙
 /// 间距超过墙厚时偏移必然超限，不会误并）、纵向间隙 < 0.3m 或重叠。
+/// 墙候选证据组（beta.5）：合并/去重不得跨组——S-结构参照与
+/// 建筑墙共线重叠时并成一段会丢材质证据、点取定位到错误图层；
+/// 楼梯/看线等非墙图层与真墙同理。组 = (S参照, 非墙排除层)；
+/// 图层类别差异（如 0 层重复墙线与 WALL 层）不设防，保持旧
+/// 去重口径防重复计量。
+fn wall_evidence_group(c: &GeoCandidate) -> (bool, bool) {
+    (
+        is_structural_reference_layer(&c.layer),
+        non_wall_layer_exclusion(&c.layer).is_some(),
+    )
+}
+
 fn walls_mergeable(a: &GeoCandidate, sa: &WallSpan, b: &GeoCandidate, sb: &WallSpan) -> bool {
     if sa.axis != sb.axis {
+        return false;
+    }
+    if wall_evidence_group(a) != wall_evidence_group(b) {
         return false;
     }
     let min_width = a.width_m.min(b.width_m);
@@ -2723,6 +2911,10 @@ fn merge_collinear_walls(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandida
                     .sum();
                 total_len > 0.0 && concrete_len * 2.0 >= total_len
             },
+            // 材质/排除由识别后处理统一判定（合并时证据未齐）
+            material_class: WallMaterialClass::Unassigned,
+            material_basis: String::new(),
+            exclusion_reason: None,
         });
     }
     out
@@ -2758,6 +2950,11 @@ fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> 
     for cand in sorted {
         let dup_at = kept.iter().position(|k| {
             k.kind == cand.kind
+                // beta.5：墙候选跨证据组不去重（S-参照/非墙层与
+                // 建筑墙重叠保留两者，前者默认排除防双计；否则
+                // 砖墙会被 S-候选抑制、点取定位不到砖墙）
+                && (cand.kind != GeoKind::Wall
+                    || wall_evidence_group(k) == wall_evidence_group(&cand))
                 && (dist(k.center, cand.center) * scale < 0.3
                     || bounds_iou(k.bounds, cand.bounds) > 0.5)
         });
@@ -2778,6 +2975,387 @@ fn dedupe_candidates(cands: Vec<GeoCandidate>, scale: f64) -> Vec<GeoCandidate> 
         }
     }
     kept
+}
+
+/// 点到线段距离（米制）。
+fn point_seg_dist_m(p: Pt, a: Pt, b: Pt) -> f64 {
+    let d = sub(b, a);
+    let len2 = dot(d, d);
+    let t = if len2 > 0.0 {
+        (dot(sub(p, a), d) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    dist(p, (a.0 + t * d.0, a.1 + t * d.1))
+}
+
+/// 两线段最近距离（米制；相交时端点距不为 0 的情形由调用方
+/// 阈值容忍——连通/孤立判定阈值远大于墙厚量级）。
+fn seg_seg_dist_m(a1: Pt, a2: Pt, b1: Pt, b2: Pt) -> f64 {
+    point_seg_dist_m(a1, b1, b2)
+        .min(point_seg_dist_m(a2, b1, b2))
+        .min(point_seg_dist_m(b1, a1, a2))
+        .min(point_seg_dist_m(b2, a1, a2))
+}
+
+fn wall_centerline_m(c: &GeoCandidate, scale: f64) -> Option<(Pt, Pt)> {
+    c.endpoints
+        .map(|(a, b)| ((a.0 * scale, a.1 * scale), (b.0 * scale, b.1 * scale)))
+}
+
+/// 墙材质判定 + 排除后处理（beta.5）：在合并/去重后统一跑，
+/// 证据齐全才判（见 [`WallMaterialClass`]）。口径：
+/// - 楼梯/看线/电梯/防火分区等非墙图层 → 排除（置信封顶
+///   0.45 默认不勾），材质待指认；
+/// - S-结构参照墙 → 混凝土剪力墙，但与建筑墙重叠疑重复，
+///   带排除原因默认不勾（置信封顶 0.55），防双计；
+/// - 建筑墙与 S-结构墙轮廓平行贴合重合 ≥55% → 混凝土
+///   剪力墙（真图核心筒墙画在建筑 WALL 层、靠 S 轮廓识别）；
+///   重合 25–55% → 待指认（段内可能混剪力/砌体）；
+/// - 剪力墙/核心筒图层名 → 剪力墙；混凝土/砼图层名 →
+///   混凝土墙；砖/砌体/填充墙图层名 → 砌体；
+/// - 建筑墙图层且厚 ≤245mm、无混凝土证据 → 砌体；
+///   厚 ≥250mm 且与柱（柱类图层柱）相连 → 剪力墙；
+///   厚墙无相连证据/非墙图层 → 待指认，不冒充砌体；
+/// - 与平面主体不连通的孤立簇（连通阈值 2.5m 下非主体簇，
+///   总长 ≤ 主体 3% 且距主体 ≥5m，如标高表/示意图线条）
+///   → 排除；主体总长 <50m 时不启用（小图/合成图防误排）。
+fn classify_wall_materials(doc: &CadDocument, cands: &mut [GeoCandidate], scale: f64) {
+    // S-结构参照墙轮廓边（米制）
+    let mut s_edges: Vec<(Pt, Pt)> = Vec::new();
+    for prim in &doc.primitives {
+        if !is_structural_reference_layer(prim.layer())
+            || !classify_layer_category(prim.layer()).is_wall()
+        {
+            continue;
+        }
+        match prim {
+            CadPrimitive::Line { x1, y1, x2, y2, .. } => {
+                s_edges.push(((*x1 * scale, *y1 * scale), (*x2 * scale, *y2 * scale)));
+            }
+            CadPrimitive::Polyline { pts, closed, .. } => {
+                for w in pts.windows(2) {
+                    s_edges.push((
+                        (w[0].0 * scale, w[0].1 * scale),
+                        (w[1].0 * scale, w[1].1 * scale),
+                    ));
+                }
+                if *closed && pts.len() > 2 {
+                    s_edges.push((
+                        (pts[pts.len() - 1].0 * scale, pts[pts.len() - 1].1 * scale),
+                        (pts[0].0 * scale, pts[0].1 * scale),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    s_edges.retain(|&(a, b)| dist(a, b) >= 0.05);
+    // 柱类图层柱 bounds（米制）：厚墙与柱相连证据只认这类柱，
+    // 未知图层矩形（家具/索引框）不作证据
+    let col_bounds: Vec<(f64, f64, f64, f64)> = cands
+        .iter()
+        .filter(|c| {
+            c.kind == GeoKind::Column
+                && classify_layer_category(&c.layer) == ComponentCategory::Column
+        })
+        .map(|c| {
+            (
+                c.bounds.0 * scale,
+                c.bounds.1 * scale,
+                c.bounds.2 * scale,
+                c.bounds.3 * scale,
+            )
+        })
+        .collect();
+
+    // 孤立簇（平面主体外示意/表格线条）
+    let wall_idx: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == GeoKind::Wall && wall_centerline_m(c, scale).is_some())
+        .map(|(i, _)| i)
+        .collect();
+    let mut isolated: HashMap<usize, String> = HashMap::new();
+    if wall_idx.len() >= 8 {
+        let lines: Vec<(Pt, Pt)> = wall_idx
+            .iter()
+            .map(|&i| wall_centerline_m(&cands[i], scale).unwrap())
+            .collect();
+        let n = lines.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        const LINK_M: f64 = 2.5;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (a1, a2) = lines[i];
+                let (b1, b2) = lines[j];
+                if (a1.0.min(a2.0) - b1.0.max(b2.0)).max(b1.0.min(b2.0) - a1.0.max(a2.0)) > LINK_M
+                    || (a1.1.min(a2.1) - b1.1.max(b2.1)).max(b1.1.min(b2.1) - a1.1.max(a2.1))
+                        > LINK_M
+                {
+                    continue;
+                }
+                if seg_seg_dist_m(a1, a2, b1, b2) <= LINK_M {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[ri] = rj;
+                    }
+                }
+            }
+        }
+        let mut clusters: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for i in 0..n {
+            clusters.entry(find(&mut parent, i)).or_default().push(i);
+        }
+        let cluster_len =
+            |v: &[usize]| -> f64 { v.iter().map(|&i| cands[wall_idx[i]].length_m).sum() };
+        if let Some(main) = clusters.values().max_by(|a, b| {
+            cluster_len(a)
+                .partial_cmp(&cluster_len(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            let main_len = cluster_len(main);
+            if main_len >= 50.0 {
+                let main_set: HashSet<usize> = main.iter().copied().collect();
+                for v in clusters.values() {
+                    if v.iter().all(|i| main_set.contains(i)) {
+                        continue;
+                    }
+                    let len = cluster_len(v);
+                    if len > (0.03 * main_len).max(10.0) {
+                        continue;
+                    }
+                    let mut d_main = f64::INFINITY;
+                    for &i in v {
+                        for &j in main.iter() {
+                            d_main = d_main.min(seg_seg_dist_m(
+                                lines[i].0, lines[i].1, lines[j].0, lines[j].1,
+                            ));
+                        }
+                    }
+                    if d_main >= 5.0 {
+                        for &i in v {
+                            isolated.insert(
+                                wall_idx[i],
+                                format!(
+                                    "与平面主体不连通的孤立簇（簇总长{len:.1}m、距主体{d_main:.1}m，疑标高表/示意图线条），默认排除不按墙算量"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, c) in cands.iter_mut().enumerate() {
+        if c.kind != GeoKind::Wall {
+            continue;
+        }
+        let thick_mm = (c.width_m * 1000.0).round() as i64;
+        let cat = classify_layer_category(&c.layer);
+        let s_ref = is_structural_reference_layer(&c.layer);
+        let centerline = wall_centerline_m(c, scale);
+        // 与 S-结构墙轮廓平行贴合重合率（采样中心线）
+        let s_overlap = if !s_edges.is_empty() && !s_ref && cat == ComponentCategory::Wall {
+            centerline.map(|(a, b)| {
+                let len = dist(a, b).max(1e-9);
+                let dir = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+                let n = ((len / 0.2).ceil() as usize).clamp(2, 200);
+                let mut hit = 0usize;
+                for i in 0..=n {
+                    let t = i as f64 / n as f64;
+                    let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    let ok = s_edges.iter().any(|&(e1, e2)| {
+                        let el = dist(e1, e2);
+                        if el < 0.05 {
+                            return false;
+                        }
+                        let ed = ((e2.0 - e1.0) / el, (e2.1 - e1.1) / el);
+                        (dir.0 * ed.0 + dir.1 * ed.1).abs() >= 0.9
+                            && point_seg_dist_m(p, e1, e2) <= 0.22
+                    });
+                    if ok {
+                        hit += 1;
+                    }
+                }
+                hit as f64 / (n + 1) as f64
+            })
+        } else {
+            None
+        };
+        // 厚墙与柱相连（中心线采样距柱 bounds ≤0.35m）
+        let near_column = c.width_m >= 0.245
+            && !col_bounds.is_empty()
+            && centerline
+                .map(|(a, b)| {
+                    col_bounds.iter().any(|&(x0, y0, x1, y1)| {
+                        (0..=20).any(|i| {
+                            let t = i as f64 / 20.0;
+                            let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                            let dx = (x0.min(x1) - p.0).max(p.0 - x0.max(x1)).max(0.0);
+                            let dy = (y0.min(y1) - p.1).max(p.1 - y0.max(y1)).max(0.0);
+                            dx.hypot(dy) <= 0.35
+                        })
+                    })
+                })
+                .unwrap_or(false);
+
+        let layer_up = c.layer.to_ascii_uppercase();
+        let (class, basis, exclusion, cap): (WallMaterialClass, String, Option<String>, f64) =
+            if let Some(reason) = non_wall_layer_exclusion(&c.layer) {
+                (
+                    WallMaterialClass::Unassigned,
+                    format!("图层[{}]非墙图层·厚{thick_mm}mm，材质待指认", c.layer),
+                    Some(reason),
+                    0.45,
+                )
+            } else if s_ref {
+                (
+                    WallMaterialClass::ShearWall,
+                    format!(
+                        "S-结构参照图层[{}]墙轮廓·厚{thick_mm}mm→混凝土剪力墙",
+                        c.layer
+                    ),
+                    Some(
+                        "S-结构参照与建筑墙重叠疑重复，默认不勾防双计；确认无建筑墙对应时可勾选按剪力墙计"
+                            .into(),
+                    ),
+                    0.55,
+                )
+            } else if cat == ComponentCategory::ConcreteWall {
+                let shear = ["剪力墙", "核心筒", "筒体"]
+                    .iter()
+                    .any(|k| c.layer.contains(k))
+                    || ["SHEAR", "COREWALL", "RCWALL", "JIANLIQIANG"]
+                        .iter()
+                        .any(|k| layer_up.contains(k));
+                if shear {
+                    (
+                        WallMaterialClass::ShearWall,
+                        format!("剪力墙图层[{}]·厚{thick_mm}mm→混凝土剪力墙", c.layer),
+                        None,
+                        1.0,
+                    )
+                } else {
+                    (
+                        WallMaterialClass::ConcreteWall,
+                        format!("混凝土墙图层[{}]·厚{thick_mm}mm→混凝土墙", c.layer),
+                        None,
+                        1.0,
+                    )
+                }
+            } else if cat == ComponentCategory::Wall {
+                let masonry_name = ["砖", "砌体", "砌块", "加气块", "砌筑", "填充墙", "隔墙"]
+                    .iter()
+                    .any(|k| c.layer.contains(k))
+                    || ["BRICK", "MASONRY", "INFILL", "PARTITION"]
+                        .iter()
+                        .any(|k| layer_up.contains(k));
+                if let Some(frac) = s_overlap.filter(|f| *f >= 0.55) {
+                    (
+                        WallMaterialClass::ShearWall,
+                        format!(
+                            "建筑墙图层[{}]·厚{thick_mm}mm，与S-结构参照墙轮廓重合{:.0}%→混凝土剪力墙",
+                            c.layer,
+                            frac * 100.0
+                        ),
+                        None,
+                        1.0,
+                    )
+                } else if let Some(frac) = s_overlap.filter(|f| *f >= 0.25) {
+                    (
+                        WallMaterialClass::Unassigned,
+                        format!(
+                            "建筑墙图层[{}]·厚{thick_mm}mm，与S-结构参照墙轮廓部分重合{:.0}%（段内可能混剪力/砌体）→待指认，不按砌体计",
+                            c.layer,
+                            frac * 100.0
+                        ),
+                        None,
+                        1.0,
+                    )
+                } else if masonry_name {
+                    (
+                        WallMaterialClass::Masonry,
+                        format!("砌体墙图层[{}]·厚{thick_mm}mm→砌体", c.layer),
+                        None,
+                        1.0,
+                    )
+                } else if c.width_m <= 0.245 {
+                    (
+                        WallMaterialClass::Masonry,
+                        format!(
+                            "建筑墙图层[{}]·厚{thick_mm}mm（100–240mm），无混凝土证据→砌体",
+                            c.layer
+                        ),
+                        None,
+                        1.0,
+                    )
+                } else if near_column {
+                    (
+                        WallMaterialClass::ShearWall,
+                        format!(
+                            "建筑墙图层[{}]·厚{thick_mm}mm≥250且与柱相连→混凝土剪力墙",
+                            c.layer
+                        ),
+                        None,
+                        1.0,
+                    )
+                } else {
+                    (
+                        WallMaterialClass::Unassigned,
+                        format!(
+                            "建筑墙图层[{}]·厚{thick_mm}mm≥250，无S-轮廓/柱相连证据→待指认，不按砌体计",
+                            c.layer
+                        ),
+                        None,
+                        1.0,
+                    )
+                }
+            } else if c.width_m >= 0.245 && near_column {
+                (
+                    WallMaterialClass::ShearWall,
+                    format!(
+                        "图层[{}]非墙类·厚{thick_mm}mm≥250且与柱相连→混凝土剪力墙（图层待核对）",
+                        c.layer
+                    ),
+                    None,
+                    1.0,
+                )
+            } else {
+                (
+                    WallMaterialClass::Unassigned,
+                    format!(
+                        "图层[{}]为{}类（非墙体层）·厚{thick_mm}mm，证据不足→待指认，不按砌体计",
+                        c.layer,
+                        cat.label()
+                    ),
+                    None,
+                    1.0,
+                )
+            };
+        c.material_class = class;
+        c.material_basis = basis;
+        c.exclusion_reason = exclusion;
+        c.is_concrete_wall = class.is_concrete();
+        if cap < 1.0 {
+            c.confidence = c.confidence.min(cap);
+        }
+        if let Some(reason) = isolated.get(&idx) {
+            if c.exclusion_reason.is_none() {
+                c.exclusion_reason = Some(reason.clone());
+            }
+            c.confidence = c.confidence.min(0.45);
+        }
+    }
 }
 
 /// 几何构件识别入口：识别墙/柱/门/窗候选并与图层分类合并去重。
@@ -2856,6 +3434,8 @@ pub fn detect_geometry_candidates(doc: &CadDocument) -> Vec<GeoCandidate> {
         })
         .collect();
     let mut out = dedupe_candidates(merged, scale);
+    // beta.5 材质判定/排除后处理（证据见 classify_wall_materials）
+    classify_wall_materials(doc, &mut out, scale);
     out.sort_by(|a, b| {
         a.kind
             .sort_order()
@@ -3331,6 +3911,7 @@ mod tests {
             spec_width_mm: None,
             spec_height_mm: None,
             is_concrete_wall: false,
+            ..Default::default()
         }
     }
 
@@ -3577,6 +4158,7 @@ mod tests {
             spec_width_mm: None,
             spec_height_mm: None,
             is_concrete_wall: false,
+            ..Default::default()
         }
     }
 
@@ -4328,6 +4910,219 @@ mod tests {
         let cand: GeoCandidate = serde_json::from_str(old).expect("旧候选 JSON");
         assert_eq!(cand.endpoints, None);
         assert_eq!(cand.spec_code, None);
+        assert_eq!(cand.material_class, WallMaterialClass::Unassigned);
+        assert!(cand.material_basis.is_empty());
+        assert_eq!(cand.exclusion_reason, None);
+    }
+
+    /// 双线墙图元对（mm）：水平墙长 len、厚 thick，左下角 (x,y)
+    fn double_wall(layer: &str, x: f64, y: f64, len: f64, thick: f64) -> Vec<CadPrimitive> {
+        vec![
+            line(layer, x, y, x + len, y),
+            line(layer, x, y + thick, x + len, y + thick),
+        ]
+    }
+
+    #[test]
+    fn wall_material_classification_beta5() {
+        // 砖墙层/建筑 WALL 200 → 砌体；剪力墙层 → 剪力；
+        // 混凝土墙层 → 混凝土墙；未知层 200 → 待指认
+        for (layer, thick, want) in [
+            ("砖墙", 240.0, WallMaterialClass::Masonry),
+            ("WALL", 200.0, WallMaterialClass::Masonry),
+            ("填充墙", 200.0, WallMaterialClass::Masonry),
+            ("剪力墙", 250.0, WallMaterialClass::ShearWall),
+            ("混凝土墙", 250.0, WallMaterialClass::ConcreteWall),
+            ("0", 200.0, WallMaterialClass::Unassigned),
+            // 建筑 WALL 300 无柱相连/S 轮廓证据 → 待指认不冒充砌体
+            ("WALL", 300.0, WallMaterialClass::Unassigned),
+        ] {
+            let doc = make_doc(
+                0.001,
+                double_wall(layer, 0.0, 0.0, 4200.0, thick),
+                vec![],
+                vec![],
+            );
+            let cands = detect_geometry_candidates(&doc);
+            let walls = of_kind(&cands, GeoKind::Wall);
+            assert_eq!(walls.len(), 1, "{layer} {thick}: {cands:?}");
+            assert_eq!(walls[0].material_class, want, "{layer}: {:?}", walls[0]);
+            assert!(!walls[0].material_basis.is_empty(), "{layer}");
+            assert_eq!(walls[0].is_concrete_wall, want.is_concrete(), "{layer}");
+            assert!(
+                walls[0].exclusion_reason.is_none(),
+                "{layer}: {:?}",
+                walls[0]
+            );
+        }
+        // 建筑 WALL 300 与柱类图层柱相连 → 剪力墙
+        let mut prims = double_wall("WALL", 0.0, 0.0, 4200.0, 300.0);
+        prims.push(CadPrimitive::Polyline {
+            layer: "S-COLUMN".into(),
+            pts: vec![
+                (4200.0, -100.0),
+                (4700.0, -100.0),
+                (4700.0, 400.0),
+                (4200.0, 400.0),
+            ],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        });
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 1, "{cands:?}");
+        assert_eq!(
+            walls[0].material_class,
+            WallMaterialClass::ShearWall,
+            "{:?}",
+            walls[0]
+        );
+        assert!(
+            walls[0].material_basis.contains("与柱相连"),
+            "{:?}",
+            walls[0]
+        );
+    }
+
+    #[test]
+    fn stair_evtr_excluded_stairwell_wall_kept_beta5() {
+        // STAIR/EVTR/看线双线 → 排除默认不勾；WALL 层楼梯间墙保留砌体
+        let mut prims = Vec::new();
+        prims.extend(double_wall("STAIR", 0.0, 0.0, 2400.0, 100.0));
+        prims.extend(double_wall("EVTR", 0.0, 3000.0, 1500.0, 200.0));
+        prims.extend(double_wall("A-看线", 0.0, 6000.0, 1500.0, 100.0));
+        prims.extend(double_wall("WALL", 0.0, 9000.0, 3600.0, 200.0));
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let walls = of_kind(&cands, GeoKind::Wall);
+        assert_eq!(walls.len(), 4, "{cands:?}");
+        for layer in ["STAIR", "EVTR", "A-看线"] {
+            let w = walls.iter().find(|w| w.layer == layer).unwrap();
+            assert!(w.exclusion_reason.is_some(), "{layer}: {w:?}");
+            assert!(
+                w.confidence < DEFAULT_CHECK_CONFIDENCE,
+                "{layer} conf={}",
+                w.confidence
+            );
+        }
+        let kept = walls.iter().find(|w| w.layer == "WALL").unwrap();
+        assert!(kept.exclusion_reason.is_none(), "{kept:?}");
+        assert_eq!(kept.material_class, WallMaterialClass::Masonry);
+        assert!(kept.confidence >= DEFAULT_CHECK_CONFIDENCE);
+    }
+
+    #[test]
+    fn s_reference_overlap_marks_arch_wall_shear_beta5() {
+        // 建筑 WALL 200 与 S-结构墙轮廓重合 → 剪力墙；
+        // S-候选本身剪力但带排除原因默认不勾防双计，两者都保留
+        let mut prims = double_wall("WALL", 0.0, 0.0, 6000.0, 200.0);
+        prims.push(CadPrimitive::Polyline {
+            layer: "S-1#楼-2023$0$WALL".into(),
+            pts: vec![(0.0, 0.0), (6000.0, 0.0), (6000.0, 200.0), (0.0, 200.0)],
+            closed: true,
+            color_idx: 7,
+            block_instance: None,
+        });
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let walls = of_kind(&cands, GeoKind::Wall);
+        let arch = walls
+            .iter()
+            .find(|w| w.layer == "WALL")
+            .unwrap_or_else(|| panic!("建筑墙被抑制: {cands:?}"));
+        assert_eq!(
+            arch.material_class,
+            WallMaterialClass::ShearWall,
+            "{arch:?}"
+        );
+        assert!(arch.material_basis.contains("重合"), "{arch:?}");
+        assert!(arch.exclusion_reason.is_none());
+        assert!(arch.confidence >= DEFAULT_CHECK_CONFIDENCE);
+        let sref = walls
+            .iter()
+            .find(|w| is_structural_reference_layer(&w.layer))
+            .unwrap_or_else(|| panic!("S-候选缺失: {cands:?}"));
+        assert_eq!(
+            sref.material_class,
+            WallMaterialClass::ShearWall,
+            "{sref:?}"
+        );
+        assert!(sref.exclusion_reason.is_some(), "{sref:?}");
+        assert!(sref.confidence < DEFAULT_CHECK_CONFIDENCE, "{sref:?}");
+        // 点取建筑墙面线应拾建筑墙而非 S-参照/柱窗
+        let idx = cands.iter().position(|c| c.layer == "WALL").unwrap();
+        assert_eq!(
+            nearest_geo_candidate(&cands, 3000.0, 0.0, 300.0),
+            Some(idx),
+            "{cands:?}"
+        );
+    }
+
+    #[test]
+    fn isolated_cluster_excluded_beta5() {
+        // 主体：10 道长墙（连通阈值内成团，总长>50m）；
+        // 20m 外标高表式小双线（0 层）→ 孤立簇排除
+        let mut prims = Vec::new();
+        for i in 0..10 {
+            prims.extend(double_wall("WALL", 0.0, i as f64 * 2000.0, 8000.0, 200.0));
+        }
+        prims.extend(double_wall("0", 30000.0, 0.0, 1000.0, 300.0));
+        let cands = detect_geometry_candidates(&make_doc(0.001, prims, vec![], vec![]));
+        let walls = of_kind(&cands, GeoKind::Wall);
+        let table: Vec<_> = walls.iter().filter(|w| w.layer == "0").collect();
+        assert_eq!(table.len(), 1, "{cands:?}");
+        assert!(
+            table[0]
+                .exclusion_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("孤立簇")),
+            "{:?}",
+            table[0]
+        );
+        assert!(table[0].confidence < DEFAULT_CHECK_CONFIDENCE);
+        assert!(
+            walls
+                .iter()
+                .filter(|w| w.layer == "WALL")
+                .all(|w| w.exclusion_reason.is_none()),
+            "{walls:?}"
+        );
+    }
+
+    #[test]
+    fn pick_brick_wall_face_over_column_bounds_beta5() {
+        // 真图坐标量级下点砖墙面线：柱 bounds 覆盖同点（距0）
+        // 不得抢拾；墙按墙体计距为 0 且同距墙优先
+        let (ox, oy) = (9_000_000.0, -2_900_000.0);
+        let mut wall = cand(
+            GeoKind::Wall,
+            0.9,
+            (ox + 3000.0, oy + 100.0),
+            (ox, oy, ox + 6000.0, oy + 200.0),
+        );
+        wall.layer = "WALL".into();
+        wall.material_class = WallMaterialClass::Masonry;
+        wall.endpoints = Some(((ox, oy + 100.0), (ox + 6000.0, oy + 100.0)));
+        let col = cand(
+            GeoKind::Column,
+            0.98,
+            (ox + 3000.0, oy + 100.0),
+            (ox + 2750.0, oy - 150.0, ox + 3250.0, oy + 350.0),
+        );
+        let cands = vec![col, wall];
+        // 墙面线点 (ox+3000, oy) 与中心线点都拾墙
+        assert_eq!(
+            nearest_geo_candidate(&cands, ox + 3000.0, oy, 300.0),
+            Some(1)
+        );
+        assert_eq!(
+            nearest_geo_candidate(&cands, ox + 3000.0, oy + 100.0, 300.0),
+            Some(1)
+        );
+        // 远离墙的柱内点仍拾柱
+        assert_eq!(
+            nearest_geo_candidate(&cands, ox + 3000.0, oy + 340.0, 300.0),
+            Some(0)
+        );
     }
 
     #[test]

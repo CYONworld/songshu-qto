@@ -19,8 +19,10 @@
 //!   指认为准（比图层更具体）；否则以候选图层指认为准。
 
 use crate::geometry::{
-    GeoCandidate, GeoKind, block_name_kind, detect_geometry_candidates, is_nonstructural_layer,
+    GeoCandidate, GeoKind, WallMaterialClass, block_name_kind, detect_geometry_candidates,
+    is_nonstructural_layer,
 };
+pub use crate::geometry::{is_structural_reference_layer, is_suspicious_wall_layer};
 use crate::{CadDocument, ComponentCategory, classify_layer_category};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -185,9 +187,30 @@ pub fn detect_geometry_candidates_assigned(
                 .or_else(|| confirmed.get(&(false, c.layer.as_str())).copied());
             match (c.kind, assigned) {
                 (GeoKind::Wall, Some(kind @ (AssignKind::Wall | AssignKind::ConcreteWall))) => {
-                    // 用户确认指认为准：回写混凝土墙标志（改指认
-                    // 普通墙层为混凝土墙、或反之，都以确认为准）
-                    c.is_concrete_wall = kind == AssignKind::ConcreteWall;
+                    // 用户确认指认为准：回写混凝土墙标志与材质
+                    // 判定（改指认普通墙层为混凝土墙、或反之，
+                    // 都以确认为准），清除默认排除并恢复置信度
+                    // 到默认勾选线以上（排除封顶不再适用）。
+                    // 指认混凝土墙时保留剪力墙判定（证据更细）。
+                    c.material_class = match kind {
+                        AssignKind::Wall => WallMaterialClass::Masonry,
+                        _ if c.material_class == WallMaterialClass::ShearWall => {
+                            WallMaterialClass::ShearWall
+                        }
+                        _ => WallMaterialClass::ConcreteWall,
+                    };
+                    c.is_concrete_wall = c.material_class.is_concrete();
+                    c.material_basis = format!(
+                        "图层[{}]已确认指认为{}·厚{:.0}mm→{}（原判定：{}）",
+                        c.layer,
+                        kind.label(),
+                        c.width_m * 1000.0,
+                        c.material_class.label(),
+                        c.material_basis
+                    );
+                    if c.exclusion_reason.take().is_some() {
+                        c.confidence = c.confidence.max(0.65);
+                    }
                     Some(c)
                 }
                 (GeoKind::Column, Some(AssignKind::Column))
@@ -196,31 +219,6 @@ pub fn detect_geometry_candidates_assigned(
             }
         })
         .collect()
-}
-
-/// beta.34 A6 结构参照图层：末段（$0$ 后）以 S- / S_ 开头
-/// （S-WALL、S-核心筒、参照$0$S-WALL）。这类墙多为结构参照，
-/// 默认「待指认」不勾、不按砌体计，用户确认指认后以指认为准。
-pub fn is_structural_reference_layer(layer: &str) -> bool {
-    // 真图层名形如「S-1#楼-5层楼面~13层楼面-2023$0$WALL」：
-    // S- 在 $0$ 前段，任一段以 S-/S_ 开头即结构参照
-    layer.split("$0$").any(|seg| {
-        let up = seg.trim().to_ascii_uppercase();
-        up.starts_with("S-") || up.starts_with("S_")
-    })
-}
-
-/// beta.34 A6 可疑墙图层：电梯/看线等非墙图层名（EVTR、电梯、
-/// 看线、井道、扶梯…）。已有明确墙层时这类墙候选默认不勾。
-pub fn is_suspicious_wall_layer(layer: &str) -> bool {
-    let seg = layer.rsplit("$0$").next().unwrap_or(layer);
-    let up = seg.to_ascii_uppercase();
-    ["EVTR", "ELEV", "LIFT", "ESCALATOR"]
-        .iter()
-        .any(|k| up.contains(k))
-        || ["电梯", "看线", "井道", "扶梯", "楼梯井", "设备井", "管井"]
-            .iter()
-            .any(|k| seg.contains(k))
 }
 
 /// beta.34 A6 默认勾选修正报告（界面明示待核对用）。
@@ -266,6 +264,11 @@ pub fn apply_suspicious_wall_defaults(
         if is_structural_reference_layer(&c.layer) {
             *ck = false;
             report.unchecked_structural += 1;
+        } else if c.exclusion_reason.is_some() {
+            // beta.5：带排除原因（楼梯/看线/孤立簇等）默认不勾，
+            // 不依赖是否存在明确墙层
+            *ck = false;
+            report.unchecked_suspicious += 1;
         } else if has_explicit && !classify_layer_category(&c.layer).is_wall() {
             *ck = false;
             report.unchecked_suspicious += 1;
@@ -620,5 +623,44 @@ mod tests {
             ["S-WALL".to_string()].into_iter().collect();
         apply_suspicious_wall_defaults(&cands, &mut checked, &confirmed);
         assert_eq!(checked, vec![true, true]);
+        // beta.5：带排除原因者即使无明确墙层也默认不勾
+        let mut excluded = wall("STAIR");
+        excluded.exclusion_reason = Some("楼梯图层默认排除".into());
+        let cands = vec![excluded];
+        let mut checked = vec![true];
+        apply_suspicious_wall_defaults(&cands, &mut checked, &Default::default());
+        assert_eq!(checked, vec![false]);
+    }
+
+    #[test]
+    fn beta5_assigned_confirmed_clears_exclusion() {
+        // EVTR 双线默认排除；用户确认指认为墙体后清除排除、
+        // 材质砌体、置信恢复到默认勾选线以上
+        let mut doc = make_doc();
+        doc.primitives
+            .push(line("EVTR", 0.0, 6000.0, 1500.0, 6000.0));
+        doc.primitives
+            .push(line("EVTR", 0.0, 6200.0, 1500.0, 6200.0));
+        let cands = detect_geometry_candidates(&doc);
+        let evtr = cands
+            .iter()
+            .find(|c| c.kind == GeoKind::Wall && c.layer == "EVTR")
+            .unwrap_or_else(|| panic!("EVTR 候选缺失: {cands:?}"));
+        assert!(evtr.exclusion_reason.is_some(), "{evtr:?}");
+        let confirmed = vec![LayerAssignment {
+            name: "EVTR".into(),
+            is_block: false,
+            kind: AssignKind::Wall,
+            confirmed: true,
+        }];
+        let out = detect_geometry_candidates_assigned(&doc, &confirmed);
+        let evtr = out
+            .iter()
+            .find(|c| c.kind == GeoKind::Wall && c.layer == "EVTR")
+            .unwrap_or_else(|| panic!("指认后 EVTR 缺失: {out:?}"));
+        assert!(evtr.exclusion_reason.is_none(), "{evtr:?}");
+        assert_eq!(evtr.material_class, WallMaterialClass::Masonry);
+        assert!(evtr.material_basis.contains("已确认指认"), "{evtr:?}");
+        assert!(evtr.confidence >= 0.6, "{evtr:?}");
     }
 }
