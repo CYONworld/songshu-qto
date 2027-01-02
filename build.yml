@@ -1,0 +1,82 @@
+name: Build 松鼠算量 Installer
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path ".\Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $m) { throw "未在 Cargo.toml 中找到 version 字段" }
+          $ver = $m.Matches[0].Groups[1].Value
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Convert logo.png to full-bleed clean multi-size app.ico
+        shell: pwsh
+        run: |
+          if (Test-Path ".\assets\logo.png") {
+            python -m pip install --quiet pillow
+            python -c "from PIL import Image, ImageDraw; im=Image.open('assets/logo.png').convert('RGBA'); w,h=im.size; px,py=int(w*0.065),int(h*0.065); im=im.crop((px,py,w-px,h-py)); s=min(im.size); cx,cy=im.size[0]//2,im.size[1]//2; im=im.crop((cx-s//2,cy-s//2,cx+s//2,cy+s//2)).resize((256,256),Image.Resampling.LANCZOS); mask=Image.new('L',(256,256),0); ImageDraw.Draw(mask).rounded_rectangle((4,4,251,251),radius=54,fill=255); out=Image.new('RGBA',(256,256),(0,0,0,0)); out.paste(im,(0,0),mask); out.save('assets/app.ico',format='ICO',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+            Write-Host "已生成满版去噪 assets/app.ico"
+          } else {
+            Write-Host "未找到 assets/logo.png，跳过图标生成"
+          }
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (self-contained WinUI runtime)
+        run: cargo build --release -p gcsp-app
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y
+
+      - name: Stage runtime + VC++ DLLs and build setup exe
+        shell: pwsh
+        run: |
+          Remove-Item ".\stage", ".\dist" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path ".\stage", ".\dist" | Out-Null
+          $excludeDirs = @("build", "deps", "examples", "incremental", ".fingerprint")
+          Get-ChildItem ".\target\release" | Where-Object {
+            if ($_.PSIsContainer) { $excludeDirs -notcontains $_.Name }
+            else { $_.Extension -notin @(".pdb", ".d", ".lib", ".exp") }
+          } | Copy-Item -Destination ".\stage" -Recurse -Force
+          foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")) {
+            $sys = Join-Path "$env:WINDIR\System32" $dll
+            if ((Test-Path $sys) -and (-not (Test-Path (Join-Path ".\stage" $dll)))) {
+              Copy-Item $sys ".\stage\" -Force
+            }
+          }
+          $ver = "${{ steps.ver.outputs.version }}"
+          $isccArgs = @("/DAppVer=$ver")
+          if (Test-Path ".\assets\app.ico") {
+            $isccArgs += "/DHasIcon=1"
+          }
+          $isccArgs += ".\installer\gcsp.iss"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" @isccArgs
+          Get-ChildItem ".\dist" -Name
+
+      - name: Publish GitHub Release (direct 版本号-x64.exe download)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: 松鼠算量 v${{ steps.ver.outputs.version }}
+          body: "松鼠算量 v1.0.0 Windows 10 22H2 / Windows 11 自包含 x64 安装包，直接点击下方 exe 下载安装（无需解压）。"
+          files: dist/*.exe

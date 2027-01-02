@@ -1,0 +1,18 @@
+[package]
+name = "gcsp-cad"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dxf = "0.6"
+# DXF 文本编码探测（UTF-8/GBK，beta.29 A7）：dxf 默认 WINDOWS_1252 会把中文图层/文字解成乱码
+encoding_rs = "0.8"
+tiny-skia = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+acadrust = { version = "0.6.9", default-features = false }
+# 矢量 PDF 导入（纯 Rust）：只用对象/内容流解析，关默认特性（chrono/rayon 等）减体积
+lopdf = { version = "0.48", default-features = false }
+# 图片底图导入（PNG/JPG 解码校验 + 统一转 PNG 内嵌）：只开 png/jpeg 两格式
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
